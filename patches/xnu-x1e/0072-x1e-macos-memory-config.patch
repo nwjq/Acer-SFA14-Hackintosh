@@ -1,0 +1,45 @@
+Subject: [PATCH] x1e: size and page like a Mac, not like a phone
+
+The configuration came from a phone: tables of the size "xsmall", and jetsam and
+the freezer, which kill processes when memory runs short and leave swap alone.
+With the compressor full, the machine lost its network connection and nothing
+had been written to the disk.
+
+Take what MASTER.arm64.MacOSX has: "medium", no jetsam, no freezer, no secluded
+memory, encrypted swap. The number of swap files goes back from 5 to 100, as
+the freezer was what reserved addresses for each.
+---
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -22,7 +22,7 @@
+ #  -------- ----- -- ---------------
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+-#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development config_xnupost config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+@@ -88,7 +88,7 @@
+ #  VM_EXTRA =       [ ]
+ #  VM_EXTRA_DEV =   [ ]
+ #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
+-#  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
++#  VM_BASE =        [ vps_dynamic_prio vm_pressure_events memorystatus config_code_decryption encrypted_swap config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
+ #  VM_RELEASE =     [ VM_BASE ]
+ #  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -172,7 +172,11 @@
+ 
+ #else /* !XNU_TARGET_OS_OSX */
+ 
++#if CONFIG_FREEZE
+ #define VM_MAX_SWAP_FILE_NUM            5 /* port: 100 swap files reserve ~150 GB of kernel VA for the compressor, more than this 4 KiB-page layout has */
++#else
++#define VM_MAX_SWAP_FILE_NUM            100
++#endif
+ /* port: the macOS-target code at vm_swap_init() still scales by these; values as the !XNU_TARGET_OS_OSX branch gives a non-large-memory device */
+ #define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
+ #define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)

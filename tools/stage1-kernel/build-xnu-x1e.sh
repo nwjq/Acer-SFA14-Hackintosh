@@ -67,6 +67,13 @@ for o in osfmk/${KCONF}/start.o osfmk/${KCONF}/machine_routines.o pexpert/${KCON
   rm -f "$OBJDIR/$o"
 done
 
+# 内核配置变过，旧的目标文件是按旧配置编的，不能和新的混用
+master_sum="$(cat "$T"/config/MASTER "$T"/config/MASTER.arm64 "$T"/config/MASTER.arm64.bcm2837 | cksum)"
+if [ "$(cat "$OBJDIR/.master-sum" 2>/dev/null)" != "$master_sum" ]; then
+  find "$OBJDIR" -type f \( -name '*.o' -o -name '*.cpo' -o -name '*.a' -o -name Makefile \) -delete
+fi
+printf '%s\n' "$master_sum" > "$OBJDIR/.master-sum"
+
 # 若 MASTER 配置更新（如启用 mockfs / CONFIG_VOLFS），仅删生成的 Makefile 以触发 doconf 更新而不丢失其余 .o
 if [ -e "$OBJDIR/bsd/${KCONF}/mockfs.h" ] && ! grep -q "define MOCKFS 1" "$OBJDIR/bsd/${KCONF}/mockfs.h" 2>/dev/null; then
   rm -f "$OBJDIR/bsd/${KCONF}/Makefile" "$OBJDIR/bsd/${KCONF}/bsd.filelist" "$OBJDIR/mach.${KCONF_LC}.bcm2837.link/mach.${KCONF_LC}.bcm2837.a"

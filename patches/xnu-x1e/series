@@ -69,3 +69,4 @@
 0069-x1e-panic-console-lock.patch
 0070-x1e-map-pages-in-parallel.patch
 0071-x1e-pmap-lost-updates.patch
+0072-x1e-macos-memory-config.patch
