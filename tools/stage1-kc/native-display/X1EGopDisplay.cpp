@@ -2313,7 +2313,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     uint64_t sinceThermal = 0;
     if (sampleTime >= lastThermalSample)
         absolutetime_to_nanoseconds(sampleTime - lastThermalSample, &sinceThermal);
-    if (!lastThermalSample || sampleTime < lastThermalSample || sinceThermal >= 450000000ULL) {
+    if (!lastThermalSample || sampleTime < lastThermalSample || sinceThermal >= budget.thermalNs()) {
         lastThermalSample = sampleTime;
         const auto snap = x1eTsensSampleAndUpdate();
         budgetTempMc = snap.valid ? snap.overallMaxMc : 0;

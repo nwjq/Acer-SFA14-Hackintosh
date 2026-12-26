@@ -40,15 +40,17 @@ struct Animation {
     }
 };
 
-// Keep short bursts responsive, then trade frequency for efficiency when
-// multiple cores stay busy. This never overrides a lower TSENS safety cap.
+// How fast the cores may run when several are busy. This never overrides a lower TSENS safety cap.
+//
+// Several busy cores get more done below their highest clock. Geekbench 7 scores 14666 with no limit, 15291 at no more than 2.98 GHz
+// and 14485 at no more than 2.71, with the die 10 and 12 C cooler afterwards: twelve cores at 3.42 GHz take 60 W and have it at 95 C
+// within a second, and the limit there leaves them less than that. For long, 2.71 GHz is what the machine can carry away. A job of
+// more than ten seconds on all cores gets 2.52: 7% slower, 42 instead of 51 W, and the fan a quarter slower.
 struct CpuBudget {
-    static constexpr uint64_t ms = 1000000ULL;
-    uint64_t busyNs = 0;
-    bool warm = false;
-    bool hot = false;
-    bool parallel = false;
-    bool cooling = false;
+    static constexpr uint64_t ms = 1000000ULL, burst = 300 * ms, lengthy = 10000 * ms;
+    uint64_t busyNs = 0; // how long more than two cores have been busy, less four times the pauses
+    bool warm = false, hot = false; // for battery saver
+    bool parallel = false, peak = false, cooling = false;
 
     void sample(uint32_t sum, uint64_t elapsedNs, int32_t mc)
     {
@@ -56,37 +58,29 @@ struct CpuBudget {
         // gives isolated short dips in demand time to settle.
         // Input can wake the governor before its next 8/16 ms timer.
         // Charge only the interval represented by this utilization sample.
-        constexpr uint64_t full = 2200 * ms;
+        constexpr uint64_t full = lengthy + burst;
         if (sum >= 220) busyNs += elapsedNs < full - busyNs ? elapsedNs : full - busyNs;
-        else if (sum < 180) busyNs = busyNs > elapsedNs ? busyNs - elapsedNs : 0;
+        else if (sum < 180) busyNs = busyNs / 4 > elapsedNs ? busyNs - 4 * elapsedNs : 0;
         parallel = sum >= 650 || (parallel && sum >= 500);
         if (mc <= 0) return;
         warm = mc >= 62500 || (warm && mc >= 56000);
         hot = mc >= 72500 || (hot && mc >= 64500);
-        cooling = mc >= 77500 || (cooling && mc >= 71000);
+        peak = mc >= 86000 || (peak && mc >= 70000);
+        cooling = mc >= 91000 || (cooling && mc >= 84000);
     }
+    // How long a temperature reading is good for. All cores at full speed heat the die by 40 C in half a second.
+    uint64_t thermalNs() const { return parallel ? 100 * ms : 450 * ms; }
     uint32_t limit(uint32_t mode, bool primary, bool input) const
     {
         if (mode == legacy) return 12;
-        const bool sustained = busyNs >= 300 * ms;
-        const bool prolonged = busyNs >= 1700 * ms;
         if (mode == saver) {
+            const bool sustained = busyNs >= burst;
             if (primary && input) return 8;
             return hot || (warm && sustained) ? 6 : sustained ? 7 : 8;
         }
-        // Starting all three clusters at 3.42 GHz can reach 90 C before
-        // the next thermal sample. Keep the first parallel burst at 2.71
-        // and settle at 2.52 GHz unless the die needs to cool further.
-        if (parallel) {
-            if (cooling) return 7;
-            if (primary && input) return hot ? 9 : 10;
-            return hot || prolonged ? 8 : 9;
-        }
-        if (primary && input) return hot ? 10 : 12;
-        if (sustained && hot) return 7;
-        if (prolonged) return warm ? 8 : 11;
-        if (sustained && warm) return 11;
-        return hot ? 9 : warm && !primary ? 10 : 12;
+        if (cooling || (parallel && busyNs >= lengthy)) return 8;
+        if (peak) return 9;
+        return busyNs < burst || (primary && input) ? 12 : 10;
     }
 };
 

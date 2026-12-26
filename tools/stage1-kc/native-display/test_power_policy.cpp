@@ -67,49 +67,48 @@ int main()
     // limits at the same elapsed time, including fractional milliseconds.
     for (uint64_t dt : {4 * ms, 8 * ms, 16 * ms, uint64_t(4250000)}) {
         budget = {};
-        for (uint64_t t = 0; t < 1700 * ms; t += dt) {
-            assert(budget.limit(normal, true, false) == (t < 300 * ms ? 12u : 11u));
+        for (uint64_t t = 0; t < 300 * ms; t += dt) {
+            assert(budget.limit(normal, true, false) == 12);
             budget.sample(350, dt, 66000);
         }
-        assert(budget.limit(normal, true, false) == 8);
+        assert(budget.limit(normal, true, false) == 10 && budget.limit(normal, true, true) == 12);
         budget.sample(350, UINT64_MAX, 66000);
-        assert(budget.busyNs == 2200 * ms);
+        assert(budget.busyNs == 10300 * ms && budget.limit(normal, false, false) == 10); // some cores: 2.98 GHz for as long as it takes
         budget.sample(0, UINT64_MAX, 66000);
-        assert(!budget.busyNs);
+        assert(!budget.busyNs && budget.limit(normal, false, false) == 12);
     }
+    // All cores: a burst, 2.98 GHz, 2.71 if the die gets hot, and after ten seconds 2.52, input or not.
     budget = {};
-    budget.sample(1200, 16 * ms, 54000);
-    assert(budget.limit(normal, true, false) == 9);
-    assert(budget.limit(normal, true, true) == 10);
+    assert(budget.thermalNs() == 450 * ms);
+    for (int i = 0; i < 18; ++i) budget.sample(1200, 16 * ms, 60000);
+    assert(budget.limit(normal, false, false) == 12 && budget.limit(saver, true, false) == 8 && budget.thermalNs() == 100 * ms);
+    for (int i = 0; i < 100; ++i) budget.sample(1200, 16 * ms, 80000);
+    assert(budget.limit(normal, false, false) == 10 && budget.limit(saver, false, false) == 6);
+    for (int i = 0; i < 100; ++i) budget.sample(1200, 16 * ms, 87000);
+    assert(budget.limit(normal, false, false) == 9);
+    for (int i = 0; i < 410; ++i) budget.sample(1200, 16 * ms, 80000);
+    assert(budget.limit(normal, false, false) == 8 && budget.limit(normal, true, true) == 8);
+    // The die ends a burst early, and a pause brings the next one.
+    budget = {};
+    budget.sample(1200, 16 * ms, 87000);
+    assert(budget.limit(normal, true, true) == 9);
+    budget.sample(1200, 16 * ms, 92000);
+    assert(budget.limit(normal, true, true) == 8);
+    budget.sample(1200, 16 * ms, 85000);
+    assert(budget.limit(normal, false, false) == 8);
+    budget.sample(1200, 16 * ms, 83000);
+    assert(budget.limit(normal, false, false) == 9);
+    budget.sample(1200, 16 * ms, 69000);
+    assert(budget.limit(normal, false, false) == 12);
+    for (int i = 0; i < 600; ++i) budget.sample(1200, 16 * ms, 75000);
+    assert(budget.limit(normal, false, false) == 10);
+    for (int i = 0; i < 150; ++i) budget.sample(50, 16 * ms, 55000);
+    assert(budget.limit(normal, false, false) == 12 && !budget.hot && !budget.warm);
+    // One busy core has nothing to do with this.
+    for (int i = 0; i < 2000; ++i) budget.sample(120, 16 * ms, 76000);
+    assert(budget.limit(normal, true, false) == 12 && budget.limit(legacy, false, false) == 12);
+    budget = {};
     assert(budget.limit(saver, true, false) == 8);
-    budget.sample(850, 16 * ms, 73000);
-    assert(budget.limit(normal, false, false) == 8);
-    budget.sample(800, 16 * ms, 78000);
-    assert(budget.limit(normal, true, true) == 7);
-    budget.sample(580, 16 * ms, 72000);
-    assert(budget.limit(normal, false, false) == 7);
-    budget.sample(550, 16 * ms, 69000);
-    assert(budget.limit(normal, false, false) == 8);
-    budget = {};
-    for (int i = 0; i < 18; ++i) budget.sample(350, 16 * ms, 60000);
-    assert(budget.limit(normal, true, false) == 12);
-    budget.sample(350, 16 * ms, 60000);
-    assert(budget.limit(normal, true, false) == 12);
-    assert(budget.limit(normal, true, true) == 12);
-    budget.sample(350, 8 * ms, 66000);
-    assert(budget.limit(normal, false, false) == 11);
-    for (int i = 0; i < 90; ++i) budget.sample(350, 16 * ms, 66000);
-    assert(budget.limit(normal, false, false) == 8);
-    budget.sample(350, 8 * ms, 78000);
-    assert(budget.limit(normal, false, true) == 7);
-    assert(budget.limit(normal, true, true) == 10);
-    assert(budget.limit(saver, false, false) == 6);
-    assert(budget.limit(legacy, false, false) == 12);
-    budget.sample(0, 8 * ms, 67000);
-    assert(budget.hot);
-    for (int i = 0; i < 140; ++i) budget.sample(50, 16 * ms, 55000);
-    assert(!budget.warm && !budget.hot && !budget.busyNs);
-    assert(budget.limit(normal, true, false) == 12);
     for (unsigned m = normal; m <= saver; ++m) {
         for (unsigned i = 0; i <= 12; ++i) {
             // Only the active cluster needs the HID floor, and none goes below 998 MHz, idle or busy.
