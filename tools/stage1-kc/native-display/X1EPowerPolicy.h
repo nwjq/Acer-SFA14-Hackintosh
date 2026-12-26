@@ -268,14 +268,15 @@ struct CoreSpan {
     static constexpr uint64_t fullNs = 14000000ULL, calmNs = 100000000ULL;
     uint32_t fullPct = 300, calmPct = 160; // 100 is one core
     uint32_t cores = all;
+    bool heavy = true; // the machine draws tens of watts, and idle cores should answer at once
     uint64_t highNs = 0, lowNs = 0;
     uint32_t step(uint32_t mode, uint32_t busyPct, uint64_t elapsedNs)
     {
         highNs = busyPct >= fullPct ? highNs + elapsedNs : 0;
         lowNs = busyPct < calmPct ? lowNs + elapsedNs : 0;
-        if (mode == legacy || highNs >= fullNs) cores = all;
-        else if (lowNs >= calmNs) cores = first;
-        return cores;
+        if (highNs >= fullNs) heavy = true;
+        else if (lowNs >= calmNs) heavy = false;
+        return cores = mode == legacy || heavy ? all : first;
     }
 };
 

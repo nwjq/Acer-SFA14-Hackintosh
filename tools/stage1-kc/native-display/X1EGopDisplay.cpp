@@ -1999,6 +1999,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_khz, CTLTYPE_INT | CTLFLAG_RW | 
 extern "C" uint32_t avenrun[3];
 extern "C" uint32_t sched_load_average;
 extern "C" void sched_perfcontrol_update_recommended_cores(uint32_t cores);
+extern "C" void x1e_idle_set_quick(bool quick);
 
 static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
 {
@@ -2253,9 +2254,11 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_core_span, CTLTYPE_INT | CTLFLAG_RW | CT
 static uint32_t gX1ECoreSpanChanges;
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_core_span_changes, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, &gX1ECoreSpanChanges, 0,
                   sysctl_handle_int, "IU", "times the processor clusters in use changed");
-static void x1eUseCores(uint32_t cores)
+// quick: idle cores stay where they answer at once
+static void x1eUseCores(uint32_t cores, bool quick = false)
 {
     static uint32_t used = x1e_power::CoreSpan::all;
+    x1e_idle_set_quick(quick);
     if (!gX1ECpuFreqLock) return;
     IOLockLock(gX1ECpuFreqLock);
     if (used != cores) {
@@ -2385,7 +2388,9 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
             quiet = totalBusyPct < 60u; // of 1200, half a core
             static x1e_power::CoreSpan span;
-            x1eUseCores(span.step(__atomic_load_n(&gX1ECoreSpan, __ATOMIC_RELAXED) ? mode : x1e_power::legacy, totalBusyPct, elapsedNs));
+            const uint32_t cores = span.step(__atomic_load_n(&gX1ECoreSpan, __ATOMIC_RELAXED) ? mode : x1e_power::legacy, totalBusyPct, elapsedNs);
+            // Scrolling has its deadlines in milliseconds, and keeps the deeper idle state.
+            x1eUseCores(cores, span.heavy && !animBoost && mode != x1e_power::saver);
             budget.sample(totalBusyPct, elapsedNs, budgetTempMc);
             uint32_t busiestCluster = 0u;
             if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;

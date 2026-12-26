@@ -1,0 +1,95 @@
+Subject: [PATCH] x1e: let idle cores answer at once while many are busy
+
+A thread that wakes up on a core in C4 starts 55 us later than on one in WFI.
+Threads that hand work to each other pay that at every step. While many cores
+are busy the machine draws tens of watts, and keeping the others out of C4 costs
+next to nothing. The CPU governor says when (x1e_idle_set_quick).
+---
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -1544,9 +1544,10 @@
+  */
+ #define X1E_IDLE_LEVELS 4u               /* WFI, C4, CL4, CL5 */
+ #define X1E_IDLE_SETTLE_US 100000u         /* after a core was started */
++#define X1E_IDLE_QUICK_US 100000u          /* how long an idle core may miss that quick has ended */
+ static const uint32_t x1e_idle_state[X1E_IDLE_LEVELS] = { 0u, 0x4u, 0x01000044u, 0x01000054u };
+ static const uint32_t x1e_idle_min_us[X1E_IDLE_LEVELS] = { 0u, 200u, 2500u, 7000u };
+-static uint64_t x1e_idle_min[X1E_IDLE_LEVELS], x1e_idle_settle;
++static uint64_t x1e_idle_min[X1E_IDLE_LEVELS], x1e_idle_settle, x1e_idle_quick_max;
+ 
+ struct x1e_idle_cpu {
+ 	_Atomic uint64_t timer;                 /* when its next timer ends the wait */
+@@ -1566,6 +1567,7 @@
+ } __attribute__((aligned(128))) x1e_idle_clusters[3];
+ static _Atomic uint32_t x1e_idle_waiting;       /* cores inside C4 or deeper */
+ static _Atomic uint32_t x1e_idle_level;         /* deepest level allowed, 0 = plain WFI */
++static _Atomic bool x1e_idle_quick;             /* WFI only, for now */
+ 
+ /* Every core but the first passes here when it is started, at boot and after system sleep. */
+ void
+@@ -1597,7 +1599,8 @@
+ 	const uint64_t timer = __builtin_arm_rsr64("CNTV_CVAL_EL0");
+ 	const uint64_t ready = me->started + x1e_idle_settle;
+ 	const bool settled = !me->started || start >= ready;
+-	const bool deep = allowed && settled && timer >= start + x1e_idle_min[1];
++	const bool quick = os_atomic_load(&x1e_idle_quick, relaxed);
++	const bool deep = allowed && settled && !quick && timer >= start + x1e_idle_min[1];
+ 
+ 	if (deep) {
+ 		const uint32_t self = 1u << (4u * cluster + core);
+@@ -1647,9 +1650,10 @@
+ 		}
+ 	} else {
+ 		/* Without this, a core with nothing to do would stay in WFI and keep its cluster on. */
+-		const bool again = allowed && !settled && timer > ready;
++		const uint64_t look = settled ? start + x1e_idle_quick_max : ready;
++		const bool again = allowed && (!settled || quick) && timer > look;
+ 		if (again) {
+-			__builtin_arm_wsr64("CNTV_CVAL_EL0", ready);
++			__builtin_arm_wsr64("CNTV_CVAL_EL0", look);
+ 			__builtin_arm_isb(ISB_SY);
+ 		}
+ 		__builtin_arm_wfi();
+@@ -1682,6 +1686,16 @@
+ }
+ 
+ /*
++ * For the CPU governor, while many cores are busy. They hand work to each other then, and each time the one that waits
++ * for a core to leave C4 loses 55 us. The machine draws tens of watts, which a few cores in WFI hardly add to.
++ */
++void
++x1e_idle_set_quick(bool quick)
++{
++	os_atomic_store(&x1e_idle_quick, quick, relaxed);
++}
++
++/*
+  * Totals since boot, subtract two readings. Cores: waits/ms in WFI, waits/ms/ended early in C4 or deeper.
+  * Clusters k0-k2, all four cores in C4: times/ms with only that, then times/ms/ended early in CL4 and in CL5.
+  * Masks of the cores that are in C4 or deeper right now, and of those that should have woken 2 ms ago for their timer,
+@@ -1744,6 +1758,7 @@
+ 		x1e_idle_min[i] = x1e_idle_min_us[i] * mhz;
+ 	}
+ 	x1e_idle_settle = X1E_IDLE_SETTLE_US * mhz;
++	x1e_idle_quick_max = X1E_IDLE_QUICK_US * mhz;
+ 	PE_parse_boot_argn("acer-idle", &level, sizeof(level));
+ 	if (level < X1E_IDLE_LEVELS) {
+ 		os_atomic_store(&x1e_idle_level, level, relaxed);
+@@ -1757,6 +1772,7 @@
+ void x1e_idle_started(void) { }
+ uint32_t x1e_idle_get_level(void) { return 0u; }
+ bool x1e_idle_set_level(uint32_t level __unused) { return false; }
++void x1e_idle_set_quick(bool quick __unused) { }
+ size_t x1e_idle_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
+ uint32_t x1e_sleep_rpmh_get_mask(void) { return 0u; }
+ bool x1e_sleep_rpmh_set_mask(uint32_t mask) { return mask == 0u; }
+--- a/osfmk/arm64/x1e_s2idle.h
++++ b/osfmk/arm64/x1e_s2idle.h
+@@ -72,6 +72,7 @@
+ void x1e_idle_started(void);
+ uint32_t x1e_idle_get_level(void);
+ bool x1e_idle_set_level(uint32_t level);
++void x1e_idle_set_quick(bool quick);
+ size_t x1e_idle_format(char *buf, size_t len);
+ 
+ __END_DECLS
