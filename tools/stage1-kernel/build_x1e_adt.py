@@ -449,7 +449,8 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             cpus_node,
             psci_node,
             arm_io_node,
-            adt_node("defaults", properties=[("sleep-disabled", u32(1)), ("vmm-present", u32(0))]),
+            # pmap-max-asids, the number of address spaces, also caps the number of processes. Macs set 16384; without it, 2048.
+            adt_node("defaults", properties=[("sleep-disabled", u32(1)), ("vmm-present", u32(0)), ("pmap-max-asids", u32(16384))]),
             adt_node("options"),
             product_node,
         ],

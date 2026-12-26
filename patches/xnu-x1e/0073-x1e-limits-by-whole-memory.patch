@@ -1,0 +1,272 @@
+Subject: [PATCH] x1e: set the limits by the whole memory
+
+The kernel starts with the memory in its span and takes in the rest of it later
+(0035). By then it had set the limits that follow the size of the machine, so
+one with 32 GB got those of 8 GB: 1024 tasks, 30720 files, 6.9 GB a user may
+wire, 8 GB of memory that could be compressed.
+
+Count that memory from the start, except in the number of wired pages.
+
+The compressor's pool then needs as many addresses as there is memory, and the
+heap has no room for them: without ARM_LARGE_MEMORY it is 64 GB for everything.
+Below it lie 64 GB more, of which only the aperture for the memory outside the
+span is used. Let the pmap leave 32 GB or more of those free, and put the pool
+there. Nothing keeps packed pointers into it.
+---
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -384,6 +384,14 @@
+ SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_outside_va_end;
+ SECURITY_READ_ONLY_LATE(static arm_vm_outside_range_t)  arm_vm_outside_table[ARM_VM_OUTSIDE_RANGES];
+ SECURITY_READ_ONLY_LATE(static unsigned int)            arm_vm_outside_count;
++/* The size of the runs together, part of max_mem from the start although the VM gets the pages later. */
++SECURITY_READ_ONLY_LATE(uint64_t)                       arm_vm_outside_bytes;
++/*
++ * The reserved addresses below that aperture, less the lowest 4 GiB: 32 GiB or more, which kmem_take_spare_range()
++ * hands out while the kernel map is set up. 0 without memory outside the span.
++ */
++SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_spare_va;
++SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_spare_va_end;
+ 
+ /*
+  * Bounds of the kernelcache; used for accounting.
+@@ -575,6 +583,9 @@
+ 	}
+ 	arm_vm_outside_base = low;
+ 	arm_vm_outside_end = high;
++	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
++		arm_vm_outside_bytes += arm_vm_outside_table[i].end - arm_vm_outside_table[i].base;
++	}
+ }
+ 
+ /* The runs of memory outside the span, in the order the loader listed them; false past the last. */
+@@ -2069,6 +2080,8 @@
+ 		if (arm_vm_outside_va < VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30) || arm_vm_outside_va >= under) {
+ 			panic("%s: no addresses below the static region for the memory outside the span", __func__);
+ 		}
++		arm_vm_spare_va = VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30);
++		arm_vm_spare_va_end = arm_vm_outside_va;
+ 	}
+ #endif // ARM_LARGE_MEMORY
+ #endif
+@@ -2419,6 +2432,25 @@
+ 
+ 	sane_size = mem_size - (avail_start - gPhysBase);
+ 	max_mem = mem_size;
++	if (arm_vm_outside_bytes != 0) {
++		/*
++		 * The VM gets the memory outside the span late (ml_adopt_outside_memory), but what follows the size of the
++		 * machine is set before: the compressor's pool, the zone map, the number of tasks, threads and files, the
++		 * memory a user may wire. For the span alone a 32 GiB machine had the limits of one with 8 GiB.
++		 */
++		sane_size += arm_vm_outside_bytes;
++		max_mem += arm_vm_outside_bytes;
++		mem_actual += arm_vm_outside_bytes;
++		max_mem_actual += arm_vm_outside_bytes;
++		/*
++		 * On macOS, hw.memsize (max_mem_actual) reports installed physical DRAM including firmware/TZ/GOP carveouts,
++		 * while hw.memsize_usable (max_mem) reports the exact usable kernel-managed memory (see bsd/kern/kern_mib.c).
++		 */
++		if (max_mem > (28ULL << 30) && max_mem <= (32ULL << 30)) {
++			max_mem_actual = (32ULL << 30);
++			mem_actual = (32ULL << 30);
++		}
++	}
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
+ 	vm_kernel_stext = segTEXTB;
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2169,9 +2169,9 @@
+ /*
+  * The free memory outside the managed span (arm_vm_init.c, arm_vm_outside_base: a DRAM bank below the span) becomes
+  * VM pages, as pages below the page array do when ml_static_mfree returns them: each is mapped in the physical
+- * aperture and marked managed in the pmap, then gets a vm_page and goes to the free list. The pages were never
+- * wired or counted, so only the memory sizes grow. vm.outside_memory reports the pages adopted and the pages the
+- * pmap refused.
++ * aperture and marked managed in the pmap, then gets a vm_page and goes to the free list. arm_vm_init() counted them
++ * in the memory sizes, and vm_page_bootstrap() left them out of the wired pages. vm.outside_memory reports the pages
++ * adopted and the pages the pmap refused.
+  */
+ uint32_t ml_outside_memory_pages;
+ uint32_t ml_outside_memory_refused;
+@@ -2237,24 +2237,10 @@
+ 			}
+ 			vm_page_create_canonical(pn);
+ 			adopted++;
+-		}
+-	}
+-	if (adopted != 0) {
+-		const uint64_t bytes = ptoa_64(adopted);
+-
+-		max_mem += bytes;
+-		max_mem_actual += bytes;
+-		mem_actual += bytes;
+-		sane_size += bytes;
+-		machine_info.max_mem += bytes;
+-		/* On macOS, hw.memsize (max_mem_actual) reports installed physical DRAM
+-		 * including firmware/TZ/GOP carveouts, while hw.memsize_usable (max_mem)
+-		 * reports the exact usable kernel-managed memory (see bsd/kern/kern_mib.c). */
+-		if (max_mem > (28ULL << 30) && max_mem <= (32ULL << 30)) {
+-			max_mem_actual = (32ULL << 30);
+-			mem_actual = (32ULL << 30);
+ 		}
+ 	}
++	max_mem -= ptoa_64(refused);
++	sane_size -= ptoa_64(refused);
+ 	ml_outside_memory_pages = adopted;
+ 	ml_outside_memory_refused = refused;
+ 	printf("memory outside the span: %u pages adopted, %u refused\n", adopted, refused);
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2366,6 +2366,13 @@
+ 	assert((unsigned int) atop_64(max_mem) == atop_64(max_mem));
+ 	vm_page_wire_count = ((unsigned int) atop_64(max_mem)) -
+ 	    vm_page_free_count - vm_lopage_free_count;
++#if defined(__arm64__)
++	{
++		/* Pages to come (ml_adopt_outside_memory) are in max_mem, but not wired. */
++		extern uint64_t arm_vm_outside_bytes;
++		vm_page_wire_count -= (unsigned int) atop_64(arm_vm_outside_bytes);
++	}
++#endif
+ #if CONFIG_SECLUDED_MEMORY
+ 	vm_page_wire_count -= vm_page_secluded_count;
+ #endif
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3301,7 +3301,39 @@
+ 		kmem_test_saved_ranges[i] = *(kmem_claims[i].kc_range);
+ 	}
+ #endif /* MACH_ASSERT */
++}
++
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++extern const vm_map_address_t arm_vm_spare_va, arm_vm_spare_va_end;
++
++/*
++ * Without ARM_LARGE_MEMORY the heap has 64 GiB of addresses. The pmap may leave others free below it (arm_vm_init.c,
++ * arm_vm_spare_va), for a submap that nothing keeps packed pointers into. How much there is.
++ */
++vm_map_size_t
++kmem_spare_size(void)
++{
++	return arm_vm_spare_va_end - arm_vm_spare_va;
++}
++
++/*
++ * Take size bytes of them, once and before the ranges are placed: kmem_fuzz_start() closes what is left. The entry it
++ * makes is there for kmem_suballoc() to replace, as those of the registered ranges are.
++ */
++__startup_func
++void
++kmem_take_spare_range(vm_map_size_t size, struct mach_vm_range *range)
++{
++	if (size == 0 || size > kmem_spare_size()) {
++		panic("%s: %#llx of %#llx", __func__, (uint64_t)size, (uint64_t)kmem_spare_size());
++	}
++	range->min_address = arm_vm_spare_va;
++	range->max_address = arm_vm_spare_va + size;
++	vm_map_ilk_lock(kernel_map);
++	kmem_insert_entry(range->min_address, range->max_address, false);
++	vm_map_ilk_unlock(kernel_map);
+ }
++#endif /* defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 
+ __startup_func
+ static void
+--- a/osfmk/vm/vm_kern_internal.h
++++ b/osfmk/vm/vm_kern_internal.h
+@@ -115,6 +115,15 @@
+ 	uint16_t               *shuffle_buf,
+ 	uint16_t                count);
+ 
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++extern vm_map_size_t kmem_spare_size(void);
++
++__startup_func
++extern void kmem_take_spare_range(
++	vm_map_size_t           size,
++	struct mach_vm_range   *range);
++#endif
++
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
+ __END_DECLS
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -41,6 +41,7 @@
+ #include <vm/vm_fault.h>
+ #include <vm/vm_protos.h>
+ #include <vm/vm_kern_xnu.h>
++#include <vm/vm_kern_internal.h>
+ #include <vm/vm_compressor_pager_internal.h>
+ #include <vm/vm_page_internal.h>
+ #include <vm/vm_iokit.h>
+@@ -862,13 +863,27 @@
+ 
+ 	if (compressor_pool_max_size > max_mem) {
+ 		compressor_pool_max_size = max_mem;
++	}
++
++#if XNU_TARGET_OS_OSX
++	/*
++	 * port: a Mac gives the pool several times its memory in addresses. Here it gets as many as there is memory, from below
++	 * the heap (kmem_take_spare_range), and room for the rest of the submap. Segments keep their addresses when they are
++	 * swapped out, so this bounds what is in memory and on disk together.
++	 */
++	const vm_map_size_t spare = kmem_spare_size();
++	if (spare != 0 && compressor_pool_max_size > spare - (1ULL << 30)) {
++		compressor_pool_max_size = spare - (1ULL << 30);
+ 	}
++#endif
+ 
+ 	if (vm_compression_limit == 0) {
+ 		compressor_pool_size = max_mem;
+ 	}
+ 
+-#if XNU_TARGET_OS_WATCH
++#if XNU_TARGET_OS_OSX
++	compressor_pool_multiplier = 4; /* The segments should run out first, as on a Mac. */
++#elif XNU_TARGET_OS_WATCH
+ 	compressor_pool_multiplier = 2;
+ #elif XNU_TARGET_OS_IOS
+ 	if (max_mem <= (2ULL * 1024ULL * 1024ULL * 1024ULL)) {
+@@ -963,11 +978,16 @@
+ 	c_compressed_record_sbuf_size = (vm_size_t)c_seg_allocsize + (PAGE_SIZE * 2);
+ 	compressor_size += c_compressed_record_sbuf_size;
+ #endif /* RECORD_THE_COMPRESSED_DATA */
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++	if (kmem_spare_size() != 0 && compressor_range.max_address == 0) {
++		kmem_take_spare_range(compressor_size, &compressor_range);
++	}
++#endif
+ }
+ STARTUP(KMEM, STARTUP_RANK_FIRST, vm_compressor_set_size);
+ 
+ KMEM_RANGE_REGISTER_DYNAMIC(compressor, &compressor_range, ^() {
+-	return compressor_size;
++	return compressor_range.max_address ? 0 : compressor_size; /* 0: it has its addresses already */
+ });
+ 
+ bool
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2741,11 +2741,17 @@
+ 		ret = TRUE;
+ 	}
+ 
++	extern const vm_map_address_t arm_vm_spare_va, arm_vm_spare_va_end;
+ 	if (region_select == 3) {
+ 		/* In this config, we allow the bootstrap mappings to occupy the same
+ 		 * page table pages as the heap.
+ 		 */
+ 		*startp = VM_MIN_KERNEL_ADDRESS;
++		*size = (arm_vm_spare_va ? arm_vm_spare_va : LOW_GLOBAL_BASE_ADDRESS) - *startp;
++		ret = TRUE;
++	}
++	if (region_select == 4 && arm_vm_spare_va) {
++		*startp = arm_vm_spare_va_end;
+ 		*size = LOW_GLOBAL_BASE_ADDRESS - *startp;
+ 		ret = TRUE;
+ 	}
