@@ -55,7 +55,7 @@ static int16_t         *gOut     = NULL;
 static int16_t         *gIn      = NULL;
 
 static UInt32   gIoUsers          = 0;
-static Float32  gVolume           = 0.50f; /* Conservative default output volume */
+static Float32  gVolume           = 0.50f; /* until somebody sets it */
 static Boolean  gMuted            = false;
 static Float64  gHostTicksPerFrame = 0.0;
 static uint64_t gZeroOrigin       = 0;
@@ -200,6 +200,23 @@ static ULONG Release(void *self) {
 
 /* ---- Plug-in lifecycle -------------------------------------------------- */
 
+// The audio server restores volume and mute only for its own devices. What a plug-in puts into its storage lasts across restarts.
+static void keep(CFStringRef key, Float32 value) {
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberFloat32Type, &value);
+    if (!n) return;
+    gHost->WriteToStorage(gHost, key, n);
+    CFRelease(n);
+}
+
+static Float32 kept(CFStringRef key, Float32 otherwise) {
+    CFPropertyListRef p = NULL;
+    Float32 v = otherwise;
+    if (gHost->CopyFromStorage(gHost, key, &p) != 0 || !p) return v;
+    if (CFGetTypeID(p) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)p, kCFNumberFloat32Type, &v);
+    CFRelease(p);
+    return v >= 0.0f && v <= 1.0f ? v : otherwise;
+}
+
 static void serviceArrived(void *context, io_iterator_t services) {
     (void)context;
     io_object_t service;
@@ -232,6 +249,8 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     (void)d;
     gHost = host;
     pthread_mutex_lock(&gLock);
+    gVolume = kept(CFSTR("volume"), gVolume);
+    gMuted = kept(CFSTR("muted"), 0.0f) != 0.0f;
     watchService();
     const int rc = connectService();
     if (rc == 0) gTiming = driverTiming();
@@ -341,6 +360,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
                 {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}
             };
             gHost->PropertiesChanged(gHost, kOutVolume, 2, changed);
+            keep(CFSTR("volume"), gVolume);
         }
         return 0;
     }
@@ -353,6 +373,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
                 kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
             };
             gHost->PropertiesChanged(gHost, kOutMute, 1, &changed);
+            keep(CFSTR("muted"), gMuted);
         }
         return 0;
     }
