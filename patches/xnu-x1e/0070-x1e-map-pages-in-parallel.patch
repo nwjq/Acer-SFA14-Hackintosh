@@ -1,0 +1,119 @@
+Subject: [PATCH] x1e: map 16 KB pages under the shared pmap lock
+
+A 16 KB page takes four entries on the 4 KB granule, which cannot be written at
+once, so pmap_enter() held the pmap lock exclusive. Threads of one process that
+fault in new memory at the same time then wait for each other: of eight, six
+were spinning, and together they got less done than four.
+
+Let the first entry stand for all four. Whoever changes it, by compare and
+exchange, writes the other three before it drops the PVH lock of the page, and
+whoever acts on a valid entry takes that lock first. Clearing goes the other
+way round, the first entry last, since pmap_page_protect() holds the lock of
+the old page and not the pmap lock. Executable and unmanaged pages keep the
+exclusive lock.
+
+Clearing in that order also closes a hole the exclusive lock had left open: with
+the first entry gone and the CPU interrupted, another one could map the address
+again, and then lose three of its entries to the first CPU. The page would fault
+forever, since the first entry says it is mapped.
+---
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -724,12 +724,14 @@
+ 		if ((pte & ~ARM_PTE_COMPRESSED_MASK) == ARM_PTE_EMPTY) {
+ 			/**
+ 			 * If we're writing an empty/compressed PTE value, then don't
+-			 * auto-increment the address for each PTE write.
++			 * auto-increment the address for each PTE write. The first one
++			 * goes last: as soon as it is free, pmap_enter() may take all
++			 * four over for another page, under that page's PVH lock.
+ 			 */
+-			*ptep = pte;
+ 			*(ptep + 1) = pte;
+ 			*(ptep + 2) = pte;
+ 			*(ptep + 3) = pte;
++			os_atomic_store(ptep, pte, release);
+ 		} else {
+ 			*ptep = pte;
+ 			*(ptep + 1) = pte | 0x1000;
+@@ -5982,30 +5984,21 @@
+ pmap_enter_pte(pmap_t pmap, pt_entry_t *pte_p, pt_entry_t *old_pte, pt_entry_t new_pte, vm_map_address_t v)
+ {
+ 	const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+-	bool success = false, changed_wiring = false;
++	bool changed_wiring = false;
++	const bool success = os_atomic_cmpxchgv(pte_p, *old_pte, new_pte, old_pte, acq_rel);
+ 
+ 	__unreachable_ok_push
+-	if (TEST_PAGE_RATIO_4) {
++	if (TEST_PAGE_RATIO_4 && success && *old_pte != new_pte) {
+ 		/*
+-		 * 16K virtual pages w/ 4K hw pages.
+-		 * We actually need to update 4 ptes here which can't easily be done atomically.
+-		 * As a result we require the exclusive pmap lock.
++		 * 16K virtual pages w/ 4K hw pages: 4 ptes, of which the first stands for all.
++		 * Whoever changes it writes the other three before it drops the PVH lock of the page,
++		 * and whoever acts on a valid pte takes that lock first, so the pmap lock may be shared.
++		 * A thread that touches the page in between faults, and waits for the PVH lock in
++		 * pmap_enter() or arm_fast_fault(). A page without a PVH lock needs the pmap lock exclusive.
+ 		 */
+-		pmap_assert_locked(pmap, PMAP_LOCK_EXCLUSIVE);
+-		*old_pte = *pte_p;
+-		if (*old_pte == new_pte) {
+-			/* Another thread completed this operation. Nothing to do here. */
+-			success = true;
+-		} else if (pa_valid(pte_to_pa(new_pte)) && pte_to_pa(*old_pte) != pte_to_pa(new_pte) &&
+-		    pte_is_valid(*old_pte)) {
+-			/* pte has been modified by another thread and we hold the wrong PVH lock. Retry. */
+-			success = false;
+-		} else {
+-			write_pte_fast(pte_p, new_pte);
+-			success = true;
+-		}
+-	} else {
+-		success = os_atomic_cmpxchgv(pte_p, *old_pte, new_pte, old_pte, acq_rel);
++		pte_p[1] = new_pte | 0x1000;
++		pte_p[2] = new_pte | 0x2000;
++		pte_p[3] = new_pte | 0x3000;
+ 	}
+ 	__unreachable_ok_pop
+ 
+@@ -6301,7 +6294,7 @@
+ 
+ 	__unused const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+ 
+-	if (__improbable(v & pt_attr_leaf_offmask(pt_attr))) {
++	if (__improbable(v & (pt_attr_leaf_offmask(pt_attr) | (TEST_PAGE_RATIO_4 ? PAGE_MASK : 0)))) {
+ 		panic("%s: pmap %p v 0x%llx not page-aligned",
+ 		    __func__, pmap, (unsigned long long)v);
+ 	}
+@@ -6347,11 +6340,13 @@
+ 	refcnt_updated = false;
+ 	wiredcnt_updated = false;
+ 
+-	if ((prot & VM_PROT_EXECUTE) || TEST_PAGE_RATIO_4) {
++	if ((prot & VM_PROT_EXECUTE) || (TEST_PAGE_RATIO_4 && !pa_valid(pa))) {
+ 		/*
+ 		 * We need to take the lock exclusive here because of SPLAY_FIND in pmap_cs_enforce.
+ 		 *
+ 		 * See rdar://problem/59655632 for thoughts on synchronization and the splay tree
++		 *
++		 * And because of the 4 ptes of an unmanaged page, see pmap_enter_pte().
+ 		 */
+ 		lock_mode = PMAP_LOCK_EXCLUSIVE;
+ 	}
+@@ -12776,9 +12771,12 @@
+ 		epte = bpte + ((end - start) >> pt_attr_leaf_shift(pt_attr));
+ 
+ 		for (; bpte < epte; bpte++) {
+-			if (ARM_PTE_IS_COMPRESSED(*bpte, bpte)) {
++			/* Another CPU may enter a page here under the shared lock: look at one value. */
++			const pt_entry_t spte = os_atomic_load(bpte, relaxed);
++
++			if (ARM_PTE_IS_COMPRESSED(spte, bpte)) {
+ 				compressed_bytes += pt_attr_page_size(pt_attr);
+-			} else if (pa_valid(pte_to_pa(*bpte))) {
++			} else if (pa_valid(pte_to_pa(spte))) {
+ 				resident_bytes += pt_attr_page_size(pt_attr);
+ 			}
+ 		}
