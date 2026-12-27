@@ -137,6 +137,20 @@ public:
         return result;
     }
 
+    // Whether the SSD has answered everything that is out. For the platform's sleep, when no thread runs, so without the lock.
+    bool answered() const
+    {
+        const volatile CQE *cq = static_cast<const volatile CQE *>(cq_.va);
+        uint32_t at = head_, n = 0;
+        for (uint16_t phase = phase_; n < inFlight_ && (cq[at].status & 1u) == phase; ++n) {
+            at = (at + 1) % kEntries;
+            if (!at) phase ^= 1;
+        }
+        return n == inFlight_;
+    }
+    // Nothing goes to an SSD that is away. Requests wait, release() sends them.
+    void away() { away_ = true; }
+
     // Around a restart of the SSD, which forgets its queues. Nothing is sent or looked at in between. started: it has
     // stopped, uses no buffer any more, and the queues exist again. Otherwise everything waits for the next try.
     void hold() { IOLockLock(lock_); }
@@ -144,6 +158,7 @@ public:
     {
         Request *finished = nullptr;
         if (started) {
+            away_ = false;
             tail_ = head_ = 0;
             phase_ = 1;
             bzero(cq_.va, cq_.size);
@@ -215,7 +230,7 @@ private:
     void pump()
     {
         IOLockLock(lock_);
-        while (first_ && inFlight_ < kSlots) {
+        while (first_ && inFlight_ < kSlots && !away_) {
             Request *r = first_;
             uint32_t i = 0;
             while (slots_[i].request) ++i;
@@ -338,7 +353,7 @@ private:
                 }
                 retire(slot, status >> 1, finished);
             }
-            if (n) bar_->w32(cqDoorbell_, head_);
+            if (n && !away_) bar_->w32(cqDoorbell_, head_);
             seen_ += n;
             IOLockUnlock(lock_);
             if (!n) return;
@@ -394,5 +409,6 @@ private:
     uint32_t maxBytes_ = kMaxBytes;
     uint64_t seen_ = 0, seenBefore_ = 0;
     bool watching_ = false;
+    volatile bool away_ = false;
     Stats stats_{};
 };

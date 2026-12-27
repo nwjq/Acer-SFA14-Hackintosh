@@ -175,6 +175,10 @@ void copy_trimmed(char *dst, size_t dst_cap, const uint8_t *src, size_t n) {
 } // namespace
 
 #include "X1ENVMeAsync.h"
+#include "X1ENVMeLink.h"
+
+extern "C" bool x1e_sleep_storage_wanted(void);       // this sleep turns the buses off
+extern "C" void x1e_sleep_storage_parked(bool parked);
 
 class X1ENVMeBlock : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(X1ENVMeBlock)
@@ -214,6 +218,7 @@ public:
                               IOStorageAttributes *attributes, IOStorageCompletion *completion) override;
     IOReturn doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 count, IOStorageUnmapOptions options) override;
     bool serializeProperties(OSSerialize *s) const override;
+    IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d) override;
 
 private:
     Mapping root_, card_;
@@ -226,6 +231,15 @@ private:
     DMA unmap_list_;
     IOLock *unmap_lock_ = nullptr;
     uint32_t restarts_ = 0;
+    X1ENVMeLink link_;
+    bool can_sleep_ = false;                    // the link can be taken down and up again
+    volatile bool asleep_ = false;              // it is down, or the SSD has not been started since
+    uint32_t sleeps_ = 0, shutdown_us_ = 0, back_ms_ = 0;
+    thread_call_t wake_ = nullptr;
+    bool shut_down();
+    void park();
+    static void wakeEntry(thread_call_param_t self, thread_call_param_t);
+    void restore_power_saving();
     void start_async();
     Mapping bar_;
     uint32_t dstrd_ = 0;
@@ -279,6 +293,7 @@ private:
         }
         return false;
     }
+    void pause(uint32_t ms) { if (panicking_) IODelay(ms * 1000u); else IOSleep(ms); }
     bool wait_ready(bool ready);
     bool enable_controller();
     bool create_queue(uint16_t qid, uint32_t entries, uint64_t cq, uint64_t sq, bool interrupt);
@@ -386,6 +401,13 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     }
     if (panic_ctx) {
         panicking_ = true;
+        if (asleep_) {
+            link_.up();
+            (void)link_.finish([this](uint32_t ms) { pause(ms); });
+        }
+        if (asleep_ && !(enable_controller() && create_polled_queue())) {
+            return;
+        }
         io_.lost = false;       // the last chance
     } else {
         IOLockLock(io_lock_);
@@ -482,7 +504,7 @@ X1ENVMeBlock::wait_ready(bool ready)
         if (((csts & kCSTS_RDY) != 0) == ready) {
             return true;
         }
-        IOSleep(1);
+        pause(1);
     }
     IOLog("[x1e-nvme] timeout (%u ms) waiting for RDY=%d, CSTS=0x%08x\n", timeout_ms_, ready, bar_.r32(kCSTS));
     return false;
@@ -596,19 +618,138 @@ X1ENVMeBlock::create_polled_queue()
 bool
 X1ENVMeBlock::restart_controller(const char *why)
 {
-    IOLog("[x1e-nvme] %s, restarting the SSD, CSTS=%#x\n", why, bar_.r32(kCSTS));
+    const bool slept = asleep_;
+    if (!slept) {       // after a sleep the link may not be up yet
+        IOLog("[x1e-nvme] %s, restarting the SSD, CSTS=%#x\n", why, bar_.r32(kCSTS));
+    }
+    const uint64_t begin = mach_absolute_time();
     if (async_on_) {
         async_.hold();
     }
-    const bool ok = enable_controller() && create_polled_queue() &&
+    const bool ok = link_.finish([this](uint32_t ms) { pause(ms); }) && enable_controller() && create_polled_queue() &&
         (!async_on_ || create_queue(X1ENVMeAsync::kQueueID, X1ENVMeAsync::kEntries, async_.cqAddress(), async_.sqAddress(), true));
     io_.lost = !ok;
+    if (slept && ok) {
+        restore_power_saving();
+        asleep_ = false;
+    }
     restarts_++;
     if (async_on_) {
         async_.release(ok);
     }
-    IOLog("[x1e-nvme] SSD restart %u %s\n", restarts_, ok ? "done" : "failed");
+    if (slept) {
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
+        back_ms_ = (uint32_t)(ns / 1000000u);
+    }
+    IOLog("[x1e-nvme] SSD restart %u %s, link %#x after %u ms, all after %u ms, shutdown took %u us\n", restarts_, ok ? "done" : "failed",
+          can_sleep_ ? link_.status() : 0, link_.waited(), back_ms_, shutdown_us_);
     return ok;
+}
+
+// The SSD resets its autonomous power state transitions with everything else, but keeps its own table for them.
+void
+X1ENVMeBlock::restore_power_saving()
+{
+    OSString *was = OSDynamicCast(OSString, getProperty("AcerNVMeAPST"));
+    if (!was || strncmp(was->getCStringNoCopy(), "enabled=1", 9) != 0) {
+        return;
+    }
+    for (uint32_t set = 0; set < 2; set++) {
+        SQE c = {};
+        c.cdw0 = set ? 0x09 : 0x0a;
+        c.cdw10 = 0x0c;
+        c.cdw11 = set;
+        c.prp1 = prp_list_.pa;
+        if (submit(admin_, c, nullptr) != 0) {
+            IOLog("[x1e-nvme] the SSD's own power saving stays off\n");
+            return;
+        }
+    }
+}
+
+// Lets the SSD store what it only holds in its own memory. False: a command is still out, and nothing happened.
+bool
+X1ENVMeBlock::shut_down()
+{
+    const uint64_t begin = mach_absolute_time();
+    uint64_t ns = 0;
+    auto spent = [&](uint64_t limit) { absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns); return ns > limit; };
+    while (!async_.answered()) {
+        if (spent(200000000ULL)) {
+            return false;
+        }
+        IODelay(20);
+    }
+    bar_.w32(kCC, (bar_.r32(kCC) & ~(3u << 14)) | 1u << 14);        // normal shutdown
+    while (((bar_.r32(kCSTS) >> 2) & 3) != 2 && !spent(3000000000ULL)) {
+        IODelay(50);
+    }
+    (void)spent(0);
+    shutdown_us_ = (uint32_t)(ns / 1000u);
+    io_.lost = true;
+    async_.away();
+    return true;
+}
+
+// The last step before the platform sleeps: one core, no interrupts, nothing can ask for the disk any more. If anything is
+// still out the SSD stays on, and the platform sleeps less deeply.
+void
+X1ENVMeBlock::park()
+{
+    if (!can_sleep_ || !async_on_ || io_.lost || !shut_down()) {
+        return;
+    }
+    asleep_ = true;
+    link_.down();
+    sleeps_++;
+    x1e_sleep_storage_parked(true);
+}
+
+IOReturn
+X1ENVMeBlock::callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d)
+{
+    if (name && name->isEqualTo("IOPlatformSleepAction")) {
+        IOLockLock(io_lock_);       // or the other cores might stop in the middle of a polled command
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("IOPlatformQuiesceAction")) {
+        x1e_sleep_storage_parked(false);
+        if (x1e_sleep_storage_wanted()) {
+            park();
+        }
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("IOPlatformActiveAction")) {
+        if (asleep_) {
+            link_.up();             // it trains while the other cores come back
+        }
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("IOPlatformWakeAction")) {
+        IOLockUnlock(io_lock_);
+        if (asleep_) {
+            thread_call_enter(wake_);
+        }
+        return kIOReturnSuccess;
+    }
+    return IOBlockStorageDevice::callPlatformFunction(name, wait, a, b, c, d);
+}
+
+void
+X1ENVMeBlock::wakeEntry(thread_call_param_t arg, thread_call_param_t)
+{
+    auto *self = static_cast<X1ENVMeBlock *>(arg);
+    IOLockLock(self->io_lock_);
+    if (self->asleep_) {        // unless somebody who needed the disk was faster
+        self->restart_controller("back from sleep");
+    }
+    if (self->asleep_) {
+        uint64_t deadline;
+        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(self->wake_, deadline);
+    }
+    IOLockUnlock(self->io_lock_);
 }
 
 void
@@ -894,6 +1035,14 @@ X1ENVMeBlock::start_async()
         return;
     }
     async_on_ = true;
+    wake_ = thread_call_allocate_with_options(wakeEntry, this, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    can_sleep_ = wake_ && link_.open(root_, card_, 152);
+    if (can_sleep_) {
+        setProperty("IOPlatformSleepAction", 80000, 32);
+        setProperty("IOPlatformQuiesceAction", 80000, 32);
+        setProperty("IOPlatformActiveAction", 80000, 32);
+        setProperty("IOPlatformWakeAction", 80000, 32);
+    }
     const uint64_t most = max_transfer_ < X1ENVMeAsync::kMaxBytes ? max_transfer_ : X1ENVMeAsync::kMaxBytes;
     setProperty(kIOMaximumByteCountReadKey, most, 64);
     setProperty(kIOMaximumByteCountWriteKey, most, 64);
@@ -958,11 +1107,11 @@ X1ENVMeBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 count, IOStora
 bool
 X1ENVMeBlock::serializeProperties(OSSerialize *s) const
 {
-    char text[256];
+    char text[320];
     const auto n = async_.stats();
-    snprintf(text, sizeof(text), "async=%u commands=%llu irqs=%llu MiB=%llu most=%u waited=%u copied=%llu unmapped-MiB=%llu errors=%llu stalls=%llu again=%llu restarts=%u polled=%llu/%llu",
+    snprintf(text, sizeof(text), "async=%u commands=%llu irqs=%llu MiB=%llu most=%u waited=%u copied=%llu unmapped-MiB=%llu errors=%llu stalls=%llu again=%llu restarts=%u polled=%llu/%llu sleeps=%u shutdown-us=%u back-ms=%u link-ms=%u",
              async_on_, n.commands, n.irqs, n.bytes >> 20, n.most, n.waited, copied_, (unmapped_ * block_size_) >> 20, n.errors, n.stalls,
-             n.again, restarts_, read_ops_, write_ops_);
+             n.again, restarts_, read_ops_, write_ops_, sleeps_, shutdown_us_, back_ms_, link_.waited());
     const_cast<X1ENVMeBlock *>(this)->setProperty("X1ENVMeStats", text);
     return IOBlockStorageDevice::serializeProperties(s);
 }
