@@ -68,6 +68,8 @@ void x1e_a80211_link_update(const struct nw_wifi_status *status);
 void x1e_a80211_driver_available(void);
 void x1e_a80211_standby_result(bool entering, int rc, unsigned elapsed);
 
+void x1e_sleep_keep_buses(uint32_t who, bool keep); // kernel: the next sleep leaves the buses and the core supply on
+
 // W9: GICv3 SPI attach (ArmCpu kext) + thread scheduling & preemption hooks for real-IRQ worker loop.
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                   uint32_t *readback, uint64_t *router);
@@ -548,7 +550,7 @@ Map gParf;
 // for that long, and with it every CPU that invalidates a mapping or leaves a deep sleep. The root port's own registers answer at once, so let it
 // bring the link up, sleep meanwhile, and write when the link is there. The driver calls this before each register write; the link may go down
 // again when the wireless thread has nothing more to do.
-constexpr uint32_t kParfPmCtrl = 0x20, kParfNoL1 = 1u << 5, kParfLtssm = 0x1b0, kLtssmL0 = 0x11;
+constexpr uint32_t kParfPmCtrl = 0x20, kParfNoL1 = 1u << 5, kParfLtssm = 0x1b0, kLtssmL0 = 0x11, kLtssmL1 = 0x14;
 bool gLinkHeld = false; // the wireless thread's own
 uint32_t gLinkWakes = 0, gLinkWakeMaxUs = 0, gLinkWakeFails = 0;
 void holdLink(volatile void *, uint32_t)
@@ -576,6 +578,17 @@ void releaseLink()
     if (!gLinkHeld) return;
     gParf.w32(kParfPmCtrl, gParf.r32(kParfPmCtrl) & ~kParfNoL1);
     gLinkHeld = false;
+}
+
+// Only a link at rest is still there after a sleep in which the port has neither clocks nor supply.
+bool linkRests()
+{
+    releaseLink();
+    for (unsigned ms = 0; gParf.va && (gParf.r32(kParfLtssm) & 63) != kLtssmL1; ms++) {
+        if (ms == 20) return false;
+        IOSleep(1);
+    }
+    return true;
 }
 
 uint32_t gLastLnk = 0, gLastLtssm = 0;
@@ -1170,10 +1183,14 @@ int ethMbufRead(void *context, size_t offset, void *destination, size_t length)
     return mbuf_copydata(m, offset, length, destination) ? -5 : 0;
 }
 void ethMbufRelease(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
+enum { kRunning, kRequest, kEntering, kParked, kResuming }; // see workerStandby()
+unsigned gStandby;
+unsigned standbyState() { return __atomic_load_n(&gStandby, __ATOMIC_ACQUIRE); }
 int ethOutput(mbuf_t packet)
 {
     const size_t length = mbuf_pkthdr_len(packet);
-    const int r = nw_wifi_tx_packet(packet, length, ethMbufRead, ethMbufRelease);
+    // The queue has to run dry before a sleep. The network stack repeats what matters.
+    const int r = standbyState() == kEntering ? ENOBUFS : nw_wifi_tx_packet(packet, length, ethMbufRead, ethMbufRelease);
     if (!r)
         wifiWake();
     else
@@ -1504,9 +1521,8 @@ struct AcerStandbyLink {
 
 // Only the Wi-Fi worker may pump the transport while waiting for the radio.
 // The power thread can cancel a pending request without taking any of its locks.
-enum { kRunning, kRequest, kEntering, kParked, kResuming };
-unsigned gStandby;
-unsigned standbyState() { return __atomic_load_n(&gStandby, __ATOMIC_ACQUIRE); }
+constexpr unsigned kParkMs = 3000, kKeepForWifi = 1u << 0;
+constexpr int kAskAgain = -11; // EAGAIN of the Linux code
 bool standbyTransition(unsigned from, unsigned to)
 {
     return __atomic_compare_exchange_n(&gStandby, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -1526,7 +1542,7 @@ IOReturn wifiPowerMessage(void *, void *, UInt32 message, IOService *, void *arg
     case kIOMessageSystemWillSleep:
         if (standbyTransition(kRunning, kRequest)) {
             wifiWake();
-            while ((standbyState() == kRequest || standbyState() == kEntering) && pNowMs() - start < 350)
+            while ((standbyState() == kRequest || standbyState() == kEntering) && pNowMs() - start < kParkMs + 1000)
                 IOSleep(2);
             if (standbyState() != kParked) resumeRadio();
         }
@@ -1551,15 +1567,26 @@ void workerStandby()
     if (!standbyTransition(kRequest, kEntering)) return;
     uint64_t start = pNowMs();
     const uint32_t active = kX1EAwdlCoexActivePeer | kX1EAwdlCoexDataActive;
-    int rc = (x1e_wifi_awdl_coex_flags() & active) ? EBUSY : nw_acer_wifi_standby(1);
+    int rc;
+    for (;;) {
+        rc = (x1e_wifi_awdl_coex_flags() & active) ? kAskAgain : nw_acer_wifi_standby(1);
+        if (rc != kAskAgain || standbyState() != kEntering || pNowMs() - start >= kParkMs) break;
+        // Let the stack finish what keeps the card busy.
+        for (const uint64_t until = pNowMs() + 50; pNowMs() < until;)
+            if (!nw_wifi_step()) waitWake(5);
+    }
     x1e_a80211_standby_result(true, rc, static_cast<unsigned>(pNowMs() - start));
     if (!rc) {
         AcerStandbyLink link;
         if (standbyState() == kEntering) link.enter();
+        const bool rests = linkRests();
+        if (!rests) xlog("the link does not rest, LTSSM %#x\n", gParf.r32(kParfLtssm));
+        x1e_sleep_keep_buses(kKeepForWifi, !rests);
         // Count only host time. Also release if a sleep request is abandoned.
         standbyTransition(kEntering, kParked);
-        while (standbyState() == kParked && pNowMs() - start < 12000)
+        while (standbyState() == kParked && pNowMs() - start < 30000)
             waitWake(100);
+        x1e_sleep_keep_buses(kKeepForWifi, true);
         start = pNowMs();
         link.restore();
         rc = nw_acer_wifi_standby(0);
@@ -1611,8 +1638,10 @@ void worker(void *, wait_result_t)
     uint32_t panel = 0, linkSleep = 1;
     PE_parse_boot_argn("x1e-wifi-aspm", &linkSleep, sizeof(linkSleep));
     PE_parse_boot_argn("x1e-wifi-ps", const_cast<uint32_t *>(&gPowerSave), sizeof(gPowerSave));
-    if (PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2)
+    if (PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2) {
+        x1e_sleep_keep_buses(kKeepForWifi, true); // but for the sleeps the card is ready for
         (void)registerPrioritySleepWakeInterest(wifiPowerMessage, nullptr, nullptr);
+    }
     joinLoad();
     uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0;
     unsigned scans = 0, joinRounds = 0;

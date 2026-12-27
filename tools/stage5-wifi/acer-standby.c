@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Compiled with nw_mainline.c. Only the Ath12kWifi worker may call this.
-// The Acer keeps PCIe and RAM powered in s2idle. Tell the radio to stop
-// queuing traffic for a host which will not service the rings during sleep.
+// Nothing answers the card in a deep sleep, and a link that is in use then is lost until the next start. Whatever the
+// station is doing, bring the card to where it asks for nothing: firmware told to hold its traffic, transport in M3.
+// -EAGAIN means that something is still under way: let the stack run and ask again.
 #include "ath12k-src/mac.h"
 #include "ath12k-src/pci.h"
 #include "ath12k-src/mhi.h"
@@ -18,18 +19,17 @@ static int acer_mhi_pm(struct ath12k_base *ab, bool enter)
     if (enter == !!test_bit(ATH12K_MHI_SUSPEND, &pci->mhi_state))
         return 0;
 
-    // Startup allows 90 seconds. Sleep allows 350 ms including the radio
-    // acknowledgement (200 ms) and up to two waits for MHI state changes.
+    // Startup allows 90 seconds. Either change takes a few milliseconds.
     unsigned timeout = mhi->timeout_ms;
-    mhi->timeout_ms = 55;
+    mhi->timeout_ms = 500;
     if (enter)
         ath12k_mhi_suspend(pci);
     else
         ath12k_mhi_resume(pci);
     mhi->timeout_ms = timeout;
 
-    // A busy transport can stay awake. Do not send host wake over M3.
-    return !enter && test_bit(ATH12K_MHI_SUSPEND, &pci->mhi_state) ? -EIO : 0;
+    // A transport with a packet on its way refuses. Do not send host wake over M3.
+    return enter == !!test_bit(ATH12K_MHI_SUSPEND, &pci->mhi_state) ? 0 : enter ? -EAGAIN : -EIO;
 }
 
 static int acer_host_awake(struct ath12k *ar)
@@ -48,12 +48,16 @@ static int acer_radio_sleep(struct ath12k *ar)
     reinit_completion(&ab->htc_suspend);
     int rc = ath12k_wmi_wow_enable(ar);
     if (rc) return rc;
-    if (!wait_for_completion_timeout(&ab->htc_suspend, 200)) {
+    if (!wait_for_completion_timeout(&ab->htc_suspend, 1000)) {
         // A late acknowledgement must not leave the running host paused.
         acer_host_awake(ar);
         return -ETIMEDOUT;
     }
-    return test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags) ? 0 : -EAGAIN;
+    // A radio that still has something for the host says no. Linux asks up to ten times, 200 ms apart.
+    if (!test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags)) return -EAGAIN;
+    rc = acer_mhi_pm(ab, true);
+    if (rc) acer_host_awake(ar);
+    return rc;
 }
 
 // About two seconds after the last frame the WCN7850 stops waiting for the group frames which follow a beacon. It still
@@ -65,20 +69,26 @@ static int acer_station_keepalive(struct ath12k_link_vif *vif)
                                         vif->ahvif->ps ? 1 : WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
 }
 
-static bool acer_radio_ready(struct ath12k *ar)
+static bool acer_firmware_ready(struct ath12k *ar)
 {
-    return ar->ah->state == ATH12K_HW_STATE_ON &&
-           !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags) &&
+    return !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags) &&
            !test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags);
 }
 
-static int acer_station_pm(struct ath12k *ar, int enter)
+static bool acer_radio_ready(struct ath12k *ar)
+{
+    return ar->ah->state == ATH12K_HW_STATE_ON && acer_firmware_ready(ar);
+}
+
+static int acer_card_pm(struct ath12k *ar, int enter)
 {
     struct ath12k_base *ab = ar->ab;
     if (!ab->hw_params->supports_suspend ||
         !test_bit(WMI_TLV_SERVICE_WOW, ab->wmi_ab.svc_map))
         return -EOPNOTSUPP;
-    if (!acer_radio_ready(ar)) return -ENETDOWN;
+    // With Wi-Fi turned off the firmware still runs.
+    if (!acer_firmware_ready(ar) || (ar->ah->state != ATH12K_HW_STATE_ON && ar->ah->state != ATH12K_HW_STATE_OFF))
+        return enter ? -EAGAIN : -ENETDOWN;
 
     struct ath12k_link_vif *vif;
     int rc;
@@ -86,17 +96,19 @@ static int acer_station_pm(struct ath12k *ar, int enter)
         struct ath12k_link_vif *station = NULL;
         list_for_each_entry(vif, &ar->arvifs, list) {
             if (!vif->is_up) continue;
-            if (vif->ahvif->vdev_type != WMI_VDEV_TYPE_STA || station) return -EBUSY;
+            if (vif->ahvif->vdev_type != WMI_VDEV_TYPE_STA || station) return -EAGAIN;
             station = vif;
         }
-        if (!station || ar->scan.state != ATH12K_SCAN_IDLE ||
+        if (ar->scan.state != ATH12K_SCAN_IDLE ||
             atomic_read(&ar->dp.num_tx_pending) || atomic_read(&ar->num_pending_mgmt_tx))
-            return -EBUSY;
-        rc = ath12k_mac_vif_set_keepalive(station, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
-                                         WMI_STA_KEEPALIVE_INTERVAL_DEFAULT);
-        if (rc) return rc;
+            return -EAGAIN;
+        if (station) {
+            rc = ath12k_mac_vif_set_keepalive(station, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+                                             WMI_STA_KEEPALIVE_INTERVAL_DEFAULT);
+            if (rc) return rc;
+        }
         rc = acer_radio_sleep(ar);
-        if (!rc) return acer_mhi_pm(ab, true);
+        if (!rc) return 0;
     } else {
         rc = acer_mhi_pm(ab, false);
         if (rc) return rc;
@@ -104,7 +116,7 @@ static int acer_station_pm(struct ath12k *ar, int enter)
     }
     // Waiting pumps transport work, including disconnects. Walk the live
     // list again instead of keeping a link pointer across the wait.
-    if (!acer_radio_ready(ar)) return -ENETDOWN;
+    if (!acer_firmware_ready(ar)) return -ENETDOWN;
     list_for_each_entry(vif, &ar->arvifs, list) {
         if (!vif->is_up || vif->ahvif->vdev_type != WMI_VDEV_TYPE_STA) continue;
         int back = acer_station_keepalive(vif);
@@ -122,15 +134,23 @@ int nw_acer_wifi_standby(int enter)
     if (!hw || !hw->priv) return -ENODEV;
     if (enter) {
         lx_shared_spin_lock(&boundary_lock);
-        bool busy = stopping || !radio.enabled || radio.pending || teardown_active ||
-                    status.state != NW_STA_UP || scan_waiting || join_waiting ||
+        bool joining = status.state >= NW_STA_AUTH && status.state < NW_STA_UP;
+        bool busy = stopping || radio.pending || teardown_active || joining || scan_waiting || join_waiting ||
                     ui.operation || tx_count || p2p_roc.state != NW_ROC_IDLE;
         lx_shared_spin_unlock(&boundary_lock);
-        if (busy || READ_ONCE(wiphy_to_rdev(phy)->scan_req)) return -EBUSY;
+        // A scan of all channels takes up to 16 s. The supplicant repeats it after the sleep.
+        struct cfg80211_registered_device *rdev = wiphy_to_rdev(phy);
+        if (READ_ONCE(rdev->scan_req)) {
+            wiphy_lock(phy);
+            if (rdev->scan_req && rdev->ops->abort_scan) rdev_abort_scan(rdev, dev->ieee80211_ptr);
+            wiphy_unlock(phy);
+            busy = true;
+        }
+        if (busy) return -EAGAIN;
     }
     wiphy_lock(phy);
     struct ath12k *ar = ath12k_ah_to_ar(hw->priv, 0);
-    int rc = ar ? acer_station_pm(ar, enter) : -ENODEV;
+    int rc = ar ? acer_card_pm(ar, enter) : -ENODEV;
     wiphy_unlock(phy);
     return rc;
 }
