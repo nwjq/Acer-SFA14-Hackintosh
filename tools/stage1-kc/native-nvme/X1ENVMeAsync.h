@@ -14,6 +14,7 @@
 
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
                                       uint64_t *router);
+extern "C" void x1e_idle_soon(void);    // keeps idle cores ready for the answer, for a moment
 
 class X1ENVMeAsync {
 public:
@@ -285,6 +286,7 @@ private:
         static_cast<SQE *>(sq_.va)[tail_] = slot.command;
         tail_ = (tail_ + 1) % kEntries;
         __builtin_arm_dsb(0xf);
+        x1e_idle_soon();
         bar_->w32(sqDoorbell_, tail_);
     }
 
@@ -357,6 +359,7 @@ private:
             seen_ += n;
             IOLockUnlock(lock_);
             if (!n) return;
+            x1e_idle_soon();
             pump();
             finish(finished);
         }
