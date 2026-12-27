@@ -145,6 +145,7 @@ static constexpr uint32_t kGeniIos                = 0x908u;
 
 // DP controller AHB + AUX offsets (same IP layout as eDP 0x0AEA0000)
 static constexpr uint32_t kDpAhbHwVer             = 0x000u;
+static constexpr uint32_t kDpSwReset             = 0x010u;
 static constexpr uint32_t kDpAhbIntrStatus        = 0x020u;
 static constexpr uint32_t kDpAuxCtrl              = 0x230u;
 static constexpr uint32_t kDpAuxData              = 0x234u;
@@ -946,6 +947,7 @@ struct LinkTrainResult {
     uint8_t  v = 0, p = 0;
     uint8_t  status[6] = {};   /* DPCD 0x202..0x207 at the end */
     uint32_t readyFail = 0;    /* MAINLINK_READY value when a pattern never became ready */
+    uint32_t staleVideo = 0;
     uint8_t  tps = 0;
 };
 
@@ -1115,6 +1117,19 @@ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy,
         return invalid;
     }
     LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps);
+    // Firmware can leave VIDEO_READY asserted even after the AUX probe's reset.
+    // Only retry if the controller itself never entered TPS1. No sink training
+    // pattern has been written at this point. Link and pixel clocks are now on.
+    if (result.rc == -110 && result.stage == 1 && (result.readyFail & 1u)) {
+        const uint32_t stale = result.readyFail;
+        const uint32_t reset = dp.rd32(dp.ctx, kDpSwReset) & ~1u;
+        dp.wr32(dp.ctx, kDpSwReset, reset | 1u);
+        dp.delayUs(dp.ctx, 1000u);
+        dp.wr32(dp.ctx, kDpSwReset, reset);
+        dpAuxInit(dp);
+        result = dpTrainPatterns(dp, phy, rate, lanes, caps);
+        result.staleVideo = stale;
+    }
     uint8_t disable = 0u;
     if (!dpcdW(dp, 0x102u, &disable, 1u) && !result.rc) result.rc = -5;
     dp.wr32(dp.ctx, kDpStateCtrl, 0u);
@@ -2845,10 +2860,10 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
 
     KernMmioCtx dc{dp0};
     MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
-    const uint32_t reset = mmioRd32(dp0, 0x10u) & ~1u;
-    mmioWr32(dp0, 0x10u, reset | 1u);
+    const uint32_t reset = mmioRd32(dp0, kDpSwReset) & ~1u;
+    mmioWr32(dp0, kDpSwReset, reset | 1u);
     IOSleep(1);
-    mmioWr32(dp0, 0x10u, reset);
+    mmioWr32(dp0, kDpSwReset, reset);
     dpAuxInit(dio);
     uint8_t dpcd[16] = {};
     uint32_t dpcdIntr = 0u;
@@ -3045,6 +3060,8 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     LinkTrainResult lt{};
     if (linkRcgOk && ((cLink | cIntf) & kClkOffBit) == 0u) lt = dpLinkTrain(dio, pio, r, lanes, caps);
     else lt.rc = -19;
+    if (lt.staleVideo) IOLog("X1EDp%u: TPS1 timeout ready=0x%x after reset rc=%d stage=%d ready=0x%x\n",
+                             st->portIndex, lt.staleVideo, lt.rc, lt.stage, lt.readyFail);
     const uint32_t ml = mmioRd32(dp0, kDpMainlinkCtrl);
     const uint32_t cfg = mmioRd32(dp0, kDpConfigurationCtrl);
     unmapAll();

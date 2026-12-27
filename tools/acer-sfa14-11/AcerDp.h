@@ -1,8 +1,33 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "X1ETypecDp.h"
+#include "X1EUcsi.h"
 
 namespace acer_dp {
+static constexpr char kAcerDisplayFw[] = "/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/display";
+// Arc Display, RTK 7f46. The boot PMIC can read the partner's source PDOs.
+// A 45 W request alone does not identify a monitor.
+static inline bool displayContract(const x1e_batt::UcsiSession &s) {
+    const auto &p = s.conn[0];
+    return s.numConn && p.connected && p.power == 3 && p.request == 0x530384e1u;
+}
+static inline bool displaySupply(const x1e_batt::UcsiSession &s) {
+    const auto *p = s.sourcePdos;
+    return displayContract(s) && p[0] == 0x06e1912cu && p[1] == 0x0002d12cu &&
+           p[2] == 0x0003c12cu && p[3] == 0x0004b104u;
+}
+static inline x1e_batt::UcsiSession::PortCommand portCommand(const x1e_batt::UcsiSession &s,
+                                                            bool boot, bool displayFirmware) {
+    using Session = x1e_batt::UcsiSession;
+    if (!displayContract(s)) return Session::None;
+    if (boot) return Session::ReadSource;
+    // After the ADSP restart the display can be the data host as well as the
+    // power source. Reclaim only the data role, once for this attachment.
+    if (displayFirmware && s.conn[0].partnerFlags == 1 && s.conn[0].partnerType == 1)
+        return Session::RequestHost;
+    return Session::None;
+}
+
 constexpr uint32_t cursorSpace = (1600u << 16) | 2560u;
 
 // SFA14-11 has one Type-C retimer (DP0). DP2 is wired straight to the CS5263.

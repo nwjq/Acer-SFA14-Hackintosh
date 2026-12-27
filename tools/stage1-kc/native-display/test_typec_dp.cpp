@@ -283,6 +283,7 @@ struct MockSink {
     uint32_t intr = 0u;
     int      eqAdjustsNeeded = 1;
     bool     neverReady = false;
+    unsigned stale = 0, resets = 0;
 };
 void sinkEval(MockSink &m)
 {
@@ -307,6 +308,7 @@ uint32_t sinkRd(void *c, uint32_t off)
     using namespace x1e_typec_dp;
     if (off == kDpAhbIntrStatus) return m->intr;
     if (off == kDpAuxData) return uint32_t(m->reply[m->rdIdx < 17u ? m->rdIdx++ : 16u]) << 8;
+    if (off == kDpMainlinkReady && m->stale) return 0x8001u;
     if (off == kDpMainlinkReady) return m->neverReady ? 0u : (m->regs[kDpStateCtrl >> 2] << 3);
     return (off < 0x800u) ? m->regs[off >> 2] : 0u;
 }
@@ -314,6 +316,11 @@ void sinkWr(void *c, uint32_t off, uint32_t v)
 {
     auto *m = static_cast<MockSink *>(c);
     using namespace x1e_typec_dp;
+    if (off == kDpSwReset && !(v & 1u)) {
+        assert(m->regs[off >> 2] == (v | 1u));
+        ++m->resets;
+        if (m->stale) --m->stale;
+    }
     if (off == kDpAhbIntrStatus) { m->intr &= ~((v >> 1) & kDpIntrAny); return; }
     if (off == kDpAuxData) {
         if (v & kDpAuxDataRead) { m->rdIdx = 0u; return; }
@@ -429,12 +436,24 @@ void testPhyAndLinkTrain()
     assert(sk.regs[kDpStateCtrl >> 2] == 0u);
     assert(lt.status[0] == 0x77u && lt.status[1] == 0x77u && (lt.status[2] & 1u));
 
+    assert(sk.resets == 0u);
+    for (unsigned stale = 1; stale <= 2; ++stale) {
+        MockSink boot{};
+        boot.stale = stale;
+        MmioOps io{&boot, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(io);
+        lt = dpLinkTrain(io, pio, r, 4u, caps);
+        assert(lt.staleVideo == 0x8001u && boot.resets == 1u);
+        assert(lt.rc == (stale == 1u ? 0 : -110));
+        assert(boot.dpcd[0x102] == 0u && !boot.regs[kDpStateCtrl >> 2]);
+    }
+
     /* Controller never reports pattern ready -> -110 at CR stage */
     MockSink nr{}; nr.neverReady = true;
     MmioOps nio{&nr, sinkRd, sinkWr, auxDelay};
     dpAuxInit(nio);
     lt = dpLinkTrain(nio, pio, r, 4u, caps);
-    assert(lt.rc == -110 && lt.stage == 1);
+    assert(lt.rc == -110 && lt.stage == 1 && !nr.resets);
     assert(nr.regs[kDpStateCtrl >> 2] == 0u && nr.dpcd[0x102] == 0u);
     uint8_t invalidCaps[16] = {0, 0, 0, 1};
     assert(!validSinkCaps(invalidCaps));

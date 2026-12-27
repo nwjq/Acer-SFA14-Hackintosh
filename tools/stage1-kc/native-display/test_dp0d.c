@@ -24,7 +24,7 @@ enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
                 savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, narrowLink, wakePulse,
                 wakePulseLost, asleep, afterSleep, emptyAdapter,
-                adapterUnplugged, silent, screensOff, screensOffUnplugged, screensOffFirst,
+                adapterUnplugged, silent, wakeAfterTimeout, screensOff, screensOffUnplugged, screensOffFirst,
                 slowMonitor };
 static struct {
     enum Scenario scenario;
@@ -76,7 +76,11 @@ static unsigned simulatedSleep(unsigned seconds)
         sim.port = (sim.port & 256) | (sim.tick == 5 ? 4 : 5);
         sim.changes += 2;
     }
-    if (sim.tick == (sim.scenario == silent ? 2000 : 100)) stopping = 1;
+    if (sim.scenario == wakeAfterTimeout && sim.tick == 250) {
+        assert(sim.starts == 6 && sim.port == 1 && !sim.activations);
+        ++sim.changes;  // system wake, same plug and HPD
+    }
+    if (sim.tick == (sim.scenario == silent || sim.scenario == wakeAfterTimeout ? 2000 : 100)) stopping = 1;
     return 0;
 }
 
@@ -127,7 +131,7 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
             break;
         case 3:
             ++sim.probes;
-            if (sim.scenario == failAux || sim.scenario == silent ||
+            if (sim.scenario == failAux || sim.scenario == silent || (sim.scenario == wakeAfterTimeout && sim.tick < 250) ||
                 (sim.scenario == slowMonitor && sim.probes <= 15)) { errno = EIO; return -1; }
             sim.port &= ~1024;
             if ((sim.scenario == emptyAdapter && sim.tick < 60) ||
@@ -284,6 +288,8 @@ int main(void)
     assert(sim.activations == 2 && sim.checks == 1 && sim.port == 257);
     simulate(silent);           // left alone in the end
     assert(sim.starts == 6 && !sim.activations);
+    simulate(wakeAfterTimeout);
+    assert(sim.starts == 7 && sim.activations == 1 && sim.port == 257);
     simulate(screensOff);           // it sleeps and comes back, the port is kept
     assert(sim.starts == 1 && sim.activations == 2 && !sim.releases && sim.port == 257);
     simulate(screensOffUnplugged);

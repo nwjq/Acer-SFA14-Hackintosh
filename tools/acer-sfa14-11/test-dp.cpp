@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "AcerDp.h"
 #include <cassert>
+#include <cstring>
 #include <initializer_list>
 
 #define ACER_PANEL_TEST
@@ -158,7 +159,79 @@ static void testDesktopFallback() {
     select(256, 4, 1920); // Preserve a supported preferred mode.
 }
 
+static void testDisplayPower() {
+    using S = x1e_batt::UcsiSession;
+    S s{};
+    S::Stage target;
+    auto receive = [&](uint32_t cci, std::initializer_list<uint8_t> bytes) {
+        uint8_t buf[52] = {0x20, 1};
+        cci |= uint32_t(bytes.size()) << 8;
+        std::memcpy(buf + 4, &cci, 4);
+        if (bytes.size()) std::memcpy(buf + 16, bytes.begin(), bytes.size());
+        s.writing = false;
+        s.reading = true;
+        s.received(buf, sizeof(buf));
+    };
+    auto command = [&](bool boot, bool display) {
+        return s.next(true, target, acer_dp::portCommand(s, boot, display));
+    };
+    s.step = S::Capability;
+    receive(S::kDone, {0x46, 0x40, 0, 0, 2, 0x10});
+    assert(s.canReadPdos && s.numConn == 2);
+    s.step = S::Status;
+    receive(S::kDone, {0, 0, 0x2b, 0x20, 0xe1, 0x84, 3, 0x53, 2});
+    s.step = S::Idle;
+    assert(!acer_dp::displaySupply(s) && !command(false, false));
+    s.canReadPdos = false;
+    assert(!command(true, false));
+    s.canReadPdos = true;
+    s.cci = 4;
+    assert(command(true, false) == 0x20012 && target == S::Change);
+    s.cci = S::kBusy;
+    assert(!command(true, false));
+    s.cci = 0;
+    assert(!s.next(false, target, S::ReadSource));
+    assert(command(true, false) == 0x700810010ULL && target == S::SourcePdos);
+    s.sent(target);
+    receive(S::kDone, {0x2c, 0x91, 0xe1, 6, 0x2c, 0xd1, 2, 0,
+                       0x2c, 0xc1, 3, 0, 4, 0xb1, 4, 0});
+    assert(acer_dp::displaySupply(s));
+    for (auto &pdo : s.sourcePdos) {
+        pdo ^= 1;
+        assert(!acer_dp::displaySupply(s));
+        pdo ^= 1;
+    }
+    assert(command(true, false) == S::kCommandAck);
+    s.sent(target);
+    receive(S::kAck, {});
+    assert(!command(true, false));
+    auto &p = s.conn[0];
+    p.power = 0x13;
+    assert(!command(false, true) && !acer_dp::displaySupply(s));
+    p.power = 3;
+    p.partnerType = 2;
+    assert(!command(false, true));
+    p.partnerType = 1;
+    p.request ^= 1;
+    assert(!command(false, true) && !acer_dp::displaySupply(s));
+    p.request ^= 1;
+    assert(command(false, true) == 0x2810009 && target == S::SetHost);
+    s.sent(target);
+    receive(S::kDone | S::kFailure, {});
+    assert(command(false, true) == S::kCommandAck);
+    s.sent(target);
+    receive(S::kAck, {});
+    assert(s.step == S::Idle && !command(false, true));
+    s.cci = 2;
+    assert(command(false, true) == 0x10012 && target == S::Change);
+    s.sent(target);
+    receive(S::kDone | 2, {0, 0, 0, 0});
+    assert(!s.requestedHost && !s.queriedPdos && !s.sourcePdos[0]);
+    assert(!acer_dp::displaySupply(s));
+}
+
 int main() {
+    testDisplayPower();
     testDesktopFallback();
     testMirror();
     testExtendedDesktop();

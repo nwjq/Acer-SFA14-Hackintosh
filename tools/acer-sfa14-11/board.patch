@@ -263,6 +263,17 @@
          gX1EBattNeedStatus = false;
          x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
          publish = true;
+@@ -3638,5 +3704,9 @@ static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint64_t now)
+     UcsiSession::Stage target;
+-    const uint64_t control = session.next(enabled, target);
++    const auto stage = __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE);
++    const auto command = acer_dp::portCommand(session, stage == x1e_adsp_pas::StIdle,
++        stage == x1e_adsp_pas::StGlinkUp &&
++        __atomic_load_n(&x1e_adsp_pas::gSurveyDir, __ATOMIC_ACQUIRE) == acer_dp::kAcerDisplayFw);
++    const uint64_t control = session.next(enabled, target, command);
+     if (control) {
+         UcsiWriteReq request = {};
+         request.owner = kOwnerUcsi;
 @@ -3298,6 +3364,10 @@ static void x1eBattPublishIoreg()
          gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount, gX1EBattSnap.timeRxCount);
      gX1EDisplay->setProperty("X1EBattery", buf);
@@ -332,12 +343,34 @@
      if (gX1EQrtrEnabled)
          (void)x1eQrtrAttachLocked();
      if (!gX1EPmicChan)
-@@ -4529,6 +4627,8 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
+@@ -4214,9 +4306,18 @@ static int x1eAdspPasSysctl
+     int val = static_cast<int>(__atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE));
+     int err = sysctl_handle_int(oidp, &val, 0, req);
+     if (err || !req->newptr) return err;
+-    if (val != 1 && val != 2 && !(val >= 10 && val <= 15)) return EINVAL;
++    if (val != 1 && val != 2 && val != 3 && !(val >= 10 && val <= 15)) return EINVAL;
++    if (val == 3) {
++        if (!gX1EBattLock || __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) != x1e_adsp_pas::StIdle)
++            return EBUSY;
++        IOLockLock(gX1EBattLock);
++        auto *pan = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE);
++        const bool allowed = pan && pan->ucsi.step == x1e_batt::UcsiSession::Idle && acer_dp::displaySupply(pan->ucsi);
++        IOLockUnlock(gX1EBattLock);
++        if (!allowed) return ENODEV;
++    }
+     x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
+-    int rc = x1e_adsp_pas::triggerMode(val);
++    int rc = val == 3 ? x1e_adsp_pas::triggerMode(1, acer_dp::kAcerDisplayFw) : x1e_adsp_pas::triggerMode(val);
+     if (gX1EDisplay) {
+         char sbuf[1024];
+         x1e_adsp_pas::formatStatus(sbuf, sizeof(sbuf));
+@@ -4529,6 +4627,9 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
              tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].power, tp->ucsi.conn[1].request,
              tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].power, tp->ucsi.conn[2].request);
      }
 +    const size_t used = strlen(out);
-+    snprintf(out + used, sizeof(out) - used, " hdmiHPD=%d", gX1EDpConnectors.hpd());
++    snprintf(out + used, sizeof(out) - used, " displayPD=%d hdmiHPD=%d",
++             tp && acer_dp::displaySupply(tp->ucsi), gX1EDpConnectors.hpd());
      return SYSCTL_OUT(req, out, strlen(out) + 1u);
  }
  SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_typec_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -460,7 +493,7 @@
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
          x1eUseCores(x1e_power::CoreSpan::all);
          if (gX1ECpuFreqReady)
-@@ -4663,7 +4819,16 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+@@ -4663,7 +4819,21 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
              acknowledgeSleepWakeNotification(messageArgument);
          return kIOReturnSuccess;
      }
@@ -469,6 +502,11 @@
 +        messageArgument = nullptr;
 +        [[fallthrough]];
      case kIOMessageSystemWillPowerOn: {
++        // The controller can lose power without a new HPD edge. Restart even
++        // if the service exhausted its retries before sleep.
++        if (messageType == kIOMessageSystemWillPowerOn && gX1EDpConnectors.request() &&
++            !__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE))
++            __atomic_add_fetch(&gX1EDpRecoveries, 1u, __ATOMIC_RELEASE);
 +        acerDspStandby(false);
 +        acerAdspStandby(false);
 +        acerEcStandby(false);
