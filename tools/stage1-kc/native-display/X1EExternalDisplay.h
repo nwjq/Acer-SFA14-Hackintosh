@@ -43,6 +43,7 @@ bool XnuDisplay::startExternalHead(IOService *provider)
     fDpuCursorVa = fPanel->fDpuCursorVa + 16384u;
     fDpuCursorFmt = fPanel->fDpuCursorFmt;
     fDpuCursorUnpack = fPanel->fDpuCursorUnpack;
+    fDpuVigOrigFmt = fPanel->fDpuVigOrigFmt;
     fDpuVigOrigOp = fPanel->fDpuVigOrigOp;
     fDpuVigOrigUbwc = fPanel->fDpuVigOrigUbwc;
     fDpuVigOrigFetch = fPanel->fDpuVigOrigFetch;
@@ -265,7 +266,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
 }
 
 bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt, uint32_t unpack,
-                                    uint32_t width, uint32_t height)
+                                    uint32_t width, uint32_t height, uint32_t pixelOffset, uint32_t metaStride)
 {
     using namespace x1e_typec_dp;
     const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
@@ -296,7 +297,8 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
         dpuVbifClient(9);
         dpuVbifClient(13);
     }
-    programVig01LinearLocked(iova, stride, fmt, unpack);
+    if (metaStride) programVig01UbwcLocked(iova, pixelOffset, stride, metaStride);  // compressed
+    else programVig01LinearLocked(iova, stride, fmt, unpack);
     __atomic_store_n(&gX1EDp0Mirror, now, __ATOMIC_RELEASE);
     uint32_t flush = mirrorPipeFlush(now);
     if (moves) flush |= dpuExternalStage(fDpuMdp, now, fVideoLayers != 0u);

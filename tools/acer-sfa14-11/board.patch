@@ -353,9 +353,9 @@
      if (gX1EQrtrEnabled)
          (void)x1eQrtrAttachLocked();
      if (!gX1EPmicChan)
-@@ -4221,6 +4309,8 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
-             tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].altMid[0],
-             tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
+@@ -4529,6 +4627,8 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
+             tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].power, tp->ucsi.conn[1].request,
+             tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].power, tp->ucsi.conn[2].request);
      }
 +    const size_t used = strlen(out);
 +    snprintf(out + used, sizeof(out) - used, " hdmiHPD=%d", gX1EDpConnectors.hpd());
@@ -723,9 +723,9 @@
      }
      if (fDpuCtlLock && !fPanel) {
          IOLockFree(fDpuCtlLock);
-@@ -5852,9 +6079,14 @@ void XnuDisplay::adrenoSetScanoutUbwc(bool enabled)
+@@ -5919,9 +6192,14 @@ void XnuDisplay::adrenoSetScanoutUbwc(bool enabled)
          return;
-     // The size keeps an external display's framebuffers linear: its pipes do not decode UBWC.
+     // Framebuffers of this size are compressed whichever display they are for: Metal does not know. Both decode them.
      const uintptr_t size = (static_cast<uintptr_t>(fVideo.v_width) << 16) | (fVideo.v_height & 0xFFFFu);
 +    // WindowServer draws in the size of the current timing, so all of them count.
 +    uint32_t timings[acer_panel::presetCount];
@@ -1009,14 +1009,15 @@
          if (!fFrames++ && !fPanel)
              PE_initialize_console(nullptr, kPEDisableScreen);
          uint64_t now = mach_absolute_time(), gap = 0;
-@@ -7448,8 +7816,10 @@ void XnuDisplay::copyLoop()
+@@ -7540,9 +7961,11 @@ void XnuDisplay::copyLoop()
                  preUbwc.matched = false;
              }
          };
--        if (preUbwc.matched && (!preUbwc.firstPa || preUbwc.width != fVideo.v_width ||
--                               preUbwc.height != fVideo.v_height || !preUbwc.totalBytes ||
 +        // Surface IDs are used again: a copy of another size is what the ID's former surface left.
-+        if (preUbwc.matched && (!preUbwc.firstPa || !acerFrame(preUbwc.width, preUbwc.height) ||
+         if (preUbwc.matched && (!preUbwc.firstPa || !(fPanel ? x1e_typec_dp::externalSurface(preUbwc.width, preUbwc.height,
+-                                                          fPanelWidth, fPanelHeight) :
+-                               preUbwc.width == fVideo.v_width && preUbwc.height == fVideo.v_height) || !preUbwc.totalBytes ||
++                                                          fPanelWidth, fPanelHeight) : acerFrame(preUbwc.width, preUbwc.height)) ||
 +                               preUbwc.width != ioSurfaceWidth(surface) ||
 +                               preUbwc.height != ioSurfaceHeight(surface) || !preUbwc.totalBytes ||
                                 preUbwc.totalBytes > kDpuSmmuSlotBytes))

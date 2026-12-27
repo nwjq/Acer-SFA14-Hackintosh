@@ -421,7 +421,7 @@ private:
     bool startExternalHead(IOService *provider);
     static IOReturn externalLinkGated(OSObject *, void *, void *, void *, void *);
     bool flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt, uint32_t unpack,
-                            uint32_t width, uint32_t height);
+                            uint32_t width, uint32_t height, uint32_t pixelOffset, uint32_t metaStride);
     // The refresh rate of the timing published (boot-arg droidvm-display-hz, 30 to 240): defaults to 120 Hz, and exposes
     // standard refresh modes up to the host panel's active rate in TimingElements so macOS Display Settings can switch live
     // without jumping to an unsupported higher rate stored in old WindowServer preferences.
@@ -5903,11 +5903,12 @@ bool XnuDisplay::adrenoQuerySurfaceFence(uint64_t firstPa, x1e_gpu::X1ESurfaceFe
 
 bool XnuDisplay::adrenoLookupScanoutUbwc(uint32_t sid, x1e_gpu::X1EScanoutUbwcLookup *out)
 {
-    if (!out || !sid || !fAdrenoSvc) {
+    IOService *const gpu = fPanel ? fPanel->fAdrenoSvc : fAdrenoSvc;
+    if (!out || !sid || !gpu) {
         if (out) memset(out, 0, sizeof(*out));
         return false;
     }
-    return fAdrenoSvc->callPlatformFunction("X1EGpuLookupScanoutUbwc", false,
+    return gpu->callPlatformFunction("X1EGpuLookupScanoutUbwc", false,
                                             reinterpret_cast<void *>(static_cast<uintptr_t>(sid)),
                                             out, nullptr, nullptr) == kIOReturnSuccess && out->matched;
 }
@@ -5916,7 +5917,7 @@ void XnuDisplay::adrenoSetScanoutUbwc(bool enabled)
 {
     if (!fAdrenoSvc)
         return;
-    // The size keeps an external display's framebuffers linear: its pipes do not decode UBWC.
+    // Framebuffers of this size are compressed whichever display they are for: Metal does not know. Both decode them.
     const uintptr_t size = (static_cast<uintptr_t>(fVideo.v_width) << 16) | (fVideo.v_height & 0xFFFFu);
     (void)fAdrenoSvc->callPlatformFunction("X1EGpuSetScanoutUbwc", false,
                                            reinterpret_cast<void *>(enabled ? size : 0u),
@@ -7522,10 +7523,10 @@ void XnuDisplay::copyLoop()
         uint32_t frameGpuWaitUs = 0;
         bool frameLateWork = false;
         x1e_gpu::X1EScanoutUbwcLookup preUbwc{};
-        const int curUbwcMode = fPanel ? 0 : __atomic_load_n(&gX1EDpuUbwc, __ATOMIC_ACQUIRE);
-        if (!fGpu.ready() && fDpuFlipMode >= 2u && fDpuSmmuReady && fAdrenoSvc) {
+        const int curUbwcMode = __atomic_load_n(&gX1EDpuUbwc, __ATOMIC_ACQUIRE);
+        if (!fGpu.ready() && fDpuFlipMode >= 2u && fDpuSmmuReady && (fPanel || fAdrenoSvc)) {
             const bool wantUbwcFlag = (curUbwcMode >= 2);
-            if (wantUbwcFlag != fDpuUbwcSynced) {
+            if (!fPanel && wantUbwcFlag != fDpuUbwcSynced) {
                 adrenoSetScanoutUbwc(wantUbwcFlag);
                 fDpuUbwcSynced = wantUbwcFlag;
             }
@@ -7539,8 +7540,9 @@ void XnuDisplay::copyLoop()
                 preUbwc.matched = false;
             }
         };
-        if (preUbwc.matched && (!preUbwc.firstPa || preUbwc.width != fVideo.v_width ||
-                               preUbwc.height != fVideo.v_height || !preUbwc.totalBytes ||
+        if (preUbwc.matched && (!preUbwc.firstPa || !(fPanel ? x1e_typec_dp::externalSurface(preUbwc.width, preUbwc.height,
+                                                          fPanelWidth, fPanelHeight) :
+                               preUbwc.width == fVideo.v_width && preUbwc.height == fVideo.v_height) || !preUbwc.totalBytes ||
                                preUbwc.totalBytes > kDpuSmmuSlotBytes))
             releasePreUbwc();
         if (fGpu.ready()) {
@@ -9525,7 +9527,7 @@ void XnuDisplay::programVig01UbwcLocked(uint32_t iova, uint32_t pixelOffset, uin
     const uint32_t ubwcFetch = (fDpuVigOrigFetch & ~(7u << 18)) | (4u << 18); // HBB=16 -> 16-12=4 -> 0x00100087
     static constexpr uint32_t kPipes[2] = {0x4000u, 0x6000u};
     for (uint32_t i = 0u; i < 2u; ++i) {
-        const uint32_t pipe = kPipes[i];
+        const uint32_t pipe = fPanel ? fExternalPipe + i * 0x2000u : kPipes[i];
         fDpuMdp[(pipe + 0x14u) / 4u] = iova + pixelOffset;
         fDpuMdp[(pipe + 0x1Cu) / 4u] = iova;
         fDpuMdp[(pipe + 0x24u) / 4u] = pixelStride;
@@ -9929,7 +9931,8 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         return false;
     }
 
-    const int ubwcMode = fPanel ? 0 : __atomic_load_n(&gX1EDpuUbwc, __ATOMIC_ACQUIRE);
+    int ubwcMode = __atomic_load_n(&gX1EDpuUbwc, __ATOMIC_ACQUIRE);
+    if (fPanel && ubwcMode < 2) ubwcMode = 0;   // the test picture is the panel's
     IOMemoryDescriptor *mem = nullptr;
     bool ownsMemRef = false;
     bool isUbwc = false;
@@ -10165,7 +10168,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         if (fVideoNew) videoPrepare();
         IOLockLock(fDpuCtlLock);
         const bool shown = flipExternalLocked(iova, static_cast<uint32_t>(rowBytes), fmtInfo.srcFmt,
-                                              fmtInfo.unpack, width, height);
+                                              fmtInfo.unpack, width, height, pixelOffset, metaStride);
         IOLockUnlock(fDpuCtlLock);
         if (!shown) return false;
         if (width != fDpuScaledW || height != fDpuScaledH) {
