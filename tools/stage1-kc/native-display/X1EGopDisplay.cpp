@@ -9829,8 +9829,8 @@ void XnuDisplay::dpuVbifClient(uint32_t client)
     v[0x200u / 4u] = v[0x200u / 4u] & ~(1u << client);
 }
 
-// With the flip's registers: the video's pipes, and the mixer stage they need. The desktop lies over it by its alpha. Returns
-// the CTL_FLUSH bits.
+// With the flip's registers: the video's pipes, and the mixer stage they need. The desktop lies over it by its alpha, which
+// CoreAnimation has not multiplied its colours by for a display. Returns the CTL_FLUSH bits.
 uint32_t XnuDisplay::videoStageLocked()
 {
     using namespace x1e_dpu_video;
@@ -9870,7 +9870,7 @@ uint32_t XnuDisplay::videoStageLocked()
                 reg(mixer + kBlend + stage * kStage) = 0x100u;               // the video, opaque
                 reg(mixer + kBlend + stage * kStage + 4u) = 0x00ff0000u;
                 if (above) continue;
-                reg(mixer + kBlend + kDesktop * kStage) = 0x600u;            // the desktop, premultiplied
+                reg(mixer + kBlend + kDesktop * kStage) = 0x602u;            // the desktop, by its alpha
                 reg(mixer + kBlend + kDesktop * kStage + 4u) = 0x00ff0000u;
             }
         }

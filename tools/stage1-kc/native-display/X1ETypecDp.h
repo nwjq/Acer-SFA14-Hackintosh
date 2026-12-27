@@ -1748,7 +1748,7 @@ static inline uint32_t dpuExternalStage(volatile uint32_t *mdp, uint32_t opts, b
         mdp[(mixer + 0x20u) / 4u] = 0x100u;             // the lowest is opaque
         mdp[(mixer + 0x24u) / 4u] = 0x00ff0000u;
         if (!video) continue;
-        mdp[(mixer + 0x38u) / 4u] = 0x600u;             // the desktop over it, premultiplied
+        mdp[(mixer + 0x38u) / 4u] = 0x602u;             // the desktop over it, not premultiplied
         mdp[(mixer + 0x3cu) / 4u] = 0x00ff0000u;
     }
     const uint32_t before = mdp[control + kCtlFetchActive / 4u];

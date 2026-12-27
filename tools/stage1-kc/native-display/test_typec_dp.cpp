@@ -1066,7 +1066,7 @@ void testDpuMirror()
     assert(dpuExternalStage(mdp, plain, true) == (ctlAndMixers | vigs | dmas));
     assert(mdp[(kMdpCtl1 + kCtlLayerLm2) / 4] == 0x09c00080u && mdp[(kMdpCtl1 + kCtlLayerExt2Lm2) / 4] == 0x33u);
     assert(mdp[(kMdpCtl1 + kCtlFetchActive) / 4] == 0xc000eu);
-    assert(mdp[(kMdpLm2 + 0x20) / 4] == 0x100u && mdp[(kMdpLm3 + 0x38) / 4] == 0x600u);
+    assert(mdp[(kMdpLm2 + 0x20) / 4] == 0x100u && mdp[(kMdpLm3 + 0x38) / 4] == 0x602u);
     dpuExternalCursorLayer(mdp, plain, false);
     assert(mdp[(kMdpCtl1 + kCtlLayerLm2) / 4] == 0x09000080u && mdp[(kMdpCtl1 + kCtlFetchActive) / 4] == 0xc000cu);
     assert(dpuExternalStage(mdp, plain, false) == (ctlAndMixers | vigs | dmas));
