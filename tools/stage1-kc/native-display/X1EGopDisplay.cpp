@@ -4956,6 +4956,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     case kIOMessageSystemWillSleep: {
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
         x1e_adsp_pas::keepReferenceClock();
+        x1e_sleep_keep_buses(kKeepForDisplay, gX1EDpConnectors.request() != 0u); // only the internal panel is rebuilt after the sleep
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
             if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE))

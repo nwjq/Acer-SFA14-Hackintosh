@@ -2,13 +2,20 @@
 #pragma once
 // Firmware starts the SuperSpeed half of all three USB-C PHYs and leaves the PLLs running with nothing plugged in. Stop
 // the ones without a device and start them again when one arrives. The order and the registers are those of Linux
-// phy-qcom-qmp-combo.c (usb_power_off, usb_power_on): the PHY keeps its settings, so starting it needs no tables.
+// phy-qcom-qmp-combo.c (usb_power_off, usb_power_on): the PHY keeps its settings, so starting it needs no tables. Only
+// lane B loses its own in a sleep without the core supply. The firmware gives both lanes the same ones, and lane A keeps them.
 // USB 2 runs through another PHY. A device that comes up there first tries SuperSpeed again on the port reset.
+
+// Kernel: the next sleep leaves the buses and the core supply on for whoever asks. Bit 0 is the wireless card's.
+enum : uint32_t { kKeepForUsbC = 1u << 1, kKeepForVideo = 1u << 2, kKeepForDisplay = 1u << 3 };
+extern "C" void x1e_sleep_keep_buses(uint32_t who, bool keep);
+
 namespace x1e_usb_phy {
 constexpr uint32_t kPcs = 0x1400, kReset = 0x00, kStatus = 0x14, kPower = 0x40, kStart = 0x44; // PCS, layout v6 n4
 constexpr uint32_t kNotReady = 1u << 6, kSerdesAndPcs = 3u;
 constexpr unsigned kPartnerDfp = 1; // UCSI connector partner type: the other side is the host or a plain charger
 constexpr uint32_t kLanes = x1e_typec_dp::kQmpComTypecCtrl, kLanesByUs = 2u, kLanesSwapped = 3u;
+constexpr uint32_t kLaneA = 0x400, kLaneB = 0xa00; // transmitter and receiver
 
 struct Port {
     x1e_adsp_pas::Window regs{};
@@ -77,6 +84,10 @@ static void set(unsigned index, bool on)
         }
         if (x1e_typec_dp::gRetimerPower) x1e_typec_dp::gRetimerPower(index, true); // sets its lanes to match
         wr(kPower, rd(kPower) | 1u);
+        for (uint32_t a = kLaneA, b = kLaneB; a < kLaneB; a += 4u, b += 4u) {
+            const uint32_t value = port.regs.rd32(a);
+            if (port.regs.rd32(b) != value) port.regs.wr32(b, value);
+        }
         wr(kReset, rd(kReset) & ~1u);
         wr(kStart, rd(kStart) | kSerdesAndPcs);
         port.bad = !ready();
@@ -96,14 +107,19 @@ static void update(const x1e_batt::UcsiSession &ucsi)
     }
     // A change being read must not switch a port that stays as it was.
     if (ucsi.active() || ucsi.notified) {
-        if (ucsi.notified)
+        if (ucsi.notified) {
             for (unsigned i = 0; i < x1e_typec_dp::kPortCount && i < ucsi.numConn; ++i) set(i, true);
+            x1e_sleep_keep_buses(kKeepForUsbC, true);
+        }
         return;
     }
+    bool used = false;
     for (unsigned i = 0; i < x1e_typec_dp::kPortCount; ++i) {
         const bool on = !gEnabled || needed(ucsi, i);
         if (on && !gPorts[i].off && turn(i)) set(i, false); // started before it was known which way round the plug is
         set(i, on);
+        used |= !gPorts[i].off;
     }
+    x1e_sleep_keep_buses(kKeepForUsbC, used); // or a drive or a display would be cut off in its sleep
 }
 } // namespace x1e_usb_phy
