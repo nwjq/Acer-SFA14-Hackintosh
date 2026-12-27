@@ -240,6 +240,13 @@ private:
     void park();
     static void wakeEntry(thread_call_param_t self, thread_call_param_t);
     void restore_power_saving();
+    // The table that says where each block lies does not fit into the SSD, which has no memory chip of its own. It works
+    // with some of ours, and without it reads the table from flash again and again.
+    static constexpr uint32_t kLentChunk = 4u << 20, kLentChunks = 16u;
+    DMA lent_[kLentChunks], lent_list_;
+    uint32_t lent_pages_ = 0, lent_count_ = 0;
+    void offer_memory(const uint8_t *identify);
+    bool lend_memory(bool again);
     void start_async();
     Mapping bar_;
     uint32_t dstrd_ = 0;
@@ -613,6 +620,54 @@ X1ENVMeBlock::create_polled_queue()
     return create_queue(kIOQueueID, kIOEntries, io_.cq.pa, io_.sq.pa, false);
 }
 
+// Identify Controller says how much it wants, the least it can use and in what pieces (HMPRE, HMMIN, HMMINDS, HMMAXD).
+void
+X1ENVMeBlock::offer_memory(const uint8_t *identify)
+{
+    struct Range { uint64_t at; uint32_t pages, zero; };
+    const uint32_t wants = OSReadLittleInt32(identify, 272), least = OSReadLittleInt32(identify, 276);
+    const uint32_t piece = OSReadLittleInt32(identify, 332), most = OSReadLittleInt16(identify, 336);
+    constexpr uint32_t chunk = kLentChunk / kPageSize;
+    if (!wants || piece > chunk || !lent_list_.alloc(kPageSize)) {
+        return;
+    }
+    auto *list = static_cast<Range *>(lent_list_.va);
+    while (lent_pages_ < wants && lent_count_ < kLentChunks && (!most || lent_count_ < most) && lent_[lent_count_].alloc(kLentChunk)) {
+        list[lent_count_] = { lent_[lent_count_].pa, chunk, 0 };
+        lent_count_++;
+        lent_pages_ += chunk;
+    }
+    IOFlushProcessorCache(kernel_task, (IOVirtualAddress)lent_list_.va, kPageSize);
+    __builtin_arm_dsb(0xf);
+    const bool ok = lent_pages_ >= least && lend_memory(false);
+    IOLog("[x1e-nvme] the SSD wants %u KiB of memory, at least %u, and %s %u\n", wants * 4u, least * 4u, ok ? "has" : "did not take",
+          lent_pages_ * 4u);
+    if (!ok) {
+        for (uint32_t i = 0; i < lent_count_; i++) {
+            lent_[i].release();
+        }
+        lent_count_ = lent_pages_ = 0;
+    }
+}
+
+// Set Features, Host Memory Buffer. Nothing here writes to that memory, so after a reset it still holds what the SSD left.
+bool
+X1ENVMeBlock::lend_memory(bool again)
+{
+    if (!lent_count_) {
+        return true;
+    }
+    SQE c = {};
+    c.cdw0 = 0x09;
+    c.cdw10 = 0x0d;
+    c.cdw11 = again ? 3 : 1;
+    c.cdw12 = lent_pages_;
+    c.cdw13 = (uint32_t)lent_list_.pa;
+    c.cdw14 = (uint32_t)(lent_list_.pa >> 32);
+    c.cdw15 = lent_count_;
+    return submit(admin_, c, nullptr) == 0;
+}
+
 // A command did not come back. Stop the SSD, which then forgets all of them, start it as at boot and send what was out
 // once more. Power saving of its own is a setting of the boot and stays off from here on. Caller holds io_lock_.
 bool
@@ -626,7 +681,7 @@ X1ENVMeBlock::restart_controller(const char *why)
     if (async_on_) {
         async_.hold();
     }
-    const bool ok = link_.finish([this](uint32_t ms) { pause(ms); }) && enable_controller() && create_polled_queue() &&
+    const bool ok = link_.finish([this](uint32_t ms) { pause(ms); }) && enable_controller() && (lend_memory(true), create_polled_queue()) &&
         (!async_on_ || create_queue(X1ENVMeAsync::kQueueID, X1ENVMeAsync::kEntries, async_.cqAddress(), async_.sqAddress(), true));
     io_.lost = !ok;
     if (slept && ok) {
@@ -839,6 +894,7 @@ X1ENVMeBlock::adopt_controller()
         if (limits[77] && limits[77] < 32) {
             max_transfer_ = (uint64_t)kPageSize << limits[77];      // MDTS
         }
+        offer_memory(limits);
         const uint8_t *id = static_cast<const uint8_t *>(ident.va);
         copy_trimmed(product_, sizeof(product_), id + 24, 40);
         copy_trimmed(revision_, sizeof(revision_), id + 64, 8);
@@ -1349,6 +1405,10 @@ X1ENVMeBlock::start(IOService *provider)
 void
 X1ENVMeBlock::free()
 {
+    for (DMA &chunk : lent_) {
+        chunk.release();
+    }
+    lent_list_.release();
     bounce_.release();
     prp_list_.release();
     io_.release();
