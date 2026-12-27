@@ -46,6 +46,8 @@ extern "C" {
 int x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size);
 int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void x1e_adsp_fw_close(void *handle);
+uint32_t x1e_sleep_rpmh_get_mask(void);
+bool x1e_sleep_rpmh_set_mask(uint32_t mask);
 }
 
 namespace x1e_adsp_pas {
@@ -1336,6 +1338,28 @@ static inline size_t formatStatus(char *buf, size_t cap)
     }
     buf[pos] = '\0';
     return pos;
+}
+
+// Before a system sleep. The always-on processor has a deeper sleep still, without the reference clock. Others saw this chip
+// reset itself after about an hour of it, and use less power without it (github.com/justririll/x1e-sleep). One line in a boot
+// turns it off. Without an answer the core supply stays on, which keeps that sleep away too.
+static void keepReferenceClock()
+{
+    static bool told;
+    if (told) return;
+    if (mapBaseWindows()) {
+        X1EScmLockGuard guard(3u, 300u, false);
+        QcomQmp qmp{};
+        qcom_qmp_init(&qmp, reinterpret_cast<volatile uint32_t *>(gAossW.va), kAossSize, kickAop, nullptr);
+        for (unsigned t = 0; t < 100u && qcom_qmp_step(&qmp) > 0 && qmp.state != QcomQmpOpen; ++t) IOSleep(5);
+        if (qmp.state == QcomQmpOpen && qcom_qmp_send(&qmp, "{class: aoss_slp, res: sleep, val: disable}") == QcomQmpSending) {
+            for (unsigned t = 0; t < 100u && qcom_qmp_step(&qmp) != QcomQmpOpen; ++t) IOSleep(5);
+            told = qmp.state == QcomQmpOpen;
+            if (!told) qcom_qmp_abandon(&qmp);
+        }
+    }
+    if (!told && x1e_sleep_rpmh_set_mask(x1e_sleep_rpmh_get_mask() & 0xfffu))
+        IOLog("[x1e-sleep] the always-on processor did not answer, so the core supply stays on\n");
 }
 
 } // namespace x1e_adsp_pas

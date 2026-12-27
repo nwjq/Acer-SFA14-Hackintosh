@@ -4955,6 +4955,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         return kIOReturnSuccess;
     case kIOMessageSystemWillSleep: {
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
+        x1e_adsp_pas::keepReferenceClock();
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
             if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE))
