@@ -11,6 +11,14 @@ static int gState; // 0 not looked up, 1 usable, -1 missing
 static uint32_t gFixedMhz, gVotedMhz, gEpoch, gVotes, gFailed;
 static uint64_t gRetryAt; // the last vote got no answer, so the memory may still run at another clock
 
+// The firmware starts the machine with these buses at clocks that nobody takes back, and nothing gains from them: the
+// SSD reads 4 GB/s and writes 2.7 at the lowest one too, but a sixth of that at the highest. The processors behind them
+// vote for themselves. After a system sleep x1e_rpmh_sleep.h leaves them at the lowest as well.
+static constexpr const char *kFirmwareOnly[] = { "SN1", "SN2", "SN3", "PC0", "CO0", "LP0" };
+static constexpr uint32_t kLowest = 1u << 30 | 1u << 29 | 1u;
+static uint32_t gBus[6];
+static unsigned gBuses; // that still have the firmware's vote
+
 static bool lookup()
 {
     using namespace x1e_adsp_pas;
@@ -25,6 +33,10 @@ static bool lookup()
         }
         bool ok = qcom_cmd_db_find(copy, kCmdDbSize, "SH0", &gSh0) == 0 &&
                   qcom_cmd_db_find(copy, kCmdDbSize, "MC0", &gMc0) == 0;
+        for (const char *name : kFirmwareOnly) {
+            QcomRpmhResource bus{};
+            if (qcom_cmd_db_find(copy, kCmdDbSize, name, &bus) == 0) gBus[gBuses++] = bus.address;
+        }
         const QcomRpmhResource *r[2] = { &gSh0, &gMc0 };
         for (unsigned i = 0; ok && i < 2u; ++i) { // auxiliary data: le32 unit, le16 width, u8 clock domain
             gUnit[i] = { r[i]->levels[0] | static_cast<uint32_t>(r[i]->levels[1]) << 16, r[i]->levels[2] };
@@ -47,21 +59,15 @@ static uint32_t encode(uint32_t mhz, unsigned which)
     return 1u << 30 | 1u << 29 | vote;
 }
 
-// Thread context. Returns without waiting for the memory controller beyond the two milliseconds of a normal switch.
-static void set(uint32_t mhz)
+// Up to four votes in one go. False without an answer in 2 ms. The caller holds the lock.
+static bool request(const uint32_t *addrs, const uint32_t *vals, unsigned count)
 {
     using namespace x1e_adsp_pas;
-    if (!lookup()) return;
-    X1ERpmhLockGuard guard(0);
-    if (!guard.locked) return;
-    const uint32_t epoch = __atomic_load_n(&guard.shared->memoryVoteEpoch, __ATOMIC_ACQUIRE);
-    if (gRetryAt ? mach_absolute_time() < gRetryAt : mhz == gVotedMhz && epoch == gEpoch) return;
-    const uint32_t addrs[2] = { gSh0.address, gMc0.address }, vals[2] = { encode(mhz, 0u), encode(mhz, 1u) };
     const QcomRscLayout layout = qcom_rsc_layout(gRscW.rd32(0));
     constexpr unsigned kTcs = 1u;
     constexpr uint32_t bit = 1u << kTcs;
-    QcomRpmhWrite writes[16]{};
-    const unsigned n = qcom_rpmh_active_request(&layout, kTcs, addrs, vals, 2u, writes, 16u);
+    QcomRpmhWrite writes[18]{};
+    const unsigned n = qcom_rpmh_active_request(&layout, kTcs, addrs, vals, count, writes, 18u);
     const uint32_t enabled = gRscW.rd32(kRscTcsOff);
     if (!(enabled & bit)) gRscW.wr32(kRscTcsOff, enabled | bit);
     gRscW.wr32(kRscTcsOff + layout.irq_clear, bit);
@@ -71,8 +77,23 @@ static void set(uint32_t mhz)
         done = gRscW.rd32(kRscTcsOff + layout.irq_status) & bit;
         if (!done) IODelay(5);
     }
-    const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16u);
+    const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 18u);
     for (unsigned i = 0; i < m; ++i) gRscW.wr32(kRscTcsOff + writes[i].offset, writes[i].value);
+    return done;
+}
+
+// Thread context. Returns without waiting for the memory controller beyond the two milliseconds of a normal switch.
+static void set(uint32_t mhz)
+{
+    using namespace x1e_adsp_pas;
+    if (!lookup()) return;
+    X1ERpmhLockGuard guard(0);
+    if (!guard.locked) return;
+    const uint32_t epoch = __atomic_load_n(&guard.shared->memoryVoteEpoch, __ATOMIC_ACQUIRE);
+    if (gRetryAt ? mach_absolute_time() < gRetryAt : mhz == gVotedMhz && epoch == gEpoch) return;
+    while (gBuses && request(&gBus[gBuses - 1u], &kLowest, 1u)) --gBuses;
+    const uint32_t addrs[2] = { gSh0.address, gMc0.address }, vals[2] = { encode(mhz, 0u), encode(mhz, 1u) };
+    bool done = request(addrs, vals, 2u);
     ++gVotes;
     if (!done) {
         if (++gFailed <= 20u) IOLog("[x1e-power] no answer to the vote for %u MHz of memory clock, %u of %u\n", mhz, gFailed, gVotes);

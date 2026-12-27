@@ -194,7 +194,7 @@ static Image gDtbImg{}, gMainImg{};
 static Window gSmemW{}, gMutexW{}, gIpccW{}, gAossW{}, gRscW{};
 static QcomRpmhResource gCx{}, gMx{}, gNsp{};
 static QcomRpmhResource gCo0{}, gSh0{}, gMc0{}, gXo{};
-static uint32_t gCxMax = 0, gMxMax = 0, gNspMax = 0;
+static uint32_t gCxMax = 0, gCxNominal = 0, gMxMax = 0, gNspMax = 0;
 static bool gRailsLookedUp = false;
 
 static inline uint32_t ipccId(uint32_t client, uint32_t sig)
@@ -394,6 +394,7 @@ static bool lookupRails()
                      qcom_cmd_db_find(copy, kCmdDbSize, "mxc.lvl", &gMx) == 0 &&
                      qcom_cmd_db_find(copy, kCmdDbSize, "nsp.lvl", &gNsp) == 0 &&
                      qcom_rpmh_level_index(&gCx, 0xFFFFFFFFu, &gCxMax) == 0 &&
+                     qcom_rpmh_level_index(&gCx, 0x100u, &gCxNominal) == 0 &&
                      qcom_rpmh_level_index(&gMx, 0xFFFFFFFFu, &gMxMax) == 0 &&
                      qcom_rpmh_level_index(&gNsp, 0xFFFFFFFFu, &gNspMax) == 0);
     (void)qcom_cmd_db_find(copy, kCmdDbSize, "CO0", &gCo0);
@@ -456,7 +457,8 @@ static int voteRails(uint32_t cxLvl, uint32_t mxLvl, uint32_t nspLvl)
 {
     if (!gRscW.va || !lookupRails()) return -2;
     const uint32_t addrs[3] = { gCx.address, gMx.address, gNsp.address };
-    uint32_t vals[3] = { cxLvl, mxLvl, nspLvl };
+    // The core supply never goes back to 0: USB and PCIe need its nominal level, and nothing else in this kernel votes for them.
+    uint32_t vals[3] = { cxLvl ? cxLvl : gCxNominal, mxLvl, nspLvl };
     bool done = false;
     const int rc = rpmhSendLocked(addrs, vals, 3u, &done);
     gPas.voteDone = done ? 1u : 0u;
