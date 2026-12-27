@@ -11433,7 +11433,8 @@ bool XnuDisplay::createDisplayAttributes()
         }
         IOLog("XnuDisplay: DPU 10-bit/XR10/FP16 scanout=%u (x1e-dpu-10bit)\n", dpu10En);
         uint32_t iomfbHwScale = 1u;
-        PE_parse_boot_argn("x1e-iomfb-hwscale", &iomfbHwScale, sizeof(iomfbHwScale));
+        if (!fPanel)    // an external desktop of another size is scaled by the display engine, see externalSurface()
+            PE_parse_boot_argn("x1e-iomfb-hwscale", &iomfbHwScale, sizeof(iomfbHwScale));
         if (iomfbHwScale == 2u) {
             // Mode 2: advertise 1:1 hardware scaling so SkyLight enumerates full HiDPI scale-resolutions
             // while WindowServer composites/scales via Metal GPU into native 2944x1840 zero-copy flip!
