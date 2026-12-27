@@ -161,6 +161,13 @@ bool XnuDisplay::externalDark() const
     return shared && __atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE) && __atomic_load_n(&shared->lidOpen, __ATOMIC_ACQUIRE);
 }
 
+// Every screen is off.
+bool XnuDisplay::allDark() const
+{
+    const auto *head = __atomic_load_n(&fExternalHead, __ATOMIC_ACQUIRE);
+    return !fDisplayOn && !(head && __atomic_load_n(&head->fExternalOnline, __ATOMIC_ACQUIRE) && head->fDisplayOn);
+}
+
 void XnuDisplay::setExternalTiming(const x1e_typec_dp::VideoMode &mode)
 {
     fDpuVTotal = mode.vtotal;

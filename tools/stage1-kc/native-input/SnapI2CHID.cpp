@@ -425,8 +425,10 @@ private:
     static IOReturn gatedPtp(OSObject *owner, void *setup, void *, void *, void *);
     static IOReturn gatedPreSleep(OSObject *owner, void *, void *, void *, void *);
     static IOReturn gatedPostWake(OSObject *owner, void *, void *, void *, void *);
+    static IOReturn gatedPowerKey(OSObject *owner, void *what, void *, void *, void *);
     static void preSleepAll();
     static void postWakeAll();
+    static void powerKey(uint32_t what);
     void registerSleepHooks();
     void unregisterSleepHooks();
     static int ptpGet(void *ctx, uint8_t id, uint8_t *buf, uint32_t cap, uint32_t *got);
@@ -672,6 +674,7 @@ public:
     void releaseKeys();                                        /* bus work loop */
     void suppress(const char *why);                            /* bus work loop */
     void resume();                                             /* bus work loop */
+    void powerKey(uint32_t what);                              /* bus work loop */
     const char *state() const { return fSuppressed ? "yielded" : "dispatching"; }
 #if SNAP_I2C_HID_FNKEYS
     void noteRejected(const uint8_t *input, uint32_t len);     /* bus work loop */

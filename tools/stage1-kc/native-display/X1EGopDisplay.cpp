@@ -421,7 +421,7 @@ private:
     bool startExternalHead(IOService *provider);
     static IOReturn externalLinkGated(OSObject *, void *, void *, void *, void *);
 public:
-    bool externalDark() const;
+    bool externalDark() const, allDark() const;
 private:
     bool flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt, uint32_t unpack,
                             uint32_t width, uint32_t height, uint32_t pixelOffset, uint32_t metaStride);

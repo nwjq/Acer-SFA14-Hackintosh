@@ -314,6 +314,7 @@ void SnapI2CHIDBus::registerSleepHooks()
     if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
         __atomic_store_n(&shared->hidPreSleepFn, SnapI2CHIDBus::preSleepAll, __ATOMIC_RELEASE);
         __atomic_store_n(&shared->hidPostWakeFn, SnapI2CHIDBus::postWakeAll, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared->powerKeyFn, SnapI2CHIDBus::powerKey, __ATOMIC_RELEASE);
     }
 }
 
@@ -419,6 +420,31 @@ void SnapI2CHIDBus::postWakeAll()
             snap[i]->release();
         }
     }
+}
+
+IOReturn SnapI2CHIDBus::gatedPowerKey(OSObject *owner, void *what, void *, void *, void *)
+{
+    auto *self = static_cast<SnapI2CHIDBus *>(owner);
+    if (self->fKeyboard)
+        self->fKeyboard->powerKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(what)));
+    return kIOReturnSuccess;
+}
+
+void SnapI2CHIDBus::powerKey(uint32_t what)
+{
+    SnapI2CHIDBus *bus = nullptr;
+    if (gHidSleepListLock) IOLockLock(gHidSleepListLock);
+    for (int i = 0; i < 8 && !bus; i++)
+        if (gHidBuses[i] && gHidBuses[i]->fKeyboard)
+            bus = gHidBuses[i];
+    if (bus) bus->retain();
+    if (gHidSleepListLock) IOLockUnlock(gHidSleepListLock);
+
+    if (!bus)
+        return;
+    if (!bus->fStopping && bus->fGate)
+        bus->fGate->runAction(SnapI2CHIDBus::gatedPowerKey, reinterpret_cast<void *>(static_cast<uintptr_t>(what)));
+    bus->release();
 }
 
 void SnapI2CHIDBus::wakeFromIrqCb(void *ctx)

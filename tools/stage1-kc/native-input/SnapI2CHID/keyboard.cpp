@@ -99,6 +99,20 @@ void SnapI2CHIDKeyboard::emit(void *ctx, uint32_t page, uint32_t usage, uint32_t
     self->dispatchKeyboardEvent(self->fNow, page, usage, down);
 }
 
+/* The power key is not on this keyboard. The display driver finds it in the power chip and macOS decides what it does.
+ * Any key lights the screens, a shift by itself does nothing else. */
+void SnapI2CHIDKeyboard::powerKey(uint32_t what)
+{
+    uint64_t now;
+    clock_get_uptime(&now);
+    if (what == 2u) {
+        dispatchKeyboardEvent(now, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardRightShift, 1);
+        dispatchKeyboardEvent(now, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardRightShift, 0);
+    } else {
+        dispatchKeyboardEvent(now, kHIDPage_Consumer, kHIDUsage_Csmr_Power, what);
+    }
+}
+
 void SnapI2CHIDKeyboard::handleReport(const uint8_t *report, uint32_t len)
 {
     uint32_t before = fTransitions;

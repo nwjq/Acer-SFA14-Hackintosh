@@ -380,7 +380,27 @@
      const bool allowed = bus && link->pipeActive && link->edidSum.product == 0xbc5au &&
          !strcmp(link->edidSum.mfg, "CYS") && link->generation == gX1EDpConnectors.changes() &&
          gX1EDpConnectors.candidate() == link->portIndex &&
-@@ -4885,6 +4985,68 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+@@ -4911,6 +5011,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_open, CTLTYPE_INT | CTLFLAG_RD | CTL
+                   nullptr, 0, x1eLidOpenSysctl, "I",
+                   "X1E G-2b: Lenovo Yoga Slim 7x clamshell hall sensor GPIO 92 (1=open, 0=closed)");
+ 
++#include "AcerPowerKey.h"
+ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+ {
+     const int curOpen = x1eReadLidOpenRaw();
+@@ -4953,14 +5054,78 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+         }
+     }
+ 
++    const bool key = gX1EDisplay && acer_power_key::poll(shared, x1e_sleep_enabled() &&
++        (!shared || !__atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)), gX1EDisplay->allDark());
+     if (gX1ELidPollCall) {
+         uint64_t dl = 0;
+-        // Fast only while a new position settles.
+-        clock_interval_to_deadline(gX1ELidCandStreak ? 50u : 200u, kMillisecondScale, &dl);
++        // Fast only while a new position settles or the power key is down.
++        clock_interval_to_deadline(gX1ELidCandStreak || key ? 50u : 200u, kMillisecondScale, &dl);
+         thread_call_enter_delayed(gX1ELidPollCall, dl);
      }
  }
  

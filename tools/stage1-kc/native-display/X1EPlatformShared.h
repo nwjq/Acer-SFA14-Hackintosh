@@ -61,6 +61,7 @@ struct X1EPlatformShared {
     volatile uint64_t videoFrameAbs;   // its last frame or opened session
     void (*volatile loaderBusFn)(bool on); // keeps the crypto engine's way to memory open, see X1EPasBus.h
     IOLock *smmuLock; // see X1ESmmuLockGuard
+    void (*volatile powerKeyFn)(uint32_t what); // sends the power key, which no keyboard has: 1 down, 0 up, 2 lights the screens
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
