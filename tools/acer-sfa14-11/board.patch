@@ -362,8 +362,8 @@
      return SYSCTL_OUT(req, out, strlen(out) + 1u);
  }
  SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_typec_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-@@ -4619,7 +4719,7 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
-         if (val == 13 || val == 14 || val == 15 || val == 21)
+@@ -4626,7 +4726,7 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
+         if (val == 13 || val == 14 || val == 15 || val == 21 || val == 22)
              err = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(val) : ENODEV;
          else
 -            err = x1e_typec_dp::runCtrl(val, gX1EDpConnectors);

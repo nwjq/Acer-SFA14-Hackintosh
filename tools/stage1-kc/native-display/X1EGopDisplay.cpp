@@ -420,6 +420,9 @@ private:
     bool createExternalHead(IOService *provider);
     bool startExternalHead(IOService *provider);
     static IOReturn externalLinkGated(OSObject *, void *, void *, void *, void *);
+public:
+    bool externalDark() const;
+private:
     bool flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt, uint32_t unpack,
                             uint32_t width, uint32_t height, uint32_t pixelOffset, uint32_t metaStride);
     // The refresh rate of the timing published (boot-arg droidvm-display-hz, 30 to 240): defaults to 120 Hz, and exposes
@@ -4620,7 +4623,7 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
         // The system is falling asleep and has let go of the external display.
         auto *shared = x1ePlatformShared();
         if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) return EBUSY;
-        if (val == 13 || val == 14 || val == 15 || val == 21)
+        if (val == 13 || val == 14 || val == 15 || val == 21 || val == 22)
             err = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(val) : ENODEV;
         else
             err = x1e_typec_dp::runCtrl(val, gX1EDpConnectors);
@@ -4814,6 +4817,8 @@ static int x1eDp0PortSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     if (options) value |= 0x100;
     auto *state = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
     if (state && gX1EDpConnectors.signalled(state->pulses)) value |= 0x400;
+    if (gX1EDisplay && gX1EDisplay->externalDark()) value |= 0x800;
+    if (state && state->standby) value |= 0x1000;
     if (options & x1e_typec_dp::kRetiming) {
         auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
         if (link && link->lock && IOLockTryLock(link->lock)) {
@@ -4824,7 +4829,7 @@ static int x1eDp0PortSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     return SYSCTL_OUT(req, &value, sizeof(value));
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_port, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-            nullptr, 0, x1eDp0PortSysctl, "I", "Four-lane DP request (1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect, bit 10 monitor signalled)");
+            nullptr, 0, x1eDp0PortSysctl, "I", "Four-lane DP request (1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect, bit 10 monitor signalled, bit 11 screens off, bit 12 standby)");
 
 static int x1eDp0ChangesSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -6522,7 +6527,8 @@ IOReturn XnuDisplay::do_power_state_change_gated()
     fDisplayOn = on;
     at<uint32_t>(this, kHardwarePowered) = on;
     if (fPanel) {
-        setExternalVsync(on && __atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE));
+        // Out of a standby its scanout runs only after the service has made the link again. Until then the timer beats.
+        setExternalVsync(on && __atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) && __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE));
         if (on) {
             fPrevVblTs = fVBLDue = fLastVSyncStamp = 0;
             scheduleNextVBL();
@@ -10302,11 +10308,14 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         if (st->linkTrained && length < kX1EDp0DpuDumpCap)
             dp0RegsString(dumpBuf + length, kX1EDp0DpuDumpCap - length, hw);
     };
-    auto detach = [&]() {
+    const bool online = fExternalHead && fExternalHead->fDpuRefreshGate &&
+        __atomic_load_n(&fExternalHead->fExternalOnline, __ATOMIC_ACQUIRE);
+    auto detach = [&](bool standby = false) {
+        if (standby && st->standby) return;
+        // For a standby the system is not told, or it would move the windows.
+        if (!standby && online && (st->pipeActive || st->standby)) fExternalHead->fDpuRefreshGate->runAction(externalLinkGated);
+        st->standby = standby && online && st->pipeActive;
         if (!st->pipeActive) return;
-        if (fExternalHead && fExternalHead->fDpuRefreshGate &&
-            __atomic_load_n(&fExternalHead->fExternalOnline, __ATOMIC_ACQUIRE))
-            fExternalHead->fDpuRefreshGate->runAction(externalLinkGated);
         if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
         __atomic_store_n(&gX1EDp0Mirror, 0u, __ATOMIC_RELEASE);
         if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
@@ -10333,6 +10342,9 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
     } else if (cmd == 14) {
         detach();
         snprintf(st->status, sizeof(st->status), "mirror off");
+    } else if (cmd == 22) {
+        detach(true);
+        snprintf(st->status, sizeof(st->status), "standby %u", st->standby ? 1u : 0u);
     } else if (cmd == 21) {
         // The monitor lowered HPD for a moment. Whether its receiver still has the link, and whether it is still the same one:
         // behind an adapter, a dock or a switch another takes its place without the plug being pulled.
@@ -10421,7 +10433,12 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
                 detach();
                 rc = EIO;
             } else if (extend) {
-                const IOReturn result = fExternalHead->fDpuRefreshGate->runAction(externalLinkGated, st);
+                // Out of a standby the system still has it, unless another monitor has taken its place.
+                const bool resumed = online && st->standby && !memcmp(st->shown, st->edid, sizeof(st->shown));
+                if (online && !resumed) fExternalHead->fDpuRefreshGate->runAction(externalLinkGated);
+                st->standby = false;
+                memcpy(st->shown, st->edid, sizeof(st->shown));
+                const IOReturn result = fExternalHead->fDpuRefreshGate->runAction(externalLinkGated, st, resumed ? st : nullptr);
                 if (result == kIOReturnSuccess)
                     memcpy(st->status, "extend", 6);
                 else

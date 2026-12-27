@@ -24,7 +24,7 @@ enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
                 savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, narrowLink, wakePulse,
                 wakePulseLost, asleep, afterSleep, emptyAdapter,
-                adapterUnplugged, silent };
+                adapterUnplugged, silent, screensOff, screensOffUnplugged, screensOffFirst };
 static struct {
     enum Scenario scenario;
     int tick, policy, port, changes, armed, heartbeat;
@@ -56,6 +56,17 @@ static unsigned simulatedSleep(unsigned seconds)
             ++sim.changes;
             sim.port |= 512;
         }
+    }
+    if (sim.scenario == screensOffFirst && sim.tick == 1) sim.port |= 2048;
+    if ((sim.scenario == screensOff || sim.scenario == screensOffUnplugged) && sim.tick == 10) sim.port |= 2048;
+    if ((sim.scenario == screensOff || sim.scenario == screensOffFirst) && sim.tick == 40) {
+        assert(sim.port == (sim.scenario == screensOff ? 1 | 2048 | 4096 : 1 | 2048));
+        sim.port &= ~2048;
+    }
+    if (sim.scenario == screensOffUnplugged && sim.tick == 40) {
+        assert(sim.port == (1 | 2048 | 4096));
+        sim.port &= ~255;
+        ++sim.changes;
     }
     if (sim.scenario == emptyAdapter && sim.tick == 60) sim.port |= 1024;     // a monitor comes
     if (sim.scenario == adapterUnplugged && (sim.tick == 5 || sim.tick == 60)) sim.port |= 1024;     // and goes, and comes
@@ -138,18 +149,23 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
             sim.mode = *(int *)in;
             break;
         case 13:
-            assert(sim.mode && sim.port >= 1 && sim.port <= 6);
+            assert(sim.mode && (sim.port & ~4096) >= 1 && (sim.port & ~4096) <= 6);
             if (sim.scenario == moveCable) {
                 const int expected[] = {1, 4, 5};
                 assert(sim.activations < 3 && sim.port == expected[sim.activations]);
                 assert(sim.releases == sim.activations);
             }
             ++sim.activations;
-            sim.port |= 256;
+            sim.port = (sim.port & ~4096) | 256;
             if (sim.scenario == savedLowRate) sim.mode = 16;
             break;
+        case 22:
+            assert(sim.port & 256);
+            sim.port = (sim.port & (255 | 2048)) | 4096;
+            sim.mode = 0;
+            break;
         case 14:
-            sim.port &= 255;
+            sim.port &= 255 | 2048;
             sim.mode = 0;
             break;
         case 19:
@@ -266,6 +282,12 @@ int main(void)
     assert(sim.activations == 2 && sim.checks == 1 && sim.port == 257);
     simulate(silent);           // left alone in the end
     assert(sim.starts == 6 && !sim.activations);
+    simulate(screensOff);           // it sleeps and comes back, the port is kept
+    assert(sim.starts == 1 && sim.activations == 2 && !sim.releases && sim.port == 257);
+    simulate(screensOffUnplugged);
+    assert(sim.starts == 1 && sim.activations == 1 && sim.releases == 1 && sim.port == 2048);
+    simulate(screensOffFirst);      // nobody looks yet
+    assert(sim.starts == 1 && sim.activations == 1 && sim.port == 257);
     puts("test_dp0d: ALL_PASSED");
     return 0;
 }

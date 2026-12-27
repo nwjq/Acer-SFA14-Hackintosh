@@ -2284,6 +2284,8 @@ struct Dp0State {
     uint8_t  linkLanes = 0;
     uint32_t pixM = 0, pixN = 0;
     UsbHalf usb[kPortCount];
+    bool standby = false;       // the screens are off and the monitor sleeps, the system still has the display
+    uint8_t shown[128] = {};    // the EDID it was told
 };
 
 static Dp0State *gDp0State = nullptr;

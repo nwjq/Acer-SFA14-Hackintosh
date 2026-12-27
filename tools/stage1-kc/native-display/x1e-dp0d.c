@@ -20,7 +20,7 @@ static const char hardwareKey[] = "debug.x1e_hw_wdog";
 static const char usbKey[] = "debug.x1e_dp_usb";
 static const char adspKey[] = "debug.x1e_adsp_pas";
 static const char touchKey[] = "debug.x1e_dp_touch";
-enum { portActive = 1 << 8, portRateFailed = 1 << 9, portSignalled = 1 << 10 };
+enum { portActive = 1 << 8, portRateFailed = 1 << 9, portSignalled = 1 << 10, portDark = 1 << 11, portStandby = 1 << 12 };
 static volatile sig_atomic_t stopping;
 
 static void stopService(int reason)
@@ -102,13 +102,15 @@ static bool train(int rate, int attempts, int orientation, int policy, int chang
     return false;
 }
 
-// "again": the monitor has been in use on this port until now and has only lost the link.
-static bool connectDisplay(int orientation, int policy, int changes, bool again)
+enum Change { connectPort, connectAgain, wakeDisplay, standbyDisplay, recoverUSB, releasePort };
+
+// Again: the monitor has been in use on this port until now and has only lost the link. Wake: it slept with the screens.
+static bool connectDisplay(int orientation, int policy, int changes, enum Change change)
 {
     if (!plugged(orientation, policy, changes)) return false;
-    if (again) {
+    if (change == connectAgain) {
         if (!control(14)) return false;
-    } else {
+    } else if (change == connectPort) {
         if (!control(2)) return false;
         sleep(1);
         usleep(500000);
@@ -138,8 +140,6 @@ static bool connectDisplay(int orientation, int policy, int changes, bool again)
     return false;
 }
 
-enum Change { connectPort, connectAgain, recoverUSB, releasePort };
-
 static bool guardedChange(int orientation, int policy, int changes, enum Change change)
 {
     if (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0) return false;
@@ -154,7 +154,9 @@ static bool guardedChange(int orientation, int policy, int changes, enum Change 
         if (change == recoverUSB) {
             passed = plugged(orientation, policy, changes) && writeValue(usbKey, 1);
             fprintf(stderr, "USB2 display port recovery %s\n", passed ? "requested" : "not completed");
-        } else if (change != releasePort && connectDisplay(orientation, policy, changes, change == connectAgain)) {
+        } else if (change == standbyDisplay) {
+            passed = control(22);
+        } else if (change != releasePort && connectDisplay(orientation, policy, changes, change)) {
             passed = true;
         } else {
             bool released = control(14) && control(19);
@@ -175,7 +177,7 @@ int main(void)
     signal(SIGTERM, stopService);
     int candidate = 0, connected = 0, failures = 0, delay = 0;
     int candidateChanges = -1, connectedChanges = -1;
-    int pollCount = 0, recoveries = 0, lost = 0;
+    int pollCount = 0, recoveries = 0, lost = 0, dark = 0;
     bool managed = false;
     int bootWait = 0;
     bool waitForADSP = readValue(touchKey) == 2 && readValue("debug.x1e_boot_wdog") == 1;
@@ -201,7 +203,14 @@ int main(void)
             pollCount = recoveries = lost = 0;
             continue;
         }
-        if (port & portActive) {
+        dark = port & portDark ? dark + 1 : 0;
+        if ((port & portStandby) && (!request || changes != connectedChanges)) {
+            // Unplugged, or another one plugged in, while the screens were off.
+            if (guardedChange(0, policy, changes, releasePort)) {
+                managed = false;
+                connected = 0;
+            }
+        } else if (port & portActive) {
             const bool failedRate = (port & portRateFailed) != 0;
             if (!managed && !failedRate) {
                 connected = request;
@@ -213,6 +222,9 @@ int main(void)
                     managed = false;
                     connected = 0;
                 }
+            } else if (dark) {
+                // The screens are off. The monitor sleeps as well then, and the system keeps it in its place.
+                if (dark >= 3) guardedChange(orientation, policy, changes, standbyDisplay);
             } else if (port & portSignalled) {
                 // It lowered HPD for a moment, as monitors do when they wake up. Only if its receiver let go of the link as
                 // well, and does not find it again, or if it is another monitor, the link has to be made anew.
@@ -237,7 +249,7 @@ int main(void)
                     guardedChange(orientation, policy, changes, recoverUSB);
                 }
             }
-        } else if (request) {
+        } else if (request && !dark) {
             // What it signals is a reason to try again. Without one, a monitor that does not answer or has no use for us is
             // left alone after a few minutes.
             if (port & portSignalled) failures = delay = 0;
@@ -247,7 +259,7 @@ int main(void)
                 continue;
             }
             if (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0) continue;
-            managed = guardedChange(orientation, policy, changes, connectPort);
+            managed = guardedChange(orientation, policy, changes, port & portStandby ? wakeDisplay : connectPort);
             connected = managed ? request : 0;
             connectedChanges = changes;
             if (managed) failures = 0;

@@ -98,7 +98,7 @@ void XnuDisplay::setExternalVsync(bool enabled)
     setProperty("X1EDpuIrqEnabled", enabled);
 }
 
-IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, void *, void *)
+IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *resumed, void *, void *)
 {
     auto *display = static_cast<XnuDisplay *>(owner);
     auto *link = static_cast<x1e_typec_dp::Dp0State *>(state);
@@ -114,6 +114,16 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
         return kIOReturnSuccess;
     }
     const auto &mode = link->mode;
+    if (resumed) {
+        // The screens were off in between and the system has kept the display. What it drew since is not there yet.
+        display->fExternalWidth = display->fExternalHeight = 0;
+        display->fDpuScaledW = display->fDpuScaledH = 0;
+        display->setExternalTiming(mode);
+        display->setExternalVsync(display->fDisplayOn);
+        display->scheduleNextVBL();
+        if (display->fShown) display->requestCopy(display->fShown, true);
+        return kIOReturnSuccess;
+    }
     const uint32_t total = uint32_t(mode.htotal) * mode.vtotal;
     if (!total || !x1e_typec_dp::externalMode(mode.hdisplay, mode.vdisplay) ||
         !(link->activeOptions & x1e_typec_dp::kMirOptDualFetch)) return kIOReturnBadArgument;
@@ -139,6 +149,16 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     IOLog("X1EExternal: hotplug port=%u rate=%u timings=%u\n", link->portIndex, display->fRefreshHz,
           display->fTimingCount);
     return kIOReturnSuccess;
+}
+
+// The screens are off: an external display is to sleep as well, and one that is plugged in now can wait. With the lid closed
+// only the external display's own state counts.
+bool XnuDisplay::externalDark() const
+{
+    const auto *head = __atomic_load_n(&fExternalHead, __ATOMIC_ACQUIRE);
+    if (head && __atomic_load_n(&head->fExternalOnline, __ATOMIC_ACQUIRE)) return !head->fDisplayOn;
+    const auto *shared = x1ePlatformShared();
+    return shared && __atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE) && __atomic_load_n(&shared->lidOpen, __ATOMIC_ACQUIRE);
 }
 
 void XnuDisplay::setExternalTiming(const x1e_typec_dp::VideoMode &mode)
