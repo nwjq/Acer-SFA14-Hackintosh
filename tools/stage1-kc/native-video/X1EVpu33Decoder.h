@@ -1387,7 +1387,7 @@ static int runDecSelfTestLocked(bool hevc)
 static inline int apiDecOpen(const DecOpenCfg &cfg, uint32_t &outSlot)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = decOpenLocked(cfg, outSlot);
     noteIdleLocked();
     IOLockUnlock(gVpu.lock);
@@ -1405,7 +1405,7 @@ static inline int apiDecSubmitAu(uint32_t slot, const uint8_t *au, uint32_t len,
                                  bool &systemError)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = decSubmitAuLocked(slot, au, len, token);
     systemError = decSystemErrorLocked(rc);
     IOLockUnlock(gVpu.lock);
@@ -1415,7 +1415,7 @@ static inline int apiDecSubmitAu(uint32_t slot, const uint8_t *au, uint32_t len,
 static inline int apiDecPoll(uint32_t slot, DecFrameEvent &out, uint32_t timeoutMs, bool &systemError)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     // The lock is open while it waits, and the processor may rest: a 4K picture takes about 4 ms.
     const uint64_t deadline = nowUs() + uint64_t(timeoutMs) * 1000ULL;
     int rc;
@@ -1435,7 +1435,7 @@ template <typename CopyFn>
 static inline int apiDecConsumeRaw(uint32_t slot, uint32_t rawIdx, CopyFn copyFn)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = -22;
     if (slot < kMaxDecSessions && gDecSess[slot] && gDecSess[slot]->active &&
         rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
@@ -1452,7 +1452,7 @@ static inline int apiDecConsumeRaw(uint32_t slot, uint32_t rawIdx, CopyFn copyFn
 /* Whether to arm: 0 not a direct session, or not yet one. */
 static inline bool apiDecWantsTargets(uint32_t slot)
 {
-    IOLockLock(gVpu.lock);
+    lockEngine();
     const DecSession *s = slot < kMaxDecSessions ? gDecSess[slot] : nullptr;
     const bool wants = s && s->active && s->direct && s->outputStarted;
     IOLockUnlock(gVpu.lock);
@@ -1462,7 +1462,7 @@ static inline bool apiDecWantsTargets(uint32_t slot)
 static inline int apiDecArm(uint32_t slot, const DecTarget *target)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     const int rc = decArmLocked(slot, target);
     IOLockUnlock(gVpu.lock);
     return rc;
@@ -1473,7 +1473,7 @@ template <typename SeeFn>
 static inline int apiDecFinishRaw(uint32_t slot, uint32_t rawIdx, SeeFn see)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = -22;
     if (slot < kMaxDecSessions && gDecSess[slot] && gDecSess[slot]->active &&
         rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
@@ -1489,7 +1489,7 @@ static inline int apiDecFinishRaw(uint32_t slot, uint32_t rawIdx, SeeFn see)
 static inline int apiDecDrain(uint32_t slot, bool keepAlive)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = decDrainLocked(slot, keepAlive);
     IOLockUnlock(gVpu.lock);
     return rc;
@@ -1498,7 +1498,7 @@ static inline int apiDecDrain(uint32_t slot, bool keepAlive)
 static inline void apiDecClose(uint32_t slot)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     decCloseLocked(slot);
     noteIdleLocked();
     IOLockUnlock(gVpu.lock);

@@ -46,6 +46,21 @@ bool bringUpClocksWithFallback() {
     return engine.clocksUp = fail != 'c';
 }
 bool voteRpmhVideoRails(bool on) { assert(on && *engine.lock); steps += 'v'; return true; }
+int pictures; // that the firmware still has to finish
+int drainHfiMsgToMailboxesLocked() { return 0; }
+int decPumpOnceLocked(Session &s, unsigned)
+{
+    assert(s.active && *engine.lock);
+    if (pictures && !--pictures) engine.vpu.ctrl |= X1E_VPU_CTRL_IDLE_MSG;
+    return 0;
+}
+void dropSessionsLocked()
+{
+    assert(*engine.lock);
+    steps += 'D';
+    for (auto &s : engine.sess) s = {};
+    for (auto *s : gDecSess) if (s) *s = {};
+}
 int triggerCtrlInitLocked() { steps += 'i'; return fail == 'i' ? -110 : 0; }
 bool reloadFails;
 int resetVpuHardwareLocked(bool force)
@@ -71,14 +86,20 @@ Result scmCall4(int service, int call, int args, int on, int id, int, int) {
 }
 bool x1e_sleep_enabled() { return true; }
 void IODelay(unsigned) {}
+void IOSleep(unsigned) {}
+enum : uint32_t { kKeepForVideo = 4 };
+bool kept;
+void x1e_sleep_keep_buses(uint32_t who, bool keep) { assert(who == kKeepForVideo); kept = keep; }
 void IOLog(const char *, ...) {}
 struct Display {
     bool getProperty(const char *) { return true; }
-    void setProperty(const char *, const char *) { assert(!*engine.lock || fail == 'q'); }
+    void setProperty(const char *, const char *) { assert(!*engine.lock); }
 } display, *gX1EDisplay = &display;
 struct Shared { unsigned systemSleeping; } shared;
+unsigned woken;
+void IOLockWakeup(bool *p, void *event, bool one) { assert(*p && event == &engine.systemSuspended && !one); ++woken; }
 bool IOLockTryLock(bool *p) { if (*p) return false; *p = true; return true; }
-void IOLockLock(bool *p) { assert(!*p && (engine.systemSuspended || shared.systemSleeping)); *p = true; }
+void IOLockLock(bool *p) { assert(!*p); *p = true; }
 void IOLockUnlock(bool *p) { assert(*p); *p = false; }
 Shared *x1ePlatformShared() { return &shared; }
 using thread_call_param_t = void *;
@@ -156,8 +177,19 @@ static void testIdle()
     acer_video::idleOff(nullptr, nullptr);
     assert(!engine.idleOff && engine.sysReady && s.errors == 1 && steps == "psocri");
     fresh();
-    dec.active = true; // a paused video keeps the block up, its bus vote is repeated once
+    dec.active = engine.sess[0].active = true; // open sessions go to sleep and come back, once the pictures are done
+    engine.vpu.ctrl = 1;
+    pictures = 5;
     acerVideoStandby(true);
+    assert(!pictures && engine.systemSuspended && !kept && steps == "pso" && s.entries == 1);
+    woken = 0;
+    acerVideoStandby(false);
+    assert(!engine.systemSuspended && engine.sysReady && dec.active && engine.sess[0].active && woken == 1);
+    assert(steps == "psocri" && !s.errors);
+    steps.clear();
+    engine.vpu.ctrl = 1; // a firmware that does not get done keeps the supply, and its bus vote is repeated once
+    acerVideoStandby(true);
+    assert(kept && !engine.systemSuspended && steps.empty() && s.busy == 1 && !held);
     shared.systemSleeping = 1;
     acerVideoStandby(false);
     assert(steps == "v" && !held);
@@ -179,7 +211,7 @@ int main()
 {
     testIdle();
     auto &s = acer_video::stats;
-    for (char scenario : std::string("0abdefghklmnqpsocri")) {
+    for (char scenario : std::string("0adbefghklmnpsocri")) {
         X1EHfiQueueTable q = {};
         Session dec = {};
         bool held = false;
@@ -205,22 +237,25 @@ int main()
             case 'l': engine.vpu.ctrl |= 2; break;
             case 'm': engine.qctx.base_va = nullptr; break;
             case 'n': engine.sess[0].quarantined = true; break;
-            case 'q': held = true; break;
         }
         acerVideoStandby(false);
         acerVideoStandby(true);
-        if (held) { assert(scenario == 'q'); held = false; }
+        assert(kept == engine.clocksUp);
         if (s.entries) {
             assert(engine.systemSuspended && !engine.sysReady && steps == "pso");
             acerVideoStandby(true);
             acerVideoStandby(false);
-            if (scenario == '0') assert(!s.errors && steps == "psocri");
-            else {
-                if (scenario == 'c') assert(s.errors == 1 && engine.systemSuspended && !s.exits);
+            if (scenario == '0' || scenario == 'a' || scenario == 'd') {
+                assert(!s.errors && steps == "psocri" && dec.active == (scenario == 'd') && engine.sess[1].active == (scenario == 'a'));
+            } else {
+                if (scenario == 'c') assert(s.errors == 1 && engine.systemSuspended && engine.idleOff && !s.exits);
                 else assert(!s.errors && !engine.systemSuspended && s.reloads == 1);
                 fail = 0;
                 acerVideoStandby(false);
-                if (scenario == 'c') assert(steps == "psoccri");
+                if (scenario == 'c') { // the next session starts the block
+                    assert(steps == "psocD" && !(held = true, gIdleResume(engine)) && steps == "psocDcri");
+                    held = false;
+                }
                 if (scenario == 'r') assert(steps == "psocrR");
                 if (scenario == 'i') assert(steps == "psocriR");
             }
@@ -229,7 +264,7 @@ int main()
             assert(s.errors == 1 && !s.busy && !s.exits);
             assert(steps == (scenario == 's' ? "ps" : "psocri"));
         } else {
-            assert(!s.errors && s.busy == 1 && steps == (scenario == 'p' ? "p" : ""));
+            assert(!s.errors && s.busy == 1 && steps == (scenario == 'p' ? "ppp" : ""));
         }
         assert(!held && !engine.systemSuspended);
         const auto before = steps;

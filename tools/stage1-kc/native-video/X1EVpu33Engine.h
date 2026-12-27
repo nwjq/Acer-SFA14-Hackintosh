@@ -1730,6 +1730,13 @@ static bool messageIrqLocked()
     return gVpuIrqOn;
 }
 
+/* A system sleep switches the block off with its sessions open. Whoever needs it meanwhile waits for the wake-up. */
+static void lockEngine()
+{
+    IOLockLock(gVpu.lock);
+    while (gVpu.systemSuspended && !gVpu.idleOff) IOLockSleep(gVpu.lock, &gVpu.systemSuspended, THREAD_UNINT);
+}
+
 /* Gives up the lock until a message may have come, or until the deadline. The wait is armed before the line is, so an
  * interrupt in between is not lost. */
 static void waitMessageLocked(uint64_t until)
@@ -1738,7 +1745,7 @@ static void waitMessageLocked(uint64_t until)
     if (gVpuIrqOn) (void)armcpu_spi_set_enabled(kVpuIntid, true);
     IOLockUnlock(gVpu.lock);
     thread_block(THREAD_CONTINUE_NULL);
-    IOLockLock(gVpu.lock);
+    lockEngine();
 }
 
 static void mboxPushLocked(EngineState::HfiMailbox &mb, const uint8_t *raw, uint32_t len)
@@ -2724,18 +2731,10 @@ static inline void initLock()
 
 namespace x1e_vpu33 {
 
-static int resetVpuHardwareLocked(bool force)
-{
-    if (!force) {
-        for (uint32_t i = 0; i < kMaxSessions; ++i) {
-            if (gVpu.sess[i].active) return -16; /* EBUSY */
-        }
-        for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
-            if (gDecSess[i] && gDecSess[i]->active && gDecSess[i]->stage != DecStage::Faulted)
-                return -16;
-        }
-    }
 
+/* Forgets every session. Their owners get an error with the next call. */
+static void dropSessionsLocked()
+{
     for (uint32_t i = 0; i < kMaxSessions; ++i) {
         EncSession &es = gVpu.sess[i];
         vpuSyncBwFloor(es.bwVoted, false);
@@ -2760,6 +2759,21 @@ static int resetVpuHardwareLocked(bool force)
         gVpu.mboxes[i].tail  = 0u;
         gVpu.mboxes[i].count = 0u;
     }
+}
+
+static int resetVpuHardwareLocked(bool force)
+{
+    if (!force) {
+        for (uint32_t i = 0; i < kMaxSessions; ++i) {
+            if (gVpu.sess[i].active) return -16; /* EBUSY */
+        }
+        for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
+            if (gDecSess[i] && gDecSess[i]->active && gDecSess[i]->stage != DecStage::Faulted)
+                return -16;
+        }
+    }
+
+    dropSessionsLocked();
 
     uint32_t mvs0cGdsc = 0u, mvs0Gdsc = 0u;
     const bool collapsedOk = powerOffVpuLocked(&mvs0cGdsc, &mvs0Gdsc);
@@ -2921,7 +2935,7 @@ static inline int apiOpenSession(uint32_t width, uint32_t height, uint32_t fps,
                                  uint32_t &outSlot)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = openSessionLocked(width, height, fps, bitrate, qpInit, qpMin, qpMax, gopFrames, isHevc, outSlot);
     noteIdleLocked();
     IOLockUnlock(gVpu.lock);
@@ -2931,7 +2945,7 @@ static inline int apiOpenSession(uint32_t width, uint32_t height, uint32_t fps,
 static inline void apiCloseSession(uint32_t slot)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     closeSessionLocked(slot);
     noteIdleLocked();
     IOLockUnlock(gVpu.lock);
@@ -2944,7 +2958,7 @@ static inline int apiEncodeNv12(uint32_t slot, const uint8_t *ySrc, uint32_t ySt
                                 uint32_t &outBytes, uint32_t &outPicType, uint32_t &outUs)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = encodeFrameLocked(slot, ySrc, yStride, uvSrc, uvStride, ptsNs, forceIdr,
                                outBuf, outCap, outBytes, outPicType, outUs);
     IOLockUnlock(gVpu.lock);
@@ -2959,7 +2973,7 @@ static inline int apiEncodeNv12FromBuf(uint32_t slot, uint8_t *sharedBase, uint3
                                        uint32_t &outBytes, uint32_t &outPicType, uint32_t &outUs)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = -22;
     if (slot < kMaxSessions && gVpu.sess[slot].active && sharedBase &&
         yOff < sharedCap && uvOff < sharedCap &&
