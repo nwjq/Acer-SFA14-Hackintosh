@@ -186,7 +186,8 @@ check_armed(uint32_t mask)
 	CHECK(!(seen[1] & ~seen[0]));
 	CHECK(!forever || (mask & X1E_RPMH_BLIND));
 	for (unsigned t = 0; t < X1E_RPMH_TARGETS; t++) {
-		CHECK(!(forever & (1u << t)) || (!x1e_rpmh_targets[t].bus && strcmp(x1e_rpmh_targets[t].name, "mxc.lvl")));
+		CHECK(!(forever & (1u << t)) || (!x1e_rpmh_targets[t].bus && strcmp(x1e_rpmh_targets[t].name, "mxc.lvl") &&
+		    strcmp(x1e_rpmh_targets[t].name, "cx.lvl")));
 	}
 }
 
@@ -238,11 +239,23 @@ main(void)
 	CHECK(x1e_rpmh_arm(&io, &db, 0x400, false, &rep) == X1E_RPMH_NOTHING && !writes);
 	CHECK(x1e_rpmh_arm(&io, &db, 0x1400, false, &rep) == X1E_RPMH_NOTHING && !writes);   /* never blind: the video engine keeps its vote */
 
-	/* 3. The PR's behaviour on request: rails with an unknown vote go to 0 and stay there. */
+	/* 3. Rails with an unknown vote go to 0 and stay there, as in the PR, but the core rail comes back at NOM. */
 	reset(16);
 	CHECK(x1e_rpmh_arm(&io, &db, 0x1146, false, &rep) == X1E_RPMH_OK); check_armed(0x1146);
-	CHECK((rep.plan.in_sleep & ~rep.plan.in_wake) == rails);
+	CHECK((rep.plan.in_sleep & ~rep.plan.in_wake) == (rails & ~(1u << target("cx.lvl"))));
+	CHECK(rep.plan.sleep_data[target("cx.lvl")] == 0 && rep.plan.wake_data[target("cx.lvl")] == 5);
 	CHECK(rep.plan.sleep[0].count == 16 && rep.plan.sleep[1].count == 0);
+
+	/* 3b. What a board starts with. The buses only the firmware voted for go off too, and come back at the lowest clock. */
+	reset(16);
+	CHECK(x1e_rpmh_arm(&io, &db, 0x3146, false, &rep) == X1E_RPMH_OK); check_armed(0x3146);
+	const char *const firmware[] = { "SN1", "SN2", "SN3", "PC0", "CO0", "LP0" };
+	for (unsigned i = 0; i < 6; i++) {
+		const int t = target(firmware[i]);
+		CHECK((rep.plan.in_sleep & rep.plan.in_wake) >> t & 1);
+		CHECK((rep.plan.sleep_data[t] & ~X1E_BCM_COMMIT) == 0 && (rep.plan.wake_data[t] & ~X1E_BCM_COMMIT) == X1E_BCM_LOWEST);
+	}
+	CHECK(rep.plan.same & (1u << target("CN1")) && rep.plan.same & (1u << target("CE0")));
 
 	/* 4. A kext vote above the boot vote wins, one below it does not, and a high slot is an old vote. */
 	reset(16); slot(1, 0, 0x50004, 0x60003000); slot(1, 3, 0x50004, 0x6fffffff); slot(1, 2, 0x50028, 0x60040041);
@@ -261,7 +274,7 @@ main(void)
 	CHECK(x1e_rpmh_arm(&io, &db, 0x142, false, &rep) == X1E_RPMH_OK && (rep.plan.unknown >> target("cx.lvl") & 1));
 
 	/* 5. Forbidden and undefined bits: refused before the RSC is even read. */
-	const uint32_t bad[] = { 0x10, 0x80, 0x800, 0x7ff, 0x146 | 0x10, 0x146 | 0x80, 0x147 | 0x800, 0x2000, 0x80000000u, ~0u };
+	const uint32_t bad[] = { 0x10, 0x80, 0x800, 0x7ff, 0x146 | 0x10, 0x146 | 0x80, 0x147 | 0x800, 0x4000, 0x80000000u, ~0u };
 	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
 		reset(16);
 		CHECK(!x1e_rpmh_mask_ok(bad[i]));

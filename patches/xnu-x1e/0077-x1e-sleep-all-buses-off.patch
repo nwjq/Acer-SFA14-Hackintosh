@@ -1,0 +1,236 @@
+Subject: [PATCH] x1e: let the memory and the core supply go off in sleep
+
+The counters of the always-on processor stayed at 0: with every core off, the
+memory never slept and CX never collapsed. The firmware had voted for eight more
+buses before it started the kernel, and the votes of a processor stay until it
+takes them back. So take them back as well (X1E_RPMH_REST, now part of the
+default mask 0x3146). They are not visible in the RSC, and the lowest clock is
+enough for them after the sleep: the highest one costs 0.6 W, and the SSD gets
+six times slower with it.
+
+Nothing can reach the SSD without these buses, so its driver first turns it and
+its link off, as the last quiesce action, and says so. If it could not, the buses
+and CX stay on. A driver can also ask for that (x1e_sleep_keep_buses) when its
+device is in use or could not be put to rest, as the wireless card in one of the
+first nine sleeps. CX gets NOM back, the level that USB and PCIe have in Linux.
+
+Without CX the registers of the second PCIe port and its PHY and the memories of
+the USB controllers were lost. Set their retention bits before every sleep.
+
+Each wake-up logs how long CX and the memory were off: 97% of the time.
+---
+--- a/osfmk/arm64/x1e_rpmh_sleep.h
++++ b/osfmk/arm64/x1e_rpmh_sleep.h
+@@ -74,10 +74,11 @@
+ #define X1E_RPMH_ACV            0x0200u
+ #define X1E_RPMH_MXC            0x0400u
+ #define X1E_RPMH_LNOC_XO2       0x0800u /* forbidden: hard reset */
+-#define X1E_RPMH_BLIND          0x1000u /* lower core and ADSP rails with an unknown vote too, as the PR does. They stay at 0. */
++#define X1E_RPMH_BLIND          0x1000u /* lower core and ADSP rails with an unknown vote too, as the PR does. Only cx gets one back. */
++#define X1E_RPMH_REST           0x2000u /* the buses only the firmware voted for: off in sleep, the lowest clock after it */
+ #define X1E_RPMH_ALLOWED \
+ 	(X1E_RPMH_REHEARSE | X1E_RPMH_BUS | X1E_RPMH_DDR_OFF | X1E_RPMH_ADSP_RAILS | X1E_RPMH_FOREIGN | \
+-	 X1E_RPMH_DISPLAY_BUS | X1E_RPMH_CORE_RAILS | X1E_RPMH_ACV | X1E_RPMH_MXC | X1E_RPMH_BLIND)
++	 X1E_RPMH_DISPLAY_BUS | X1E_RPMH_CORE_RAILS | X1E_RPMH_ACV | X1E_RPMH_MXC | X1E_RPMH_BLIND | X1E_RPMH_REST)
+ 
+ enum x1e_rpmh_result {
+ 	X1E_RPMH_NONE,          /* nothing tried yet */
+@@ -112,16 +113,24 @@
+ 	uint16_t off_mask;      /* a bus outside of it keeps the lowest clock */
+ };
+ 
+-#define X1E_RPMH_TARGETS 22u
++#define X1E_RPMH_TARGETS 30u
+ static const struct x1e_rpmh_target x1e_rpmh_targets[X1E_RPMH_TARGETS] = {
+ 	{ "MC0",      true,  X1E_RPMH_BUS | X1E_RPMH_DDR_OFF, X1E_RPMH_DDR_OFF },
+ 	{ "SH0",      true,  X1E_RPMH_BUS | X1E_RPMH_DDR_OFF, X1E_RPMH_DDR_OFF },
+ 	{ "SH1",      true,  X1E_RPMH_BUS | X1E_RPMH_DDR_OFF, X1E_RPMH_DDR_OFF },
+ 	{ "SN0",      true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
+ 	{ "SN4",      true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
++	{ "SN1",      true,  X1E_RPMH_REST, X1E_RPMH_REST },
++	{ "SN2",      true,  X1E_RPMH_REST, X1E_RPMH_REST },
++	{ "SN3",      true,  X1E_RPMH_REST, X1E_RPMH_REST },
++	{ "PC0",      true,  X1E_RPMH_REST, X1E_RPMH_REST },
+ 	{ "MM0",      true,  X1E_RPMH_DISPLAY_BUS, X1E_RPMH_DISPLAY_BUS },
+ 	{ "MM1",      true,  X1E_RPMH_DISPLAY_BUS, X1E_RPMH_DISPLAY_BUS },
+ 	{ "CN0",      true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
++	{ "CN1",      true,  X1E_RPMH_REST, X1E_RPMH_REST },
++	{ "CE0",      true,  X1E_RPMH_REST, X1E_RPMH_REST },
++	{ "CO0",      true,  X1E_RPMH_REST, X1E_RPMH_REST },
++	{ "LP0",      true,  X1E_RPMH_REST, X1E_RPMH_REST },
+ 	{ "QUP0",     true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
+ 	{ "QUP1",     true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
+ 	{ "QUP2",     true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
+@@ -331,6 +340,14 @@
+ 			plan->unknown |= bit;
+ 			if ((mask & X1E_RPMH_BLIND) && (target->mask & (X1E_RPMH_CORE_RAILS | X1E_RPMH_ADSP_RAILS))) {
+ 				plan->in_sleep |= bit;
++				if (memcmp(target->name, "cx.lvl", 7u) == 0) {
++					plan->wake_data[t] = 5u; /* NOM, what USB and PCIe ask for in Linux */
++					plan->in_wake |= bit;
++				}
++			} else if (mask & target->mask & X1E_RPMH_REST) {
++				plan->wake_data[t] = X1E_BCM_LOWEST; /* as X1EMemoryVote.h leaves them at boot */
++				plan->in_sleep |= bit;
++				plan->in_wake |= bit;
+ 			}
+ 			continue;
+ 		}
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -107,6 +107,8 @@
+ static int x1e_pon_apid = -1;
+ static volatile uint32_t *x1e_gwdt_refresh = NULL;
+ static volatile uint32_t *x1e_gwdt_ctrl = NULL;
++static volatile uint32_t *x1e_gcc;
++static volatile uint32_t *x1e_depth_stats;
+ 
+ static thread_t x1e_park_threads[MAX_CPUS];
+ static uint32_t x1e_park_want = 0u;
+@@ -469,6 +471,8 @@
+ 		}
+ 	}
+ 
++	x1e_gcc = (volatile uint32_t *)ml_io_map(0x00100000ULL, 0xa3000u);
++	x1e_depth_stats = (volatile uint32_t *)ml_io_map(0x0c3f0000ULL, 0x1000u);
+ 	x1e_gwdt_refresh = (volatile uint32_t *)ml_io_map(X1E_GWDT_REFRESH_PHYS, 0x1000u);
+ 	x1e_gwdt_ctrl    = (volatile uint32_t *)ml_io_map(X1E_GWDT_CTRL_PHYS, 0x1000u);
+ 
+@@ -905,7 +909,7 @@
+ static LCK_GRP_DECLARE(x1e_rpmh_grp, "x1e-rpmh");
+ static LCK_MTX_DECLARE(x1e_rpmh_lock, &x1e_rpmh_grp);   /* maps, database and preview */
+ static bool x1e_rpmh_allowed;                   /* this board was checked */
+-static _Atomic uint32_t x1e_rpmh_mask;          /* 0: never touch the RSC. A checked board starts with 0x146. */
++static _Atomic uint32_t x1e_rpmh_mask;          /* 0: never touch the RSC. A checked board starts with 0x3146. */
+ static volatile uint32_t *x1e_rpmh_rsc;
+ static struct x1e_rpmh_db x1e_rpmh_db;
+ static struct x1e_rpmh_report x1e_rpmh_preview, x1e_rpmh_last;
+@@ -1143,7 +1147,7 @@
+ 		uint64_t next = poll_ticks;
+ 		if (latch && !acer_poll_explicit && (now - start_cnt) >= 2u * frq && !lid_open_debounce) {
+ 			/* Retain input polling for the internal keyboard and lid. */
+-			next = (acer_pon_line && !x1e_sleep_kbd_wake && lid_at_entry) ? frq * 2u : frq / 4u;
++			next = (acer_pon_line && !x1e_sleep_kbd_wake && lid_at_entry) ? frq * 2u : frq / 2u;
+ 		}
+ 		if (acer_pon_write && limit_ticks && next > limit_ticks - (now - start_cnt)) {
+ 			next = limit_ticks - (now - start_cnt);
+@@ -1198,8 +1202,77 @@
+ 	for (unsigned i = 0; held >> i; i++) {
+ 		if (held & (1u << i)) {
+ 			x1e_gicd[0x100u / 4u + x1e_quiet_irqs[i] / 32u] = 1u << (x1e_quiet_irqs[i] % 32u);
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++/*
++ * With all bus votes gone nothing answers the SSD, and its link would not
++ * survive that. Its driver turns it off first, as the last quiesce action, and
++ * says so. Otherwise the buses and CX stay on for this sleep. So they do while a
++ * driver keeps them, because its device could not be put to rest or is in use:
++ * bit 0 the wireless card, bit 1 something in a USB-C port, bit 2 the video
++ * engine, bit 3 an external display.
++ */
++static uint32_t x1e_sleep_storage_off, x1e_sleep_kept;
++
++void
++x1e_sleep_keep_buses(uint32_t who, bool keep)
++{
++	if (keep) {
++		os_atomic_or(&x1e_sleep_kept, who, relaxed);
++	} else {
++		os_atomic_andnot(&x1e_sleep_kept, who, relaxed);
++	}
++}
++
++bool
++x1e_sleep_storage_wanted(void)
++{
++	return (os_atomic_load(&x1e_rpmh_mask, relaxed) & X1E_RPMH_REST) != 0u && os_atomic_load(&x1e_sleep_kept, relaxed) == 0u;
++}
++
++void
++x1e_sleep_storage_parked(bool parked)
++{
++	os_atomic_store(&x1e_sleep_storage_off, parked ? 1u : 0u, relaxed);
++}
++
++/* The always-on processor counts how often and how long the chip was without its reference clock, CX and memory. */
++static void
++x1e_sleep_depth(uint64_t out[6])
++{
++	for (uint32_t i = 0; i < 6u; i++) {
++		const volatile uint32_t *at = x1e_depth_stats ? &x1e_depth_stats[((i & 1u) ? 0x60u : 0x4cu) / 4u + 8u * (i / 2u)] : NULL;
++		out[i] = at ? at[0] : 0u;
++		if (at && (i & 1u)) {
++			out[i] |= (uint64_t)at[1] << 32;        /* the low half is full after 224 s */
+ 		}
+ 	}
++}
++
++/*
++ * What would not survive a sleep without CX. The firmware leaves the registers of
++ * the second PCIe port and its PHY without retention, as the only ones of the 27
++ * power domains, and nothing retains the memories of the USB controllers.
++ */
++static void
++x1e_sleep_retain(void)
++{
++	static const struct {
++		uint32_t at, bits;
++	} keep[] = {
++		{ 0x6b004u, 1u << 11 }, { 0x6c000u, 1u << 11 },         /* GDSC: RETAIN_FF_ENABLE */
++		{ 0x17018u, 3u << 13 }, { 0x29018u, 3u << 13 },         /* USB master clocks: FORCE_MEM_CORE_ON, PERIPH_ON */
++		{ 0x39018u, 3u << 13 }, { 0xa1018u, 3u << 13 }, { 0xa2018u, 3u << 13 },
++	};
++	for (size_t i = 0; x1e_gcc && i < sizeof(keep) / sizeof(keep[0]); i++) {
++		const uint32_t now = x1e_gcc[keep[i].at / 4u];
++		if ((now & keep[i].bits) != keep[i].bits) {
++			x1e_gcc[keep[i].at / 4u] = now | keep[i].bits;
++		}
++	}
+ 	__builtin_arm_dsb(DSB_SY);
+ }
+ 
+@@ -1211,6 +1284,7 @@
+ 	}
+ 	x1e_s2idle_hw_setup();
+ 	x1e_park_setup();
++	x1e_sleep_retain();
+ 
+ 	processor_t prev = thread_bind(master_processor);
+ 	thread_block(THREAD_CONTINUE_NULL);
+@@ -1322,8 +1396,11 @@
+ 	bool ipi = false;
+ 	const uint32_t quiet_irqs = x1e_quiet_irqs_hold();
+ 	if (rpmh_mask != 0u) {
+-		x1e_rpmh_before(rpmh_mask, acer_offline != 0u && want == 0u);
++		x1e_rpmh_before(os_atomic_load(&x1e_sleep_storage_off, relaxed) ? rpmh_mask : rpmh_mask & ~(X1E_RPMH_REST | X1E_RPMH_BLIND),
++		    acer_offline != 0u && want == 0u);
+ 	}
++	uint64_t depth0[6], depth1[6];
++	x1e_sleep_depth(depth0);
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	if (rpmh_mask != 0u) {
+ 		x1e_rpmh_after();
+@@ -1402,6 +1479,11 @@
+ 		    x1e_rpmh_result_name(x1e_rpmh_last.result), x1e_rpmh_last.wrote, x1e_rpmh_last.cleared,
+ 		    x1e_rpmh_last.sleep_sent[1], x1e_rpmh_last.wake_sent[1]);
+ 	}
++	x1e_sleep_depth(depth1);
++	printf("[x1e-sleep] suspend %u depth: XO %u x %u ms, CX %u x %u ms, DDR %u x %u ms, kept=%#x\n", n,
++	    (uint32_t)(depth1[0] - depth0[0]), (uint32_t)((depth1[1] - depth0[1]) / 19200u), (uint32_t)(depth1[2] - depth0[2]),
++	    (uint32_t)((depth1[3] - depth0[3]) / 19200u), (uint32_t)(depth1[4] - depth0[4]), (uint32_t)((depth1[5] - depth0[5]) / 19200u),
++	    os_atomic_load(&x1e_sleep_kept, relaxed));
+ 
+ 	if (stuck != 0u) {
+ 		panic("[x1e-sleep] secondary CPUs %#x failed to unpark after suspend %u", stuck, n);
+@@ -1488,7 +1570,7 @@
+ 		x1e_retention_mask = 0xfff;
+ 		PE_parse_boot_argn("acer-ret", &x1e_retention_mask, sizeof(x1e_retention_mask));
+ 		/* Too early to map anything. The first sleep does that. */
+-		uint32_t rpmh = X1E_RPMH_BUS | X1E_RPMH_DDR_OFF | X1E_RPMH_DISPLAY_BUS | X1E_RPMH_CORE_RAILS;
++		uint32_t rpmh = X1E_RPMH_BUS | X1E_RPMH_DDR_OFF | X1E_RPMH_DISPLAY_BUS | X1E_RPMH_CORE_RAILS | X1E_RPMH_BLIND | X1E_RPMH_REST;
+ 		x1e_rpmh_allowed = true;
+ 		os_atomic_store(&x1e_rpmh_mask, rpmh, relaxed);
+ 		if (PE_parse_boot_argn("x1e-sleep-rpmh-mask", &rpmh, sizeof(rpmh)) && x1e_rpmh_mask_ok(rpmh)) {
