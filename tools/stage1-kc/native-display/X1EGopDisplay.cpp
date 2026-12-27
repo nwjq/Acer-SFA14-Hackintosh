@@ -4616,6 +4616,9 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
         val = st->lastCtrl;
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        // The system is falling asleep and has let go of the external display.
+        auto *shared = x1ePlatformShared();
+        if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) return EBUSY;
         if (val == 13 || val == 14 || val == 15 || val == 21)
             err = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(val) : ENODEV;
         else
@@ -4964,7 +4967,13 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     case kIOMessageSystemWillSleep: {
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
         x1e_adsp_pas::keepReferenceClock();
-        x1e_sleep_keep_buses(kKeepForDisplay, gX1EDpConnectors.request() != 0u); // only the internal panel is rebuilt after the sleep
+        x1e_sleep_keep_buses(kKeepForDisplay, gX1EDpConnectors.request() != 0u);
+        // Only the internal panel is rebuilt after the sleep. An external one that is still taken for connected then has no
+        // clocks, and the first look at its registers resets the machine. The service connects it again.
+        if (auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE); link && gX1EDisplay) {
+            if (link->pipeActive) gX1EDisplay->dp0MirrorCtl(14);
+            (void)x1e_typec_dp::runCtrl(19, gX1EDpConnectors);
+        }
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
             if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE))

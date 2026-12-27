@@ -2709,7 +2709,9 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     const bool dpIntfOk = enableXoBranchClk(dispcc, hw.intfCbcr, hw.linkRcg);
     mDisp->release();
     mGcc->release();
-    if (!phyAuxOk || !phyComOk || !dpAuxOk || !dpIntfOk) {
+    // The link interface clock comes from the PHY once that has run. After a sleep there is none before the training, which
+    // turns it on. AUX does without.
+    if (!phyAuxOk || !phyComOk || !dpAuxOk) {
         snprintf(st->status, sizeof(st->status),
                  "ctrl=3 err=clk(phyAux=%d,phyCom=%d,dpAux=%d,dpIntf=%d)",
                  phyAuxOk ? 1 : 0, phyComOk ? 1 : 0, dpAuxOk ? 1 : 0, dpIntfOk ? 1 : 0);
@@ -2865,7 +2867,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     const uint32_t mdssGdsc = mmioRd32(dispcc, kDispCcMdssGdscr);
     const uint32_t dAux = mmioRd32(dispcc, hw.auxCbcr);
     const uint32_t dIntf = mmioRd32(dispcc, hw.intfCbcr);
-    if ((mdssGdsc & kGdscPwrOnBit) == 0u || (dAux & kClkOffBit) || (dIntf & kClkOffBit)) {
+    if ((mdssGdsc & kGdscPwrOnBit) == 0u || (dAux & kClkOffBit)) {
         unmapAll();
         snprintf(st->status, sizeof(st->status), "ctrl=lt err=clk_gate gdsc=0x%x aux=0x%x intf=0x%x",
                  mdssGdsc, dAux, dIntf);
@@ -2932,11 +2934,11 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     }
     const uint32_t linkDiv = mmioRd32(dispcc, hw.linkRcg + 0x18u);
     const uint32_t cLink = branchOn(dispcc, hw.linkCbcr);
-    const uint32_t cIntf = mmioRd32(dispcc, hw.intfCbcr);
+    const uint32_t cIntf = branchOn(dispcc, hw.intfCbcr);
     const uint32_t cPix = pixRcgOk ? branchOn(dispcc, hw.pixelCbcr) : mmioRd32(dispcc, hw.pixelCbcr);
 
     LinkTrainResult lt{};
-    if (linkRcgOk && (cLink & kClkOffBit) == 0u) lt = dpLinkTrain(dio, pio, r, lanes, caps);
+    if (linkRcgOk && ((cLink | cIntf) & kClkOffBit) == 0u) lt = dpLinkTrain(dio, pio, r, lanes, caps);
     else lt.rc = -19;
     const uint32_t ml = mmioRd32(dp0, kDpMainlinkCtrl);
     const uint32_t cfg = mmioRd32(dp0, kDpConfigurationCtrl);
