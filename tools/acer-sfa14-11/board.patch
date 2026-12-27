@@ -32,7 +32,7 @@
      IOReturn get_dot_pitch(unsigned int *) override;
      IOReturn get_gamma_table(IOMFBGammaTable *) override;
      IOReturn set_gamma_table(IOMFBGammaTable *) override;
-@@ -430,7 +437,27 @@ private:
+@@ -430,7 +437,28 @@ private:
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -46,7 +46,8 @@
 +    // Frames have the size of the framebuffer or, on the Acer panel, of one of its timings.
 +    bool acerFrame(uint64_t w, uint64_t h) const;
 +    uint32_t fDpuHeight = 0; // physical lines, independent of the HiDPI canvas
-+    unsigned fTimingID = 0;     // the mode in use, for get_block()
++    unsigned fTimingID = 0;     // the mode in use, and who set it, for get_block()
++    const task *fTimingOwner = nullptr;
 +    acer_blank::State fAcerBlank;
 +    acer_edp::Panel fAcerEdp;
 +    acer_blank::Timing fAcerTimingGate;
@@ -1693,15 +1694,6 @@
                appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
                appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(width) << 16) / height)))
              break;
-@@ -11535,6 +12063,8 @@ bool XnuDisplay::createDisplayAttributes()
-         IOLog("XnuDisplay: createDisplayAttributes failed\n");
-         return false;
-     }
-+    // WindowServer starts with the mode it is told here: the size of the boot picture, at the higher rate.
-+    if (fAcerRates) fTimingID = kTimingID + fAcerRates - 1;
-     const bool refreshPub = iomfbSetDisplayRefreshProperties(this);
-     IOLog("XnuDisplay: IOMFBDisplayRefresh %s for %u Hz\n", refreshPub ? "published" : "not published", fRefreshHz);
-     return true;
 @@ -10971,16 +11500,16 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
              const IOReturn result = switchExternalRate(hz);
              if (result != kIOReturnSuccess) return result;
@@ -1726,7 +1718,7 @@
          } else if (hz != fRefreshHz) {
              fRefreshHz = hz;
              fVBLDue = 0;
-@@ -11607,13 +12137,68 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
+@@ -11607,13 +12136,70 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
          iomfbSetDisplayRefreshProperties(this);
          IOLog("XnuDisplay: refresh rate switched to %u Hz (timing %u)\n", fRefreshHz, timingID);
      }
@@ -1782,16 +1774,18 @@
      setProperty("DisplayHeight", static_cast<uint64_t>(dispH), 32);
      setProperty("DPTimingModeId", timingID, 32);
 +    fTimingID = timingID;
++    fTimingOwner = current_task();
 +    return kIOReturnSuccess;
 +}
 +
 +// WindowServer asks for the mode in use whenever a screen comes on. Without an answer it falls back to the native timing,
-+// whatever the desktop is, and a later choice of that timing then never reaches the driver.
++// whatever the desktop is, and a later choice of that timing then never reaches the driver. When it starts it gets none: it would
++// take the mode for the native one, and System Settings offers the sizes around that.
 +IOReturn XnuDisplay::get_block(task *client, unsigned int type, unsigned int flags, const unsigned long long *in, unsigned int count,
 +                               unsigned char *out, unsigned long size) const
 +{
 +    const uint32_t mode[11] = {0, kColorID, fTimingID};
-+    if (type != 65 || !fTimingID || !out || size < sizeof(mode))
++    if (type != 65 || client != fTimingOwner || !out || size < sizeof(mode))
 +        return IOMobileFramebufferLegacy::get_block(client, type, flags, in, count, out, size);
 +    memcpy(out, mode, sizeof(mode));
      return kIOReturnSuccess;
