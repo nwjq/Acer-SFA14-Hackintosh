@@ -247,7 +247,7 @@ struct Xr10Table {
 static constexpr Xr10Table kXr10ToByte{};
 
 static constexpr size_t kHardwareStarted = 140;
-static constexpr unsigned kSwapLayerCount = 4, kCursorLayer = 3;   // the panel's, see IOMFBSupportsGPLite
+static constexpr unsigned kSwapLayerCount = 4, kCursorLayer = 3;   // see IOMFBSupportsGPLite
 // IOMFBNotifyRequest
 static constexpr size_t kNotifyAsyncReference = 24;   // OSAsyncReference64 of the user client (do_swap_info_notify_gated 0x...d9370)
 static constexpr size_t kNotifyMask = 120;            // which swap info words the client wants; bit 31: as 32-bit halves
@@ -651,6 +651,7 @@ private:
     uint32_t fRenderScale = 1;
     uint32_t fRenderWidth = 0, fRenderHeight = 0;
     uint32_t fSwapWidth = 0, fSwapHeight = 0;   // the desktop's size in its swap, which the cursor's place is relative to
+    uint32_t fCursorSwapW = 0, fCursorSwapH = 0;    // the cursor's
     uint32_t fPanelWidth = 0, fPanelHeight = 0, fNotchMode = 0;
     IOLock *fScanoutLock = nullptr;
     uint32_t *fSwCursor = nullptr;   // cropped premultiplied BGRA cursor (up to 128x128)
@@ -706,6 +707,7 @@ private:
     bool dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::X1EScanoutUbwcLookup *prelooked,
                        bool &retry);
     void dpuShowBootFbForCopy(uint32_t srcW, uint32_t srcH);
+    bool cursorSpan(uint32_t &w, uint32_t &h) const;
     void uploadHwCursorGlyphLocked();
     bool ensureUbwcTestBuffer();
     void programVig01UbwcLocked(uint32_t iova, uint32_t pixelOffset, uint32_t pixelStride, uint32_t metaStride);
@@ -7298,18 +7300,16 @@ void XnuDisplay::program_hardware_gated()
             }
         }
     }
-    // The panel's cursor has a layer to itself. An external display's shares layer 1 with the desktop of a video, and is drawn
-    // into that desktop.
-    const unsigned cursorLayer = fPanel ? 1u : kCursorLayer;
-    if (layers >> cursorLayer & 1) {
+    if (layers >> kCursorLayer & 1) {
         memcpy(fCursorSwapRaw, swap, sizeof(fCursorSwapRaw));
-        IOSurface *cs = at<IOSurface *>(swap, kSwapMainSurface + 8 * cursorLayer);
-        if (gX1EVideoLayer && cs && ioSurfaceWidth(cs) > 256) cs = nullptr;
+        IOSurface *cs = at<IOSurface *>(swap, kSwapMainSurface + 8 * kCursorLayer);
         if (cs) {
             fCursorSurfW = static_cast<uint32_t>(ioSurfaceWidth(cs));
             fCursorSurfH = static_cast<uint32_t>(ioSurfaceHeight(cs));
+            fCursorSwapW = at<uint32_t>(swap, 89 + 16 * kCursorLayer);
+            fCursorSwapH = at<uint32_t>(swap, 93 + 16 * kCursorLayer);
         }
-        updateCursor(cs, at<int32_t>(swap, 81 + 16 * cursorLayer), at<int32_t>(swap, 85 + 16 * cursorLayer));
+        updateCursor(cs, at<int32_t>(swap, 81 + 16 * kCursorLayer), at<int32_t>(swap, 85 + 16 * kCursorLayer));
     }
     if (videoTakeSwap(swap, layers) && fShown && area <= 65536) {   // a new frame of the video over the same desktop
         surface = fShown;
@@ -9013,6 +9013,16 @@ void XnuDisplay::probeDpuUbwcRegs()
     IOLog("XnuDisplay: G4e-0 UBWC probe: %s\n", ubuf);
 }
 
+// How many of the cursor's own pixels go across the desktop it is on. The cursor is drawn at the panel's size, after the display
+// engine has scaled that desktop to it.
+bool XnuDisplay::cursorSpan(uint32_t &w, uint32_t &h) const
+{
+    if (!fSwapWidth || !fSwapHeight || !fCursorSwapW || !fCursorSwapH || !fCursorSurfW || !fCursorSurfH) return false;
+    w = static_cast<uint32_t>(static_cast<uint64_t>(fSwapWidth) * fCursorSurfW / fCursorSwapW);
+    h = static_cast<uint32_t>(static_cast<uint64_t>(fSwapHeight) * fCursorSurfH / fCursorSwapH);
+    return w && h;
+}
+
 // 4.76: copy the cropped cursor (fSwCursor, fSwCursorW x fSwCursorH, in the mode's pixels) into the 128x128 DMA cursor buffer,
 // nearest-neighbour scaled by panel / source size when a scaled mode is on (1x otherwise), clipped to 128x128.
 void XnuDisplay::uploadHwCursorGlyphLocked()
@@ -9020,8 +9030,8 @@ void XnuDisplay::uploadHwCursorGlyphLocked()
     if (!fDpuCursorVa)
         return;
     const uint32_t pW = static_cast<uint32_t>(fVideo.v_width), pH = static_cast<uint32_t>(fVideo.v_height);
-    const uint32_t sW = ((fDpuOnBootFb || fPanel) && fDpuScaledW) ? fDpuScaledW : pW;
-    const uint32_t sH = ((fDpuOnBootFb || fPanel) && fDpuScaledH) ? fDpuScaledH : pH;
+    uint32_t sW = pW, sH = pH;
+    cursorSpan(sW, sH);
     fHwGlyphSrcW = sW;
     fHwGlyphSrcH = sH;
     bzero(fDpuCursorVa, 128u * 128u * 4u);
@@ -9063,20 +9073,15 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
 
     int32_t cx = 0, cy = 0;
     cursorOriginLocked(cx, cy);
-    if ((fDpuOnBootFb || fPanel) && fDpuScaledW && fDpuScaledH) {
-        // 4.77: the swap's cursor position is already in panel pixels (WindowServer scales it, since IOMFBScalingLimits says the
-        // display scales; measured 1600x1000: mouse 511,226 -> swap 929,407), and its hotspot is scaled too. Only the glyph is
-        // in the mode's pixels: scale the crop offset into the cursor surface with it (4.75 scaled the whole position: 2x off).
-        cx += static_cast<int32_t>((static_cast<int64_t>(fCursorCropX) * (screenW - static_cast<int32_t>(fDpuScaledW))) /
-                                   static_cast<int64_t>(fDpuScaledW));
-        cy += static_cast<int32_t>((static_cast<int64_t>(fCursorCropY) * (screenH - static_cast<int32_t>(fDpuScaledH))) /
-                                   static_cast<int64_t>(fDpuScaledH));
+    uint32_t spanW = static_cast<uint32_t>(screenW), spanH = static_cast<uint32_t>(screenH);
+    if (cursorSpan(spanW, spanH)) {     // its corner is in the swap's pixels, what was cropped off it in its own
+        const int64_t left = fCursorCropX, top = fCursorCropY;
+        cx = static_cast<int32_t>((cx - left) * screenW / fSwapWidth + left * screenW / spanW);
+        cy = static_cast<int32_t>((cy - top) * screenH / fSwapHeight + top * screenH / spanH);
     }
     uint32_t glyphW = fSwCursorW, glyphH = fSwCursorH;
     if (!gX1ECursorTest && fDpuCursorVa) {   // 4.76: glyph scaled with the mode, re-uploaded when the mode changes
-        const uint32_t sW = ((fDpuOnBootFb || fPanel) && fDpuScaledW) ? fDpuScaledW : static_cast<uint32_t>(screenW);
-        const uint32_t sH = ((fDpuOnBootFb || fPanel) && fDpuScaledH) ? fDpuScaledH : static_cast<uint32_t>(screenH);
-        if (sW != fHwGlyphSrcW || sH != fHwGlyphSrcH)
+        if (spanW != fHwGlyphSrcW || spanH != fHwGlyphSrcH)
             uploadHwCursorGlyphLocked();
         glyphW = fHwGlyphW;
         glyphH = fHwGlyphH;
@@ -11444,8 +11449,8 @@ bool XnuDisplay::createDisplayAttributes()
             setProperty("IOMFBMaxSrcPixels", sourceLimits) &&
             (iomfbHwScale ? setProperty("IOMFBScalingLimits", scalingLimits) : true) &&
             // The cursor does not need one of the two layers a video and the desktop take. Without this CoreAnimation gives
-            // that layer to either in turn, twice a second. Not tried with an external display.
-            (fPanel || setProperty("IOMFBSupportsGPLite", kOSBooleanTrue));
+            // that layer to either in turn, twice a second.
+            setProperty("IOMFBSupportsGPLite", kOSBooleanTrue);
         // x1e-fb-bgra=1: tell CoreAnimation this display does no ICC colour management in hardware (true for the GOP / DPU path).
         // QuartzCore 26B131's IOMFBDisplay::framebuffer_pixel_format() picks the 10-bit 'b3a8' framebuffer only when
         // supports_icc_color_management() and universal buffer compression (MobileGestalt IOSurfaceFormatDictionary) are both

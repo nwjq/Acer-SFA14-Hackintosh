@@ -1363,55 +1363,29 @@
      if (state != 1) {
          const uint32_t stat = fDpuMdp[x1e_dpu::kMdpIntrStatOff / 4u];
          if (stat & x1e_dpu::kIntf5UnderrunBit) {
-@@ -9019,9 +9500,11 @@ void XnuDisplay::uploadHwCursorGlyphLocked()
+@@ -9029,7 +9510,8 @@ void XnuDisplay::uploadHwCursorGlyphLocked()
  {
      if (!fDpuCursorVa)
          return;
 -    const uint32_t pW = static_cast<uint32_t>(fVideo.v_width), pH = static_cast<uint32_t>(fVideo.v_height);
--    const uint32_t sW = ((fDpuOnBootFb || fPanel) && fDpuScaledW) ? fDpuScaledW : pW;
--    const uint32_t sH = ((fDpuOnBootFb || fPanel) && fDpuScaledH) ? fDpuScaledH : pH;
-+    const auto viewport = acer_panel::copyArea(acer_panel::presetIndex(fSwapWidth, fSwapHeight), acer_panel::largest);
 +    const uint32_t pW = fAcerRates ? acer_panel::width : static_cast<uint32_t>(fVideo.v_width);
 +    const uint32_t pH = fAcerRates ? acer_panel::height : static_cast<uint32_t>(fVideo.v_height);
-+    const uint32_t sW = fAcerRates ? viewport.w : ((fDpuOnBootFb || fPanel) && fDpuScaledW) ? fDpuScaledW : pW;
-+    const uint32_t sH = fAcerRates ? viewport.h : ((fDpuOnBootFb || fPanel) && fDpuScaledH) ? fDpuScaledH : pH;
+     uint32_t sW = pW, sH = pH;
+     cursorSpan(sW, sH);
      fHwGlyphSrcW = sW;
-     fHwGlyphSrcH = sH;
-     bzero(fDpuCursorVa, 128u * 128u * 4u);
-@@ -9057,13 +9540,18 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
+@@ -9067,9 +9549,9 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
      if (!fDpuMdp || !fDpuSmmuReady || !fDpuCursorReady)
          return;
  
 -    const int32_t screenW = static_cast<int32_t>(fVideo.v_width);
 -    const int32_t screenH = static_cast<int32_t>(fVideo.v_height);
 -    const int32_t halfW   = screenW / 2; // 1472: LM_0 covers [0..1471], LM_1 covers [1472..2943]
-+    const auto viewport = acer_panel::copyArea(acer_panel::presetIndex(fSwapWidth, fSwapHeight), acer_panel::largest);
 +    const int32_t screenW = fAcerRates ? acer_panel::width : static_cast<int32_t>(fVideo.v_width);
 +    const int32_t screenH = fAcerRates ? acer_panel::height : static_cast<int32_t>(fVideo.v_height);
 +    const int32_t halfW = screenW / 2;
  
      int32_t cx = 0, cy = 0;
      cursorOriginLocked(cx, cy);
--    if ((fDpuOnBootFb || fPanel) && fDpuScaledW && fDpuScaledH) {
-+    if (fAcerRates) {
-+        // DMA overlays are downstream of the two VIG scalers.
-+        cx = static_cast<int32_t>(int64_t(cx) * screenW / viewport.w);
-+        cy = static_cast<int32_t>(int64_t(cy) * screenH / viewport.h);
-+    } else if ((fDpuOnBootFb || fPanel) && fDpuScaledW && fDpuScaledH) {
-         // 4.77: the swap's cursor position is already in panel pixels (WindowServer scales it, since IOMFBScalingLimits says the
-         // display scales; measured 1600x1000: mouse 511,226 -> swap 929,407), and its hotspot is scaled too. Only the glyph is
-         // in the mode's pixels: scale the crop offset into the cursor surface with it (4.75 scaled the whole position: 2x off).
-@@ -8645,8 +9058,8 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
-     }
-     uint32_t glyphW = fSwCursorW, glyphH = fSwCursorH;
-     if (!gX1ECursorTest && fDpuCursorVa) {   // 4.76: glyph scaled with the mode, re-uploaded when the mode changes
--        const uint32_t sW = ((fDpuOnBootFb || fPanel) && fDpuScaledW) ? fDpuScaledW : static_cast<uint32_t>(screenW);
--        const uint32_t sH = ((fDpuOnBootFb || fPanel) && fDpuScaledH) ? fDpuScaledH : static_cast<uint32_t>(screenH);
-+        const uint32_t sW = fAcerRates ? viewport.w : ((fDpuOnBootFb || fPanel) && fDpuScaledW) ? fDpuScaledW : static_cast<uint32_t>(screenW);
-+        const uint32_t sH = fAcerRates ? viewport.h : ((fDpuOnBootFb || fPanel) && fDpuScaledH) ? fDpuScaledH : static_cast<uint32_t>(screenH);
-         if (sW != fHwGlyphSrcW || sH != fHwGlyphSrcH)
-             uploadHwCursorGlyphLocked();
-         glyphW = fHwGlyphW;
 @@ -8749,7 +9162,7 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
          fl |= dpuCursorCtlLocked(l0, l1, fa);
          fDpuMdp[(0x15000u + 0x18u) / 4u] = fl;
