@@ -19,6 +19,11 @@
                 <key>Notification</key>
                 <string>com.apple.system.lowpowermode</string>
             </dict>
+            <key>org.x1e.power-mode</key>
+            <dict>
+                <key>Notification</key>
+                <string>org.x1e.power-mode</string>
+            </dict>
         </dict>
     </dict>
     <key>ThrottleInterval</key>

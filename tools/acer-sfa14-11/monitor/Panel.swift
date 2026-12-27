@@ -213,7 +213,7 @@ struct Panel: View {
         Card {
             HStack(spacing: 8) {
                 modeButton(1, "正常", "bolt.fill", blue, "按负载动态提速，优先流畅")
-                modeButton(2, "省电", "leaf.fill", mint, "优先降低 CPU 和 GPU 频率，风扇策略改为节能")
+                modeButton(2, "省电", "leaf.fill", mint, "优先降低 CPU 和 GPU 频率，风扇策略改为节能，同时打开系统的低电量模式")
             }
         }
     }

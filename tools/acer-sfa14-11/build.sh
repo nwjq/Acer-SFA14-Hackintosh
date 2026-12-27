@@ -41,7 +41,7 @@ if [[ -n "${ACER_BT_FW_DIR:-}" ]]; then
   bash tools/stage5-bt/build-bluetool-macos.sh
 fi
 mkdir -p "$out"
-clang -arch arm64 -O2 -Wall -Wextra tools/acer-sfa14-11/low-power.c -o "$out/x1e-low-power"
+clang -arch arm64 -O2 -Wall -Wextra -framework CoreFoundation -framework IOKit tools/acer-sfa14-11/low-power.c -o "$out/x1e-low-power"
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/check-hidpi.m -o "$out/check-hidpi"
 cp tools/acer-sfa14-11/{install-low-power.sh,org.x1e.low-power.plist} tools/macos/x1e-powerlog.sh "$out/"

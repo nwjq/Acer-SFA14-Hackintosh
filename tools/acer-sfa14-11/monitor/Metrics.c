@@ -3,6 +3,7 @@
 #include <CoreFoundation/CFNumber.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <notify.h>
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <limits.h>
@@ -22,7 +23,9 @@ int acerSelectMode(int mode) {
     if (mode != 1 && mode != 2) return EINVAL;
     const char *key = "debug.x1e_power_mode";
     if (sysctlbyname(key, NULL, NULL, &mode, sizeof(mode))) return errno;
-    return integer(key) == mode ? 0 : EIO;
+    if (integer(key) != mode) return EIO;
+    (void)notify_post("org.x1e.power-mode"); // x1e-low-power changes macOS's Low Power Mode to match
+    return 0;
 }
 
 static int stringValue(const char *key, char *value, size_t capacity) {
