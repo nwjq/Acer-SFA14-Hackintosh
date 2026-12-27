@@ -4973,13 +4973,13 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     case kIOMessageSystemWillSleep: {
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
         x1e_adsp_pas::keepReferenceClock();
-        x1e_sleep_keep_buses(kKeepForDisplay, gX1EDpConnectors.request() != 0u);
         // Only the internal panel is rebuilt after the sleep. An external one that is still taken for connected then has no
         // clocks, and the first look at its registers resets the machine. The service connects it again.
         if (shared) __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE); // from now on it starts nothing
         if (__atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE) && gX1EDisplay) {
             gX1EDisplay->dp0MirrorCtl(14);
-            (void)x1e_typec_dp::runCtrl(19, gX1EDpConnectors);
+            // Let go of like this, it can do without the core supply.
+            x1e_sleep_keep_buses(kKeepForDisplay, x1e_typec_dp::runCtrl(19, gX1EDpConnectors) != 0);
         }
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
