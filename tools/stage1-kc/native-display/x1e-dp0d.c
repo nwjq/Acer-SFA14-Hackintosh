@@ -1,7 +1,9 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef sysctlbyname
 #include <sys/sysctl.h>
@@ -51,6 +53,23 @@ static bool control(int command)
     return passed;
 }
 
+// The pixels of the mode that control 3 has just read, in kHz, or 0.
+static unsigned pixelClock(void)
+{
+    char status[512] = {0};
+    size_t length = sizeof(status) - 1;
+    const char *clock = sysctlbyname("debug.x1e_dp0_status", status, &length, NULL, 0) ? NULL : strstr(status, "pclk=");
+    return clock ? (unsigned)strtoul(clock + 5, NULL, 10) : 0;
+}
+
+// Whether four lanes carry them. To train a link only to give it up makes a monitor report itself unplugged a second or two
+// later, when the next link already shows the desktop.
+static bool carries(int rate, unsigned pixels)
+{
+    const uint64_t lane = rate == 5 ? 2700000 : 5400000;
+    return (uint64_t)pixels * 24 <= lane * 4 * 8 / 10;
+}
+
 static bool plugged(int orientation, int policy, int changes)
 {
     return !stopping && readValue(autoKey) == policy && (readValue(portKey) & 255) == orientation &&
@@ -64,9 +83,11 @@ static bool connectDisplay(int orientation, int policy, int changes)
     usleep(500000);
     const int rates[] = {4, 4, 4, 5, 4, 5};
     const int modes[] = {18, 17, 17, 16, 16, 16};
-    for (size_t index = policy == 3 ? 0 : policy == 2 ? 1 : 3; index < sizeof(rates) / sizeof(rates[0]); ++index) {
+    const size_t last = sizeof(rates) / sizeof(rates[0]) - 1;   // here the kernel may still find a smaller mode
+    for (size_t index = policy == 3 ? 0 : policy == 2 ? 1 : 3; index <= last; ++index) {
         if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) break;
         if (control(3)) {
+            if (index < last && !carries(rates[index], pixelClock())) continue;
             usleep(250000);
             if (plugged(orientation, policy, changes) && control(rates[index]) && plugged(orientation, policy, changes) &&
                 control(modes[index]) && plugged(orientation, policy, changes) && control(13) &&

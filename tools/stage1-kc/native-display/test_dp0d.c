@@ -22,7 +22,7 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
 
 enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
-                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB };
+                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, narrowLink };
 static struct {
     enum Scenario scenario;
     int tick, policy, port, changes, armed, heartbeat;
@@ -71,7 +71,11 @@ static int simulatedDelay(unsigned microseconds)
 
 static int simulatedSysctl(const char *name, void *out, size_t *length, void *in, size_t size)
 {
-    if (!strcmp(name, "debug.x1e_dp0_status")) return -1;
+    if (!strcmp(name, "debug.x1e_dp0_status")) {
+        if (sim.scenario != narrowLink) return -1;
+        strlcpy(out, "2560x1600@119.999Hz pclk=549980kHz", *length);
+        return 0;
+    }
     if (!strcmp(name, touchKey) || !strcmp(name, "debug.x1e_boot_wdog") || !strcmp(name, adspKey)) {
         if (!strcmp(name, touchKey)) *(int *)out = 2;
         else if (!strcmp(name, adspKey)) *(int *)out = sim.scenario == bootADSP && sim.tick >= 10 ? 12 : 0;
@@ -164,7 +168,7 @@ static void simulate(enum Scenario scenario)
 {
     memset(&sim, 0, sizeof(sim));
     sim.scenario = scenario;
-    sim.policy = scenario == manual ? 0 : 2;
+    sim.policy = scenario == manual ? 0 : scenario == narrowLink ? 1 : 2;
     sim.heartbeat = scenario == otherOwner ? 135 : 0;
     sim.port = 1;
     if (scenario == fastest || scenario == noExtension || scenario == stalledUSB || scenario == overcurrentUSB ||
@@ -225,6 +229,8 @@ int main(void)
     assert(sim.starts == 1 && sim.activations == 1);
     simulate(overcurrentUSB);
     assert(sim.recoveries == 0 && sim.activations == 1);
+    simulate(narrowLink);       // 2.7 GHz is not tried
+    assert(sim.starts == 1 && sim.attempts == 1 && !sim.retrains && sim.activations == 1 && sim.mode == 16);
     puts("test_dp0d: ALL_PASSED");
     return 0;
 }
