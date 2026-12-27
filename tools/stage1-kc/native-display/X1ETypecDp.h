@@ -280,6 +280,10 @@ struct DpConnectors {
         const uint32_t code = chosen < kPortCount ? 1u + 2u * chosen + info(chosen).orientation : 0u;
         __atomic_store_n(&selection, ((changes() + 1u) << 8) | code, __ATOMIC_RELEASE);
     }
+    // A short pulse: something changed at the sink, as a monitor behind an adapter or the state of the link.
+    void signal(uint32_t index) {
+        if (index == candidate()) __atomic_store_n(&pulses, pulses + 1u, __ATOMIC_RELEASE);
+    }
     // It has not come back: the monitor is off.
     void settle(uint64_t now) {
         if (low && now >= lowUntil) update(lowPort, low);
@@ -961,6 +965,14 @@ static inline bool validSinkCaps(const uint8_t caps[16])
     return caps[0] >= 0x10u && caps[0] <= 0x21u &&
            (caps[1] == 0x06u || caps[1] == 0x0au || caps[1] == 0x14u || caps[1] == 0x1eu) &&
            (lanes == 1u || lanes == 2u || lanes == 4u);
+}
+
+/* How many monitors there are, less than 0 if it does not say. An adapter or a dock can have none. */
+static inline int dpSinks(const MmioOps &dp, const uint8_t caps[16])
+{
+    uint8_t count = 0;
+    if (!(caps[5] & 1u)) return 1;
+    return dpcdR(dp, 0x200u, &count, 1u) ? int((count & 0x3fu) | (count & 0x80u) >> 1) : -1;
 }
 
 static inline bool dpLaneCrOk(const uint8_t st[6], uint8_t lanes)
@@ -2846,6 +2858,12 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
         dpcdRc = dpAuxTransfer(dio, kAuxNativeRd, 0x0000u, dpcd, 16u, false, &dpcdIntr);
     }
     if (!dpcdRc && !validSinkCaps(dpcd)) dpcdRc = -5;
+    if (!dpcdRc && dpSinks(dio, dpcd) == 0) {
+        mDp0->release();
+        mPhy0->release();
+        snprintf(st->status, sizeof(st->status), "ctrl=3 adapter without a monitor");
+        return ENXIO;
+    }
 
     uint8_t edid[128] = {};
     uint32_t edidIntr = 0u, edidFailPos = 0u;
@@ -2972,7 +2990,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     if (capRc != 0 || !validSinkCaps(caps)) {
         unmapAll();
         snprintf(st->status, sizeof(st->status), "lt err=caps rc=%d dpcd=%02x.%02x.%02x", capRc, caps[0], caps[1], caps[2]);
-        return EIO;
+        return capRc ? EAGAIN : EIO;
     }
 
     const uint8_t sinkMaxBw = caps[1];
@@ -3042,7 +3060,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
              lt.tps, lt.v, lt.p, lt.status[0], lt.status[1], lt.status[2], lt.status[3], lt.status[4], lt.status[5],
              lt.readyFail, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0, pixRcgOk ? 1 : 0, m, n, linkDiv,
              cLink, cIntf, cPix, ml, cfg, pwrRc, caps[0], caps[1], caps[2], caps[3], caps[14]);
-    return st->linkTrained ? 0 : EIO;
+    return st->linkTrained ? 0 : lt.rc == -5 ? EAGAIN : EIO;    // EAGAIN: it does not answer
 }
 
 /* ctrl=7: DP0 video stream with the P0 test pattern generator (no DPU).
@@ -3314,6 +3332,21 @@ static inline bool dp0HealthString(char *out, size_t cap, uint8_t lanes, const D
     return !rc && (rdy & 1u) && stc == kDpStateSendVideo && !p0te && dpLaneEqOk(ls, lanes);
 }
 
+/* Whether the monitor is the one the link was made for. EAGAIN if it does not say, ENXIO if there is none any more. */
+static inline int dp0SameMonitor(const Dp0State *st)
+{
+    volatile uint8_t *dp0 = nullptr;
+    IOMemoryMap *map = mapPhys(st->hardware().dpBase, kDpPhysSize, &dp0);
+    if (!map) return ENOMEM;
+    KernMmioCtx context{dp0};
+    MmioOps io{&context, kernRd32, kernWr32, kernDelayUs};
+    uint8_t edid[128] = {};
+    const int sinks = dpSinks(io, st->caps);
+    const int rc = sinks > 0 ? dpAuxReadEdidBlock(io, 0u, edid) : -5;
+    map->release();
+    return !sinks ? ENXIO : rc ? EAGAIN : memcmp(edid, st->edid, sizeof(edid)) ? EIO : 0;
+}
+
 static inline void getEdidHex(char *out, size_t cap)
 {
     if (!out || cap == 0u) return;
@@ -3338,6 +3371,7 @@ static inline int runCtrl(int cmd, const DpConnectors &connectors, bool desktopF
     if (st->lock) IOLockLock(st->lock);
 
     int rc = 0;
+    if (cmd >= 3 && cmd <= 6 && !st->pipeActive) st->pulses = __atomic_load_n(&connectors.pulses, __ATOMIC_ACQUIRE);
     const uint32_t candidate = connectors.candidate();
     const uint32_t generation = connectors.changes();
     if (cmd == 2 && candidate < kPortCount && !st->pipeActive && !st->retimerSaved && !st->route.saved) {
@@ -3371,7 +3405,6 @@ static inline int runCtrl(int cmd, const DpConnectors &connectors, bool desktopF
     } else if (cmd == 7 || cmd == 8 || (cmd >= 16 && cmd <= 18)) {
         rc = ctrlDp0TpgLocked(st, cmd != 8, cmd >= 16, cmd == 18 ? 144u : cmd == 17 ? 120u : 0u);
     } else if (cmd == 4 || cmd == 5 || cmd == 6) {
-        st->pulses = __atomic_load_n(&connectors.pulses, __ATOMIC_ACQUIRE);
         rc = ctrlDp0LinkTrainLocked(st, p0, cmd == 4 ? 5400u : (cmd == 5 ? 2700u : 1620u), desktopFallback);
     } else {
         snprintf(st->status, sizeof(st->status), "ctrl=%d err=unsupported", cmd);

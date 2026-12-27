@@ -3405,6 +3405,7 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                     clock_interval_to_deadline(3, NSEC_PER_SEC, &until);
                     gX1EDpConnectors.update(port, x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
                                                                        ps.svid, ps.hpd), restarting, until);
+                    if (ps.irqHpd) gX1EDpConnectors.signal(port);
                     tp->pendingAckMask |= (1u << port);
                     IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
                           port, pm.orientation, pm.mux, hdr.opcode, svid, pm.svid, ext,
@@ -4812,7 +4813,7 @@ static int x1eDp0PortSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
     if (options) value |= 0x100;
     auto *state = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
-    if (options && state && gX1EDpConnectors.signalled(state->pulses)) value |= 0x400;
+    if (state && gX1EDpConnectors.signalled(state->pulses)) value |= 0x400;
     if (options & x1e_typec_dp::kRetiming) {
         auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
         if (link && link->lock && IOLockTryLock(link->lock)) {
@@ -10327,12 +10328,16 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         detach();
         snprintf(st->status, sizeof(st->status), "mirror off");
     } else if (cmd == 21) {
-        // The monitor lowered HPD for a moment. Whether its receiver still has the link.
+        // The monitor lowered HPD for a moment. Whether its receiver still has the link, and whether it is still the same one:
+        // behind an adapter, a dock or a switch another takes its place without the plug being pulled.
         const uint32_t pulses = __atomic_load_n(&gX1EDpConnectors.pulses, __ATOMIC_ACQUIRE);
         char health[96] = {};
-        rc = on && dp0HealthString(health, sizeof(health), st->linkLanes, hw) ? 0 : EIO;
+        const int same = on ? dp0SameMonitor(st) : EIO;
+        const bool link = on && dp0HealthString(health, sizeof(health), st->linkLanes, hw);
+        rc = same == ENXIO || link ? same : EIO;
         if (!rc) st->pulses = pulses;
-        snprintf(st->status, sizeof(st->status), "signal %u link %s %s", pulses, rc ? "lost" : "kept", health);
+        snprintf(st->status, sizeof(st->status), "signal %u link %s %s", pulses, rc == ENXIO ? "without a monitor" : !link ? "lost" :
+                 !rc ? "kept" : rc == EAGAIN ? "kept, no EDID" : "kept, another monitor", health);
     } else {
         char err[128] = {};
         uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
@@ -10342,14 +10347,14 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
         const uint32_t control = mirrorCtl(opts);
+        const bool supported = st->mode.hdisplay <= 2560u && st->mode.vdisplay <= 1840u &&
+            (!(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay));
         // It starts with the picture of the panel, scaled, which takes the pipes of a video there.
-        if (!on) videoBlock();
+        if (!on && supported) videoBlock();
         const uint32_t internalFetch = fDpuMdp[(kMdpCtl0 + kCtlFetchActive) / 4u];
         const bool conflict = ((opts & (kMirOptDma1 | kMirOptCursor)) && (!(gX1ECursorFix & 8) ||
                               (internalFetch & 2u))) || ((opts & (kMirOptDualFetch | kMirOptCursor)) &&
                               gX1ECursorPipe == 1) || ((opts & kMirOptDualFetch) && (internalFetch & (1u << 18)));
-        const bool supported = st->mode.hdisplay <= 2560u && st->mode.vdisplay <= 1840u &&
-            (!(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay));
         rc = (on || conflict) ? EBUSY : (!supported ? EINVAL : dp0PrepDpuSourceLocked(st, err, sizeof(err), opts));
         if (rc != 0) {
             snprintf(st->status, sizeof(st->status), "mirror %s", on ? "err=already_on" : conflict ?

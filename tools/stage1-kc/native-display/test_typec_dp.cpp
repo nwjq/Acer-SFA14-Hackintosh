@@ -858,6 +858,11 @@ void testConnectorPulse()
     connectors.update(0, up, false, 300);
     connectors.settle(1000);
     assert(connectors.request() == 1 && connectors.changes() == 1 && connectors.signalled(0) && !connectors.signalled(1));
+    connectors.signal(1);       // of another port
+    assert(!connectors.signalled(1));
+    connectors.signal(0);
+    assert(connectors.signalled(1) && !connectors.signalled(2) && connectors.changes() == 1);
+    connectors.pulses = 1;
     // It stays down: the monitor is off. More messages do not put that off.
     connectors.update(0, down, false, 400);
     connectors.update(0, down, false, 500);

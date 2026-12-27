@@ -23,7 +23,8 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
 enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
                 savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, narrowLink, wakePulse,
-                wakePulseLost, asleep, afterSleep };
+                wakePulseLost, asleep, afterSleep, emptyAdapter,
+                adapterUnplugged, silent };
 static struct {
     enum Scenario scenario;
     int tick, policy, port, changes, armed, heartbeat;
@@ -56,12 +57,14 @@ static unsigned simulatedSleep(unsigned seconds)
             sim.port |= 512;
         }
     }
+    if (sim.scenario == emptyAdapter && sim.tick == 60) sim.port |= 1024;     // a monitor comes
+    if (sim.scenario == adapterUnplugged && (sim.tick == 5 || sim.tick == 60)) sim.port |= 1024;     // and goes, and comes
     if ((sim.scenario == wakePulse || sim.scenario == wakePulseLost) && (sim.tick == 5 || sim.tick == 20)) sim.port |= 1024;
     if (sim.scenario == moveCable && (sim.tick == 5 || sim.tick == 10)) {
         sim.port = (sim.port & 256) | (sim.tick == 5 ? 4 : 5);
         sim.changes += 2;
     }
-    if (sim.tick == 100) stopping = 1;
+    if (sim.tick == (sim.scenario == silent ? 2000 : 100)) stopping = 1;
     return 0;
 }
 
@@ -102,6 +105,7 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
             assert((sim.port & 1280) == 1280);
             ++sim.checks;
             if (sim.scenario == wakePulseLost) { errno = EIO; return -1; }
+            if (sim.scenario == adapterUnplugged) { errno = ENXIO; return -1; }
             sim.port &= ~1024;
             break;
         case 2:
@@ -111,11 +115,15 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
             break;
         case 3:
             ++sim.probes;
-            if (sim.scenario == failAux) { errno = EIO; return -1; }
+            if (sim.scenario == failAux || sim.scenario == silent) { errno = EIO; return -1; }
+            sim.port &= ~1024;
+            if ((sim.scenario == emptyAdapter && sim.tick < 60) ||
+                (sim.scenario == adapterUnplugged && sim.tick >= 5 && sim.tick < 60)) { errno = ENXIO; return -1; }
             break;
         case 4:
             ++sim.attempts;
-            if (sim.scenario == failTraining || (sim.scenario == asleep && sim.attempts < 9)) { errno = EIO; return -1; }
+            if (sim.scenario == failTraining) { errno = EIO; return -1; }
+            if (sim.scenario == asleep && sim.attempts < 9) { errno = EAGAIN; return -1; }
             if (sim.scenario == changeDuringTraining && sim.attempts == 1) sim.changes += 2;
             break;
         case 5:
@@ -209,9 +217,9 @@ int main(void)
     simulate(disconnect);
     assert(sim.starts == 1 && sim.releases == 1 && sim.port == 0);
     simulate(failTraining);
-    assert(sim.attempts == 44 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
+    assert(sim.attempts == 10 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
     simulate(failAux);
-    assert(sim.starts == 5 && sim.probes == 25 && sim.releases == 5 && !sim.activations);
+    assert(sim.starts == 4 && sim.probes == 20 && sim.releases == 4 && !sim.activations);
     simulate(changeDuringTraining);
     assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 1);
     simulate(manual);
@@ -252,6 +260,12 @@ int main(void)
     assert(sim.starts == 1 && sim.probes == 1 && sim.attempts == 9 && !sim.releases && sim.activations == 1);
     simulate(afterSleep);       // the hardware timer is taken
     assert(sim.starts == 1 && sim.activations == 1 && !sim.releases);
+    simulate(emptyAdapter);     // looked at a few times, not started, and used as soon as a monitor is there
+    assert(sim.activations == 1 && sim.probes == sim.starts && sim.starts <= 6 && !sim.checks && sim.port == 257);
+    simulate(adapterUnplugged);
+    assert(sim.activations == 2 && sim.checks == 1 && sim.port == 257);
+    simulate(silent);           // left alone in the end
+    assert(sim.starts == 6 && !sim.activations);
     puts("test_dp0d: ALL_PASSED");
     return 0;
 }

@@ -37,20 +37,28 @@ static int readValue(const char *name)
     return value;
 }
 
+static int failure;     // errno of the last write that failed
+
 static bool writeValue(const char *name, int value)
 {
     if (sysctlbyname(name, NULL, NULL, &value, sizeof(value)) == 0) return true;
+    failure = errno;
     fprintf(stderr, "%s=%d failed (%s)\n", name, value, strerror(errno));
     return false;
+}
+
+static void report(int command)
+{
+    char status[512] = {0};
+    size_t length = sizeof(status);
+    if (!sysctlbyname("debug.x1e_dp0_status", status, &length, NULL, 0))
+        fprintf(stderr, "dp0 ctrl=%d %.*s\n", command, (int)sizeof(status), status);
 }
 
 static bool control(int command)
 {
     bool passed = writeValue(controlKey, command);
-    char status[512] = {0};
-    size_t length = sizeof(status);
-    if (!sysctlbyname("debug.x1e_dp0_status", status, &length, NULL, 0))
-        fprintf(stderr, "dp0 ctrl=%d %.*s\n", command, (int)sizeof(status), status);
+    report(command);
     return passed;
 }
 
@@ -77,18 +85,21 @@ static bool plugged(int orientation, int policy, int changes)
 }
 
 // A monitor that sleeps does not answer while it wakes up. That takes it a few seconds, and it goes back to sleep when the
-// link is given up before.
+// link is given up before. One that answers while the link does not come up has a poor cable, and there is no use in waiting.
 static bool train(int rate, int attempts, int orientation, int policy, int changes)
 {
-    for (int attempt = 1; attempt < attempts; ++attempt) {
+    int refused = 0;
+    for (int attempt = 1; attempt <= attempts && refused < 6; ++attempt) {
+        if (attempt > 1) usleep(200000);
         if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) return false;
         if (!sysctlbyname(controlKey, NULL, NULL, &rate, sizeof(rate))) {
             fprintf(stderr, "dp0 trained, attempt %d\n", attempt);
             return true;
         }
-        usleep(200000);
+        if (errno != EAGAIN) ++refused;
     }
-    return plugged(orientation, policy, changes) && control(rate);
+    report(rate);
+    return false;
 }
 
 // "again": the monitor has been in use on this port until now and has only lost the link.
@@ -119,6 +130,7 @@ static bool connectDisplay(int orientation, int policy, int changes, bool again)
                 return true;
             if (!control(14)) break;
         } else {
+            if (failure == ENXIO) return false; // an adapter without a monitor
             sleep(1);
         }
         usleep(600000);
@@ -203,9 +215,15 @@ int main(void)
                 }
             } else if (port & portSignalled) {
                 // It lowered HPD for a moment, as monitors do when they wake up. Only if its receiver let go of the link as
-                // well, and does not find it again, the link has to be made anew.
+                // well, and does not find it again, or if it is another monitor, the link has to be made anew.
                 lost = control(21) ? 0 : lost + 1;
-                if (lost == 2) {
+                if (lost && failure == ENXIO) {     // unplugged behind its adapter
+                    lost = 0;
+                    if (guardedChange(0, policy, changes, releasePort)) {
+                        managed = false;
+                        connected = 0;
+                    }
+                } else if (lost >= (failure == EAGAIN ? 5 : 2)) {
                     lost = 0;
                     managed = guardedChange(orientation, policy, changes, connectAgain);
                     if (!managed) connected = 0;
@@ -220,6 +238,10 @@ int main(void)
                 }
             }
         } else if (request) {
+            // What it signals is a reason to try again. Without one, a monitor that does not answer or has no use for us is
+            // left alone after a few minutes.
+            if (port & portSignalled) failures = delay = 0;
+            if (failures >= 6) continue;
             if (delay > 0) {
                 --delay;
                 continue;
@@ -229,7 +251,7 @@ int main(void)
             connected = managed ? request : 0;
             connectedChanges = changes;
             if (managed) failures = 0;
-            else delay = ++failures == 1 ? 2 : failures == 2 ? 5 : 30;
+            else delay = ++failures == 1 ? 2 : failures == 2 ? 5 : failures == 3 ? 30 : 60;
         }
     }
     return 0;
