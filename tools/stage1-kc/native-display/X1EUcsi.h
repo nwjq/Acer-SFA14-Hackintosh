@@ -8,6 +8,8 @@ struct UcsiConnSnap {
     bool connected;
     uint8_t partnerFlags;
     uint8_t partnerType;
+    uint8_t power;      // how much the port offers (3: by contract, 4: 1.5 A, 5: 3 A), 0x10 with it: to the partner
+    uint32_t request;   // what a contract is about, as the sink asked for it
     uint16_t altSvid[2];
     uint32_t altMid[2];
 };
@@ -143,6 +145,8 @@ struct UcsiSession {
             port.connected = (msg[2] & 8u) != 0;
             port.partnerFlags = static_cast<uint8_t>((msg[2] >> 5) | (msg[3] << 3));
             port.partnerType = msg[3] >> 5;
+            port.power = msg[2] & 0x17u;
+            port.request = size < 8u ? 0u : uint32_t(msg[4]) | (uint32_t(msg[5]) << 8) | (uint32_t(msg[6]) << 16) | (uint32_t(msg[7]) << 24);
             if (!port.connected) port = {};
         } else if (step == Modes && index < 2u * numConn && size >= 6) {
             auto &port = conn[index / 2u];
