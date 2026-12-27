@@ -72,7 +72,7 @@ static void testExtendedDesktop() {
             assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == width / 2);
             assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == srcW / 2);
             assert(mdp[(kMdpVig3 + kSsppOutSize) / 4] == ((height << 16) | width / 2));
-            assert(!dpuExternalGeometry(mdp, dual, srcW, srcH - 1, width, height));
+            assert(!dpuExternalGeometry(mdp, dual, srcW - 1, srcH, width, height));
             assert(dpuExternalGeometry(mdp, dual, width, height, width, height));
             assert(mdp[(kMdpVig2 + 0xa04) / 4] == (1u << 14));
         }

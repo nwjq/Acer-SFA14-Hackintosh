@@ -9045,7 +9045,9 @@ void XnuDisplay::uploadHwCursorGlyphLocked()
 {
     if (!fDpuCursorVa)
         return;
-    const uint32_t pW = static_cast<uint32_t>(fVideo.v_width), pH = static_cast<uint32_t>(fVideo.v_height);
+    const uint32_t screenW = static_cast<uint32_t>(fVideo.v_width), screenH = static_cast<uint32_t>(fVideo.v_height);
+    const auto place = x1e_typec_dp::externalPlace(fPanel ? fSwapWidth : 0u, fSwapHeight, screenW, screenH);
+    const uint32_t pW = place.w, pH = place.h;
     uint32_t sW = pW, sH = pH;
     cursorSpan(sW, sH);
     fHwGlyphSrcW = sW;
@@ -9092,8 +9094,9 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
     uint32_t spanW = static_cast<uint32_t>(screenW), spanH = static_cast<uint32_t>(screenH);
     if (cursorSpan(spanW, spanH)) {     // its corner is in the swap's pixels, what was cropped off it in its own
         const int64_t left = fCursorCropX, top = fCursorCropY;
-        cx = static_cast<int32_t>((cx - left) * screenW / fSwapWidth + left * screenW / spanW);
-        cy = static_cast<int32_t>((cy - top) * screenH / fSwapHeight + top * screenH / spanH);
+        const auto place = x1e_typec_dp::externalPlace(fPanel ? fSwapWidth : 0u, fSwapHeight, screenW, screenH);
+        cx = static_cast<int32_t>((cx - left) * place.w / fSwapWidth + left * place.w / spanW);
+        cy = static_cast<int32_t>((cy - top) * place.h / fSwapHeight + top * place.h / spanH);
     }
     uint32_t glyphW = fSwCursorW, glyphH = fSwCursorH;
     if (!gX1ECursorTest && fDpuCursorVa) {   // 4.76: glyph scaled with the mode, re-uploaded when the mode changes

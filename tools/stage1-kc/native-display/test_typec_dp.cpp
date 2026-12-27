@@ -1080,7 +1080,14 @@ void testDpuMirror()
     assert(mdp[(kMdpDma1 + kSsppOutXy) / 4] == ((800u << 16) | 1920u));
     const uint32_t independent = dual | kIndependentFetch;
     assert(!dpuExternalGeometry(mdp, kDesktopOptions, 2560, 1600));
-    assert(!dpuExternalGeometry(mdp, independent, 2560, 1440));
+    assert(dpuExternalGeometry(mdp, independent, 1024, 768) && mdp[(kMdpVig2 + kSsppSrcSize) / 4] == (768u << 16 | 512u) &&
+           mdp[(kMdpVig2 + kSsppOutSize) / 4] == (1600u << 16 | 1066u));   // another shape keeps it, bars at the sides
+    assert(mdp[(kMdpVig2 + kSsppOutXy) / 4] == 214u && mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1280u);
+    assert(dpuExternalGeometry(mdp, independent, 1280, 720) && mdp[(kMdpVig3 + kSsppOutSize) / 4] == (1440u << 16 | 1280u));
+    assert(mdp[(kMdpVig2 + kSsppOutXy) / 4] == 80u << 16 && mdp[(kMdpVig3 + kSsppOutXy) / 4] == (80u << 16 | 1280u));
+    static_assert(externalPlace(1366, 768, 1920, 1080).h == 1080 && externalPlace(1366, 768, 1920, 1080).w == 1920);
+    static_assert(externalPlace(0, 768, 2880, 1800).w == 2880 && externalPlace(3024, 1890, 2560, 1600).w == 2560);
+    assert(!dpuExternalGeometry(mdp, independent, 320, 200) && !dpuExternalGeometry(mdp, independent, 1025, 768));
     assert(!dpuExternalGeometry(mdp, independent, 5120, 3200));
     assert(dpuExternalGeometry(mdp, independent, 3840, 2400));
     assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 1920u);

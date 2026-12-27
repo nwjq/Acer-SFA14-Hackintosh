@@ -1364,16 +1364,16 @@
      if (state != 1) {
          const uint32_t stat = fDpuMdp[x1e_dpu::kMdpIntrStatOff / 4u];
          if (stat & x1e_dpu::kIntf5UnderrunBit) {
-@@ -9029,7 +9510,8 @@ void XnuDisplay::uploadHwCursorGlyphLocked()
+@@ -9053,7 +9534,8 @@ void XnuDisplay::uploadHwCursorGlyphLocked()
  {
      if (!fDpuCursorVa)
          return;
--    const uint32_t pW = static_cast<uint32_t>(fVideo.v_width), pH = static_cast<uint32_t>(fVideo.v_height);
-+    const uint32_t pW = fAcerRates ? acer_panel::width : static_cast<uint32_t>(fVideo.v_width);
-+    const uint32_t pH = fAcerRates ? acer_panel::height : static_cast<uint32_t>(fVideo.v_height);
+-    const uint32_t screenW = static_cast<uint32_t>(fVideo.v_width), screenH = static_cast<uint32_t>(fVideo.v_height);
++    const uint32_t screenW = fAcerRates ? acer_panel::width : static_cast<uint32_t>(fVideo.v_width);
++    const uint32_t screenH = fAcerRates ? acer_panel::height : static_cast<uint32_t>(fVideo.v_height);
+     const auto place = x1e_typec_dp::externalPlace(fPanel ? fSwapWidth : 0u, fSwapHeight, screenW, screenH);
+     const uint32_t pW = place.w, pH = place.h;
      uint32_t sW = pW, sH = pH;
-     cursorSpan(sW, sH);
-     fHwGlyphSrcW = sW;
 @@ -9067,9 +9549,9 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
      if (!fDpuMdp || !fDpuSmmuReady || !fDpuCursorReady)
          return;

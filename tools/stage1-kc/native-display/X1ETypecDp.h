@@ -1230,11 +1230,25 @@ static constexpr bool externalMode(uint32_t width, uint32_t height)
            (width == 2560 && (height == 1440 || height == 1600));
 }
 
+// Where a desktop goes on the screen: in its own shape, as large as it fits, in the middle. The system reckons with that when it
+// places the pointer. What is as good as the shape of the screen fills it.
+struct ExternalPlace { uint32_t w, h, x, y; };
+static constexpr ExternalPlace externalPlace(uint32_t w, uint32_t h, uint32_t outW, uint32_t outH)
+{
+    ExternalPlace place{outW, outH, 0u, 0u};
+    if (!w || !h) return place;
+    const uint64_t across = uint64_t(w) * outH, down = uint64_t(h) * outW;
+    if (across < down - down / 128u) place.w = uint32_t(across / h) & ~3u;
+    else if (down < across - across / 128u) place.h = uint32_t(down / w) & ~1u;
+    place.x = (outW - place.w) / 2u;
+    place.y = (outH - place.h) / 2u;
+    return place;
+}
+
 // Validate the complete surface before splitting it over two source pipes.
 static inline bool externalSurface(uint64_t w, uint64_t h, uint32_t outW, uint32_t outH)
 {
-    return externalMode(outW, outH) && w >= 1280 && w <= 4096 && !(w & 1u) &&
-           h <= 2560 && w * outH == h * outW;
+    return externalMode(outW, outH) && w >= 640 && w <= 4096 && !(w & 1u) && h >= 360 && h <= 2560;
 }
 
 struct ExternalTimings {
@@ -1728,7 +1742,8 @@ static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, ui
         !(opts & kMirOptDualFetch) || !(opts & kMirOptCtl1) ||
         (opts & (kMirOptBorderOnly | kMirOptDma1))) return false;
     const uint32_t source = (height << 16) | (width / 2u);
-    const uint32_t target = (outH << 16) | (outW / 2u);
+    const ExternalPlace place = externalPlace(width, height, outW, outH);
+    const uint32_t target = (place.h << 16) | (place.w / 2u);
     const bool plain = (opts & kPlainPipes) != 0u;       // these cannot scale
     if (plain && (width != outW || height != outH)) return false;
     for (uint32_t part = 0; part < 2; ++part) {
@@ -1737,7 +1752,7 @@ static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, ui
         mdp[(pipe + kSsppImgSize) / 4u] = (height << 16) | width;
         mdp[(pipe + kSsppSrcXy) / 4u] = part * (width / 2u);
         mdp[(pipe + kSsppOutSize) / 4u] = target;
-        mdp[(pipe + kSsppOutXy) / 4u] = part * (outW / 2u);
+        mdp[(pipe + kSsppOutXy) / 4u] = (place.y << 16) | (place.x + part * (place.w / 2u));
         if (!plain) {
             dpuMirrorScaler(mdp, pipe, source, target);
             dpuPlainColours(mdp, pipe);
