@@ -80,9 +80,12 @@ static bool plugged(int orientation, int policy, int changes)
 // link is given up before.
 static bool train(int rate, int attempts, int orientation, int policy, int changes)
 {
-    for (; attempts > 1; --attempts) {
+    for (int attempt = 1; attempt < attempts; ++attempt) {
         if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) return false;
-        if (!sysctlbyname(controlKey, NULL, NULL, &rate, sizeof(rate))) return true;
+        if (!sysctlbyname(controlKey, NULL, NULL, &rate, sizeof(rate))) {
+            fprintf(stderr, "dp0 trained, attempt %d\n", attempt);
+            return true;
+        }
         usleep(200000);
     }
     return plugged(orientation, policy, changes) && control(rate);
@@ -102,7 +105,7 @@ static bool connectDisplay(int orientation, int policy, int changes, bool again)
     const int rates[] = {4, 4, 4, 5, 4, 5};
     const int modes[] = {18, 17, 17, 16, 16, 16};
     const size_t last = sizeof(rates) / sizeof(rates[0]) - 1;   // here the kernel may still find a smaller mode
-    int patience = 16;
+    int patience = 40;
     for (size_t index = policy == 3 ? 0 : policy == 2 ? 1 : 3; index <= last; ++index) {
         if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) break;
         if (control(3)) {
@@ -129,9 +132,13 @@ static bool guardedChange(int orientation, int policy, int changes, enum Change 
 {
     if (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0) return false;
     if (!writeValue(heartbeatKey, 20)) return false;
-    bool armed = writeValue(hardwareKey, 1);
+    // For three minutes after a sleep the kernel has the hardware timer itself and feeds it. That guards this as well.
+    int value = 1;
+    const bool armed = sysctlbyname(hardwareKey, NULL, NULL, &value, sizeof(value)) == 0;
+    const bool guarded = armed ? readValue(hardwareKey) == 1 : errno == EBUSY;
     bool passed = false;
-    if (armed && readValue(hardwareKey) == 1) {
+    if (!guarded) fprintf(stderr, "%s not armed\n", hardwareKey);
+    if (guarded) {
         if (change == recoverUSB) {
             passed = plugged(orientation, policy, changes) && writeValue(usbKey, 1);
             fprintf(stderr, "USB2 display port recovery %s\n", passed ? "requested" : "not completed");
@@ -222,7 +229,7 @@ int main(void)
             connected = managed ? request : 0;
             connectedChanges = changes;
             if (managed) failures = 0;
-            else delay = ++failures == 1 ? 10 : failures == 2 ? 30 : 60;
+            else delay = ++failures == 1 ? 2 : failures == 2 ? 5 : 30;
         }
     }
     return 0;
