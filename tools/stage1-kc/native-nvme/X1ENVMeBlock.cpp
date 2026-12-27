@@ -16,6 +16,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
@@ -33,6 +34,7 @@ extern char * volatile x1e_klog_buf;
 extern volatile uint32_t x1e_klog_cap;
 extern volatile uint32_t x1e_klog_pos;
 extern void (* volatile x1e_klog_flush_fn)(void);
+unsigned panic_active(void);
 extern "C" void x1e_klog_flush_now(void);
 }
 
@@ -234,10 +236,12 @@ private:
     X1ENVMeLink link_;
     bool can_sleep_ = false;                    // the link can be taken down and up again
     volatile bool asleep_ = false;              // it is down, or the SSD has not been started since
+    bool gone_ = false;                         // shut down for good
     uint32_t sleeps_ = 0, shutdown_us_ = 0, back_ms_ = 0;
     thread_call_t wake_ = nullptr;
     bool shut_down();
     void park();
+    void power_off();
     static void wakeEntry(thread_call_param_t self, thread_call_param_t);
     void restore_power_saving();
     // The table that says where each block lies does not fit into the SSD, which has no memory chip of its own. It works
@@ -399,7 +403,7 @@ X1ENVMeBlock::setup_klog_ring()
 void
 X1ENVMeBlock::flush_klog(bool panic_ctx)
 {
-    if (!klog_ready_ || !klog_page_) {
+    if (!klog_ready_ || !klog_page_ || (gone_ && !panic_ctx)) {
         return;
     }
     const uint32_t cur_pos = x1e_klog_pos;
@@ -412,7 +416,7 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
             link_.up();
             (void)link_.finish([this](uint32_t ms) { pause(ms); });
         }
-        if (asleep_ && !(enable_controller() && create_polled_queue())) {
+        if ((asleep_ || gone_) && !(enable_controller() && create_polled_queue())) {
             return;
         }
         io_.lost = false;       // the last chance
@@ -494,7 +498,8 @@ x1e_klog_flush_now(void)
 void
 X1ENVMeBlock::panicFlushLog(void)
 {
-    if (s_instance_) {
+    // The kernel also calls this before it restarts, and starting the SSD again would undo its shutdown.
+    if (s_instance_ && (!s_instance_->gone_ || panic_active())) {
         s_instance_->flush_klog(true);
     }
 }
@@ -761,9 +766,35 @@ X1ENVMeBlock::park()
     x1e_sleep_storage_parked(true);
 }
 
+// The last step before the power goes or the firmware starts over, with every file closed. An SSD that was not told counts
+// it as a power failure. Only a panic can still want the disk.
+void
+X1ENVMeBlock::power_off()
+{
+    flush_klog(false);
+    IOLockLock(io_lock_);
+    gone_ = true;
+    if (!io_.lost) {
+        if (async_on_) {
+            async_.hold();
+        }
+        (void)shut_down();
+        if (async_on_) {
+            async_.release(false);
+        }
+    }
+    IOLockUnlock(io_lock_);
+}
+
 IOReturn
 X1ENVMeBlock::callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d)
 {
+    if (name && name->isEqualTo("IOPlatformHaltRestartAction")) {
+        if ((uintptr_t)b != kPEPagingOff) {
+            power_off();
+        }
+        return kIOReturnSuccess;
+    }
     if (name && name->isEqualTo("IOPlatformSleepAction")) {
         IOLockLock(io_lock_);       // or the other cores might stop in the middle of a polled command
         return kIOReturnSuccess;
@@ -1280,6 +1311,7 @@ X1ENVMeBlock::publishAfterBSD(void *arg, wait_result_t)
     OSSafeReleaseNULL(match);
     OSSafeReleaseNULL(bsd);
     self->start_async();
+    self->setProperty("IOPlatformHaltRestartAction", 80000, 32);
     self->registerService();
     IOLog("[x1e-nvme] X1ENVMeBlock published to IOStorageFamily after IOBSD\n");
     self->release();
