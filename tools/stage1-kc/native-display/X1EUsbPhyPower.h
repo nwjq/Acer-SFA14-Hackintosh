@@ -21,6 +21,7 @@ struct Port {
     x1e_adsp_pas::Window regs{};
     bool off = false, bad = false;
     bool known = false, swapped = false; // whether the lanes are set for a plug that is in the other way round
+    bool display = false; // a display has had the lanes since the last start
 };
 static Port gPorts[x1e_typec_dp::kPortCount];
 static int gEnabled = -1;
@@ -34,6 +35,13 @@ static bool needed(const x1e_batt::UcsiSession &ucsi, unsigned port)
     const auto *pan = x1eTypecState();
     if (pan && pan->ports[port].valid && pan->ports[port].mux >= 2u) return true;
     return ucsi.conn[port].connected && ucsi.conn[port].partnerType != kPartnerDfp;
+}
+
+// A display keeps the lanes until its service lets go of the port, a second or two after the cable is out.
+static bool usedByDisplay(unsigned port)
+{
+    const auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
+    return link && link->portIndex == port && (link->pipeActive || link->route.saved || link->retimerSaved);
 }
 
 static bool map(unsigned index)
@@ -71,8 +79,8 @@ static void set(unsigned index, bool on)
         return true;
     };
     if (!on) {
-        // Only stop what the firmware left running and ready.
-        if ((rd(kStart) & kSerdesAndPcs) != kSerdesAndPcs || !ready()) { port.bad = true; return; }
+        // Only stop what the firmware left running and ready. After a display it need not be ready.
+        if ((rd(kStart) & kSerdesAndPcs) != kSerdesAndPcs || (!port.display && !ready())) { port.bad = true; return; }
         wr(kReset, rd(kReset) | 1u);
         wr(kStart, rd(kStart) & ~kSerdesAndPcs);
         wr(kPower, rd(kPower) & ~1u);
@@ -91,6 +99,7 @@ static void set(unsigned index, bool on)
         wr(kReset, rd(kReset) & ~1u);
         wr(kStart, rd(kStart) | kSerdesAndPcs);
         port.bad = !ready();
+        port.display = false;
     }
     port.off = !on;
     if (!on && x1e_typec_dp::gRetimerPower) x1e_typec_dp::gRetimerPower(index, false);
@@ -115,7 +124,9 @@ static void update(const x1e_batt::UcsiSession &ucsi)
     }
     bool used = false;
     for (unsigned i = 0; i < x1e_typec_dp::kPortCount; ++i) {
-        const bool on = !gEnabled || needed(ucsi, i);
+        const bool display = i < ucsi.numConn && usedByDisplay(i); // the wired port never uses this half
+        gPorts[i].display |= display;
+        const bool on = !gEnabled || display || needed(ucsi, i);
         if (on && !gPorts[i].off && turn(i)) set(i, false); // started before it was known which way round the plug is
         set(i, on);
         used |= !gPorts[i].off;

@@ -883,6 +883,35 @@ void testConnectorPulse()
     assert(!connectors.request() && connectors.changes() == wired + 1);
 }
 
+void testUsbHalf()
+{
+    using namespace x1e_typec_dp;
+    static uint32_t regs[0x4000 / 4];
+    static bool dead;
+    MmioOps io{nullptr, [](void *, uint32_t offset) { return regs[offset / 4]; },
+               [](void *, uint32_t offset, uint32_t value) {
+                   regs[offset / 4] = value;
+                   if (offset == UsbHalf::start) regs[UsbHalf::status / 4] = (value & 3u) == 3u && !dead &&
+                       !(regs[UsbHalf::reset / 4] & 1u) && (regs[UsbHalf::power / 4] & 1u) ? 0u : 0x40u;
+               }, [](void *, uint32_t) {}};
+    static UsbHalf half;
+    for (uint32_t offset = 0; offset < 0x4000u; offset += 4u) regs[offset / 4] = offset * 7u + 1u;
+    regs[UsbHalf::start / 4] = 0;
+    saveUsbHalf(io, half);
+    assert(!half.saved && restoreUsbHalf(io, half) == 0);     // it did not run
+    regs[UsbHalf::start / 4] = 3; regs[UsbHalf::power / 4] = 1; regs[UsbHalf::reset / 4] = 0; regs[UsbHalf::status / 4] = 0;
+    saveUsbHalf(io, half);
+    assert(half.saved);
+    static uint32_t before[0x4000 / 4];
+    memcpy(before, regs, sizeof(regs));
+    for (uint32_t offset = 0x400; offset < 0x1800u; offset += 4u) regs[offset / 4] = 0;    // a display takes the lanes
+    saveUsbHalf(io, half);
+    assert(restoreUsbHalf(io, half) == int(0x1400u / 4u - 4u) && !memcmp(before, regs, sizeof(regs)));
+    assert(restoreUsbHalf(io, half) == 0 && !memcmp(before, regs, sizeof(regs)));
+    dead = true;
+    assert(restoreUsbHalf(io, half) == -1);
+}
+
 void testDpuMirror()
 {
     using namespace x1e_typec_dp;
@@ -1199,6 +1228,7 @@ int main()
     testFastMirror();
     testConnectorSelection();
     testConnectorPulse();
+    testUsbHalf();
     testGeniI2cMock();
     testClockAndGdscOffsets();
     testQmpComInitDp();

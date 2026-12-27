@@ -2147,6 +2147,50 @@ static inline bool restorePortRouting(const MmioOps &io, PortRouting &route)
     return !route.saved;
 }
 
+// To take all lanes for DisplayPort resets the SuperSpeed half, which then has none of the firmware's settings left. Keep
+// them from before the first time, and give the port back the way it was, running.
+struct UsbHalf {
+    static constexpr uint32_t first = 0x400u, end = 0x1800u; // lanes, PLL, PCS
+    static constexpr uint32_t reset = 0x1400u, status = 0x1414u, power = 0x1440u, start = 0x1444u, running = 3u;
+    bool saved = false;
+    uint32_t value[(end - first) / 4u] = {};
+};
+
+static inline void saveUsbHalf(const MmioOps &io, UsbHalf &half)
+{
+    if (half.saved || (io.rd32(io.ctx, UsbHalf::start) & UsbHalf::running) != UsbHalf::running) return;
+    for (uint32_t offset = UsbHalf::first; offset < UsbHalf::end; offset += 4u)
+        half.value[(offset - UsbHalf::first) / 4u] = io.rd32(io.ctx, offset);
+    half.saved = true;
+}
+
+// The number of settings that were lost, less than 0 if it does not run again.
+static inline int restoreUsbHalf(const MmioOps &io, const UsbHalf &half)
+{
+    if (!half.saved) return 0;
+    auto update = [&](uint32_t offset, uint32_t clear, uint32_t set) {
+        io.wr32(io.ctx, offset, (io.rd32(io.ctx, offset) & ~clear) | set);
+        (void)io.rd32(io.ctx, offset);
+    };
+    update(UsbHalf::power, 0u, 1u);
+    update(UsbHalf::reset, 0u, 1u);
+    int lost = 0;
+    for (uint32_t offset = UsbHalf::first; offset < UsbHalf::end; offset += 4u) {
+        const uint32_t value = half.value[(offset - UsbHalf::first) / 4u];
+        if (offset == UsbHalf::reset || offset == UsbHalf::status || offset == UsbHalf::power || offset == UsbHalf::start ||
+            io.rd32(io.ctx, offset) == value) continue;
+        io.wr32(io.ctx, offset, value);
+        ++lost;
+    }
+    update(UsbHalf::reset, 1u, 0u);
+    update(UsbHalf::start, 0u, UsbHalf::running);
+    for (uint32_t waited = 0; io.rd32(io.ctx, UsbHalf::status) & 0x40u; waited += 20u) {
+        if (waited >= 10000u) return -1 - lost;
+        io.delayUs(io.ctx, 20u);
+    }
+    return lost;
+}
+
 static inline bool qmpComInitDp(const MmioOps &io, uint8_t orientation, bool comboUsb3)
 {
     if (!io.rd32 || !io.wr32) return false;
@@ -2212,6 +2256,7 @@ struct Dp0State {
     uint16_t linkMbps = 0;
     uint8_t  linkLanes = 0;
     uint32_t pixM = 0, pixN = 0;
+    UsbHalf usb[kPortCount];
 };
 
 static Dp0State *gDp0State = nullptr;
@@ -2605,6 +2650,20 @@ static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readO
     return (r0 != 0 || wrc != 0 || r1 != 0 || memcmp(after, target, sizeof(target)) != 0) ? EIO : 0;
 }
 
+static inline bool rcgUpdate(volatile uint8_t *cc, uint32_t cmdOff);
+
+// The way an unused port has them. Left on they lose their source with the PHY, and after a sleep nothing could turn them
+// on again.
+static inline void stopDpClocks(volatile uint8_t *dispcc, const DpHardware &hw)
+{
+    const uint32_t sources[] = {hw.linkRcg, hw.pixelRcg}, clocks[] = {hw.pixelCbcr, hw.intfCbcr, hw.linkCbcr, hw.auxCbcr};
+    for (uint32_t source : sources) { // back to the crystal while the PLL still runs
+        mmioWr32(dispcc, source + 4u, 0u);
+        (void)rcgUpdate(dispcc, source);
+    }
+    for (uint32_t clock : clocks) mmioWr32(dispcc, clock, mmioRd32(dispcc, clock) & ~kClkEnableBit);
+}
+
 static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
 {
     if (st->pipeActive) return EBUSY;
@@ -2617,6 +2676,7 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         snprintf(st->status, sizeof(st->status), "mirror off, shared or tunneled mode owns port");
         return 0;
     }
+    int usb = 0;
     if (st->route.saved) {
         volatile uint8_t *gcc = nullptr, *phy = nullptr;
         IOMemoryMap *clocks = mapPhys(kGccPhysBase, kGccPhysSize, &gcc);
@@ -2625,7 +2685,13 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         const GccSnapshot snapshot = readGccSnapshot(gcc, hw);
         const bool powered = (snapshot.uGdsc & kGdscPwrOnBit) &&
             !((snapshot.pAux | snapshot.pCom) & kClkOffBit) && !((snapshot.pRst0 | snapshot.pRst1) & 1u);
+        const bool display = !(mmioRd32(gcc, kGccDispAhbCbcr) & kClkOffBit);
         clocks->release();
+        volatile uint8_t *dispcc = nullptr;
+        if (IOMemoryMap *map = display ? mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc) : nullptr) {
+            stopDpClocks(dispcc, hw);
+            map->release();
+        }
         if (!powered) {
             snprintf(st->status, sizeof(st->status), "mirror off, PHY unavailable");
             return EIO;
@@ -2635,6 +2701,7 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         KernMmioCtx context{phy};
         MmioOps io{&context, kernRd32, kernWr32, kernDelayUs};
         const bool restored = restorePortRouting(io, st->route);
+        if (restored) usb = restoreUsbHalf(io, st->usb[st->portIndex]);
         mapping->release();
         if (!restored) {
             snprintf(st->status, sizeof(st->status), "mirror off, PHY mode changed");
@@ -2646,7 +2713,7 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         if (error) return error;
         st->retimerSaved = false;
     }
-    snprintf(st->status, sizeof(st->status), "mirror off, port released port=%u", st->portIndex);
+    snprintf(st->status, sizeof(st->status), "mirror off, port released port=%u usb=%d", st->portIndex, usb);
     return 0;
 }
 
@@ -2735,7 +2802,10 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     MmioOps pio{&pc, kernRd32, kernWr32, kernDelayUs};
     const uint8_t orient   = p0.valid ? p0.orientation : 0u;
     const bool comboUsb3   = (p0.pinAssign == 4u || p0.pinAssign == 6u);
-    if (desktopPort(p0)) savePortRouting(pio, st->route);
+    if (desktopPort(p0)) {
+        if (!st->route.saved) saveUsbHalf(pio, st->usb[st->portIndex]);
+        savePortRouting(pio, st->route);
+    }
     (void)qmpComInitDp(pio, orient, comboUsb3);
     IODelay(50u);
     qmpPhy0InitDpAux(phy0);

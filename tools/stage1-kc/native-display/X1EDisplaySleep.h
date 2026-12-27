@@ -176,7 +176,10 @@ class X1EDisplaySleep : public IOService {
     void setClocks(uint32_t from, uint32_t to)
     {
         for (uint32_t reg = from; reg <= to; reg += 4u) {
-            const uint32_t want = was(kCc + reg), now = rd(kCc + reg);
+            uint32_t want = was(kCc + reg);
+            // The external connectors' clocks come from a PHY that is not running now. Their service makes the link again.
+            if (reg >= 0x8040u && reg <= 0x8090u) want &= ~1u;
+            const uint32_t now = rd(kCc + reg);
             if (!((want ^ now) & ~kOn)) continue;
             wr(kCc + reg, want & ~kOn);
             if (!(want & 1u) || (want & kOn)) continue;
