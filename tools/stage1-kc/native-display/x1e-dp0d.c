@@ -84,6 +84,24 @@ static bool plugged(int orientation, int policy, int changes)
            readValue(changesKey) == changes;
 }
 
+// Reads what the monitor can show. One that has just been switched on or woken up says nothing for some seconds, the more so
+// behind the HDMI bridge, which answers by itself. Only then is it known which rate it needs.
+static bool probe(int attempts, int orientation, int policy, int changes)
+{
+    int command = 3;
+    bool passed = false;
+    for (int attempt = 1; attempt <= attempts && !passed; ++attempt) {
+        if (attempt > 1) usleep(400000);
+        if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) return false;
+        passed = !sysctlbyname(controlKey, NULL, NULL, &command, sizeof(command));
+        failure = passed ? 0 : errno;
+        if (failure == ENXIO) break;    // an adapter without a monitor
+        if (passed && attempt > 1) fprintf(stderr, "dp0 monitor read, attempt %d\n", attempt);
+    }
+    report(command);
+    return passed;
+}
+
 // A monitor that sleeps does not answer while it wakes up. That takes it a few seconds, and it goes back to sleep when the
 // link is given up before. One that answers while the link does not come up has a poor cable, and there is no use in waiting.
 static bool train(int rate, int attempts, int orientation, int policy, int changes)
@@ -118,23 +136,19 @@ static bool connectDisplay(int orientation, int policy, int changes, enum Change
     const int rates[] = {4, 4, 4, 5, 4, 5};
     const int modes[] = {18, 17, 17, 16, 16, 16};
     const size_t last = sizeof(rates) / sizeof(rates[0]) - 1;   // here the kernel may still find a smaller mode
-    int patience = 40;
+    int patience = 40, reads = 20;
     for (size_t index = policy == 3 ? 0 : policy == 2 ? 1 : 3; index <= last; ++index) {
-        if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) break;
-        if (control(3)) {
-            if (index < last && !carries(rates[index], pixelClock())) continue;
-            usleep(250000);
-            const bool trained = train(rates[index], patience, orientation, policy, changes);
-            patience = 4;
-            if (trained && plugged(orientation, policy, changes) &&
-                control(modes[index]) && plugged(orientation, policy, changes) && control(13) &&
-                plugged(orientation, policy, changes))
-                return true;
-            if (!control(14)) break;
-        } else {
-            if (failure == ENXIO) return false; // an adapter without a monitor
-            sleep(1);
-        }
+        if (!probe(reads, orientation, policy, changes)) break;
+        reads = 3;
+        if (index < last && !carries(rates[index], pixelClock())) continue;
+        usleep(250000);
+        const bool trained = train(rates[index], patience, orientation, policy, changes);
+        patience = 4;
+        if (trained && plugged(orientation, policy, changes) &&
+            control(modes[index]) && plugged(orientation, policy, changes) && control(13) &&
+            plugged(orientation, policy, changes))
+            return true;
+        if (!control(14)) break;
         usleep(600000);
     }
     return false;

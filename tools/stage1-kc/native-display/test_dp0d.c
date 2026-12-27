@@ -24,7 +24,8 @@ enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
                 savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, narrowLink, wakePulse,
                 wakePulseLost, asleep, afterSleep, emptyAdapter,
-                adapterUnplugged, silent, screensOff, screensOffUnplugged, screensOffFirst };
+                adapterUnplugged, silent, screensOff, screensOffUnplugged, screensOffFirst,
+                slowMonitor };
 static struct {
     enum Scenario scenario;
     int tick, policy, port, changes, armed, heartbeat;
@@ -126,7 +127,8 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
             break;
         case 3:
             ++sim.probes;
-            if (sim.scenario == failAux || sim.scenario == silent) { errno = EIO; return -1; }
+            if (sim.scenario == failAux || sim.scenario == silent ||
+                (sim.scenario == slowMonitor && sim.probes <= 15)) { errno = EIO; return -1; }
             sim.port &= ~1024;
             if ((sim.scenario == emptyAdapter && sim.tick < 60) ||
                 (sim.scenario == adapterUnplugged && sim.tick >= 5 && sim.tick < 60)) { errno = ENXIO; return -1; }
@@ -235,7 +237,7 @@ int main(void)
     simulate(failTraining);
     assert(sim.attempts == 10 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
     simulate(failAux);
-    assert(sim.starts == 4 && sim.probes == 20 && sim.releases == 4 && !sim.activations);
+    assert(sim.starts == 4 && sim.probes == 80 && sim.releases == 4 && !sim.activations);
     simulate(changeDuringTraining);
     assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 1);
     simulate(manual);
@@ -288,6 +290,8 @@ int main(void)
     assert(sim.starts == 1 && sim.activations == 1 && sim.releases == 1 && sim.port == 2048);
     simulate(screensOffFirst);      // nobody looks yet
     assert(sim.starts == 1 && sim.activations == 1 && sim.port == 257);
+    simulate(slowMonitor);          // used as soon as it can be read, at the rate it needs
+    assert(sim.starts == 1 && sim.probes == 16 && sim.attempts == 1 && !sim.retrains && sim.activations == 1 && !sim.releases);
     puts("test_dp0d: ALL_PASSED");
     return 0;
 }
