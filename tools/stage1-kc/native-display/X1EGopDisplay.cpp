@@ -3612,6 +3612,7 @@ static void x1eBattPublishIoreg()
 }
 
 #include "X1EUsbPhyPower.h"
+#include "X1EDisplaySleep.h"
 
 static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint64_t now)
 {
@@ -5262,6 +5263,8 @@ bool XnuDisplay::start(IOService *provider)
 {
     if (fPanel) return startExternalHead(provider);
     (void)x1ePlatformSharedInit();
+    static X1EDisplaySleep *sleep;
+    if (!sleep) sleep = X1EDisplaySleep::create(this);
     fRefreshHz = 90;
     PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     if (fRefreshHz < 30 || fRefreshHz > 240)
