@@ -79,8 +79,8 @@ static void set(unsigned index, bool on)
         return true;
     };
     if (!on) {
-        // Only stop what the firmware left running and ready. After a display it need not be ready.
-        if ((rd(kStart) & kSerdesAndPcs) != kSerdesAndPcs || (!port.display && !ready())) { port.bad = true; return; }
+        // Only stop what the firmware left running and ready. After a display it need not be either.
+        if (!port.display && ((rd(kStart) & kSerdesAndPcs) != kSerdesAndPcs || !ready())) { port.bad = true; return; }
         wr(kReset, rd(kReset) | 1u);
         wr(kStart, rd(kStart) & ~kSerdesAndPcs);
         wr(kPower, rd(kPower) & ~1u);
@@ -124,8 +124,9 @@ static void update(const x1e_batt::UcsiSession &ucsi)
     }
     bool used = false;
     for (unsigned i = 0; i < x1e_typec_dp::kPortCount; ++i) {
-        const bool display = i < ucsi.numConn && usedByDisplay(i); // the wired port never uses this half
+        const bool display = usedByDisplay(i);
         gPorts[i].display |= display;
+        if (display && i >= ucsi.numConn) continue; // the wired port has no use for this half, which the display has stopped
         const bool on = !gEnabled || display || needed(ucsi, i);
         if (on && !gPorts[i].off && turn(i)) set(i, false); // started before it was known which way round the plug is
         set(i, on);

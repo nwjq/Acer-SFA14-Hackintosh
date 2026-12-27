@@ -2830,7 +2830,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     const uint8_t orient   = p0.valid ? p0.orientation : 0u;
     const bool comboUsb3   = (p0.pinAssign == 4u || p0.pinAssign == 6u);
     if (desktopPort(p0)) {
-        if (!st->route.saved) saveUsbHalf(pio, st->usb[st->portIndex]);
+        if (!st->route.saved && !p0.fixed) saveUsbHalf(pio, st->usb[st->portIndex]);
         savePortRouting(pio, st->route);
     }
     (void)qmpComInitDp(pio, orient, comboUsb3);
