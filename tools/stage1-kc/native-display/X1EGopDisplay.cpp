@@ -247,7 +247,7 @@ struct Xr10Table {
 static constexpr Xr10Table kXr10ToByte{};
 
 static constexpr size_t kHardwareStarted = 140;
-static constexpr unsigned kSwapLayerCount = 4;
+static constexpr unsigned kSwapLayerCount = 4, kCursorLayer = 3;   // the panel's, see IOMFBSupportsGPLite
 // IOMFBNotifyRequest
 static constexpr size_t kNotifyAsyncReference = 24;   // OSAsyncReference64 of the user client (do_swap_info_notify_gated 0x...d9370)
 static constexpr size_t kNotifyMask = 120;            // which swap info words the client wants; bit 31: as 32-bit halves
@@ -650,6 +650,7 @@ private:
     size_t fShadowSize = 0;
     uint32_t fRenderScale = 1;
     uint32_t fRenderWidth = 0, fRenderHeight = 0;
+    uint32_t fSwapWidth = 0, fSwapHeight = 0;   // the desktop's size in its swap, which the cursor's place is relative to
     uint32_t fPanelWidth = 0, fPanelHeight = 0, fNotchMode = 0;
     IOLock *fScanoutLock = nullptr;
     uint32_t *fSwCursor = nullptr;   // cropped premultiplied BGRA cursor (up to 128x128)
@@ -7273,20 +7274,9 @@ void XnuDisplay::program_hardware_gated()
         if (waited > fFenceWaitMaxNs)
             fFenceWaitMaxNs = waited;
     }
-    // Layer 1 is the independent cursor. The largest surface is the desktop; cursor-only swaps leave its scanout unchanged.
+    // The largest surface is the desktop; cursor-only swaps leave its scanout unchanged.
     uint8_t layers = at<uint8_t>(swap, kSwapLayers);
     panelFrame(layers);
-    if (layers & 2) {
-        memcpy(fCursorSwapRaw, swap, sizeof(fCursorSwapRaw));
-        IOSurface *cs = at<IOSurface *>(swap, kSwapMainSurface + 8);
-        // With a video in a layer of its own the desktop comes in this one, and the cursor is drawn into it.
-        if (gX1EVideoLayer && cs && ioSurfaceWidth(cs) > 256) cs = nullptr;
-        if (cs) {
-            fCursorSurfW = static_cast<uint32_t>(ioSurfaceWidth(cs));
-            fCursorSurfH = static_cast<uint32_t>(ioSurfaceHeight(cs));
-        }
-        updateCursor(cs, at<int32_t>(swap, 97), at<int32_t>(swap, 101));
-    }
     IOSurface *surface = nullptr;
     uint64_t area = 0, shape = layers;
     for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
@@ -7298,11 +7288,28 @@ void XnuDisplay::program_hardware_gated()
         if (width * height > area) {
             area = width * height;
             surface = candidate;
-            if (fOverlay && width > 256) {
-                fOverlay->swap.desktopW = at<uint32_t>(swap, 89 + 16 * layer);
-                fOverlay->swap.desktopH = at<uint32_t>(swap, 93 + 16 * layer);
+            if (width > 256) {
+                fSwapWidth = at<uint32_t>(swap, 89 + 16 * layer);
+                fSwapHeight = at<uint32_t>(swap, 93 + 16 * layer);
+                if (fOverlay) {
+                    fOverlay->swap.desktopW = fSwapWidth;
+                    fOverlay->swap.desktopH = fSwapHeight;
+                }
             }
         }
+    }
+    // The panel's cursor has a layer to itself. An external display's shares layer 1 with the desktop of a video, and is drawn
+    // into that desktop.
+    const unsigned cursorLayer = fPanel ? 1u : kCursorLayer;
+    if (layers >> cursorLayer & 1) {
+        memcpy(fCursorSwapRaw, swap, sizeof(fCursorSwapRaw));
+        IOSurface *cs = at<IOSurface *>(swap, kSwapMainSurface + 8 * cursorLayer);
+        if (gX1EVideoLayer && cs && ioSurfaceWidth(cs) > 256) cs = nullptr;
+        if (cs) {
+            fCursorSurfW = static_cast<uint32_t>(ioSurfaceWidth(cs));
+            fCursorSurfH = static_cast<uint32_t>(ioSurfaceHeight(cs));
+        }
+        updateCursor(cs, at<int32_t>(swap, 81 + 16 * cursorLayer), at<int32_t>(swap, 85 + 16 * cursorLayer));
     }
     if (videoTakeSwap(swap, layers) && fShown && area <= 65536) {   // a new frame of the video over the same desktop
         surface = fShown;
@@ -10676,11 +10683,11 @@ void XnuDisplay::panelActive()
     gX1EIdleRefresh.active(hw, x1eUptimeMs());
 }
 
-// With a video in a layer of its own the pointer is part of the desktop, else it has layer 1. Its moves report themselves.
+// The pointer's moves report themselves.
 void XnuDisplay::panelFrame(uint32_t layers)
 {
     const uint32_t video = gX1EVideoLayer && fOverlay && fOverlay->layer < kSwapLayerCount ? 1u << fOverlay->layer : 0u;
-    const bool desktop = layers & ~(video ? video : 2u);
+    const bool desktop = layers & ~(video | 1u << kCursorLayer);
     if ((!desktop && !(layers & video)) || fPanel || !fDpuCtlLock || !fDpuMdp || fDpuIntfOff < 0x34000u)
         return;
     X1EPanelPeriod hw{fDpuCtlLock, fDpuMdp, fDpuIntfOff, fDpuVTotal, true};
@@ -11435,7 +11442,10 @@ bool XnuDisplay::createDisplayAttributes()
         done = setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) &&
             setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&
             setProperty("IOMFBMaxSrcPixels", sourceLimits) &&
-            (iomfbHwScale ? setProperty("IOMFBScalingLimits", scalingLimits) : true);
+            (iomfbHwScale ? setProperty("IOMFBScalingLimits", scalingLimits) : true) &&
+            // The cursor does not need one of the two layers a video and the desktop take. Without this CoreAnimation gives
+            // that layer to either in turn, twice a second. Not tried with an external display.
+            (fPanel || setProperty("IOMFBSupportsGPLite", kOSBooleanTrue));
         // x1e-fb-bgra=1: tell CoreAnimation this display does no ICC colour management in hardware (true for the GOP / DPU path).
         // QuartzCore 26B131's IOMFBDisplay::framebuffer_pixel_format() picks the 10-bit 'b3a8' framebuffer only when
         // supports_icc_color_management() and universal buffer compression (MobileGestalt IOSurfaceFormatDictionary) are both
