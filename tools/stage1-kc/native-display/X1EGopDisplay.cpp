@@ -4971,8 +4971,9 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         x1e_sleep_keep_buses(kKeepForDisplay, gX1EDpConnectors.request() != 0u);
         // Only the internal panel is rebuilt after the sleep. An external one that is still taken for connected then has no
         // clocks, and the first look at its registers resets the machine. The service connects it again.
-        if (auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE); link && gX1EDisplay) {
-            if (link->pipeActive) gX1EDisplay->dp0MirrorCtl(14);
+        if (shared) __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE); // from now on it starts nothing
+        if (__atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE) && gX1EDisplay) {
+            gX1EDisplay->dp0MirrorCtl(14);
             (void)x1e_typec_dp::runCtrl(19, gX1EDpConnectors);
         }
         if (shared) {
@@ -10272,6 +10273,11 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         return ENODEV;
     }
     if (st->lock) IOLockLock(st->lock);
+    auto *shared = x1ePlatformShared();
+    if (cmd == 13 && shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(st->lock);
+        return EBUSY;
+    }
     if (cmd == 13 && (gX1EDpConnectors.candidate() != st->portIndex ||
                       gX1EDpConnectors.changes() != st->generation ||
                       !desktopPort(gX1EDpConnectors.info(st->portIndex)))) {
