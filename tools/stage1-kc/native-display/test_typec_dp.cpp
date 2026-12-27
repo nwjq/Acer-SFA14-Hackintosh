@@ -843,6 +843,46 @@ void testConnectorSelection()
     assert(!connectors.request());
 }
 
+void testConnectorPulse()
+{
+    using namespace x1e_typec_dp;
+    DpConnectors connectors{};
+    const uint32_t up = packPort(0, 2, 3, 0xff01, true), down = packPort(0, 2, 3, 0xff01, false);
+    const uint32_t usb = packPort(0, 1, 0, 0xff00, false);
+    connectors.update(0, up, false, 100);
+    assert(connectors.request() == 1 && connectors.changes() == 1 && !connectors.signalled(0));
+    // HPD goes down for a moment: nothing has changed, but the link is worth a look.
+    connectors.update(0, down, false, 200);
+    connectors.settle(199);
+    assert(connectors.request() == 1 && connectors.changes() == 1 && desktopPort(connectors.info(0)) && !connectors.signalled(0));
+    connectors.update(0, up, false, 300);
+    connectors.settle(1000);
+    assert(connectors.request() == 1 && connectors.changes() == 1 && connectors.signalled(0) && !connectors.signalled(1));
+    // It stays down: the monitor is off. More messages do not put that off.
+    connectors.update(0, down, false, 400);
+    connectors.update(0, down, false, 500);
+    connectors.settle(400);
+    assert(!connectors.request() && connectors.changes() == 2 && !connectors.signalled(1));
+    connectors.update(0, up, false, 600);
+    assert(connectors.request() == 1 && connectors.changes() == 3 && !connectors.signalled(1));
+    // Unplugged or turned round, also while HPD is down: at once.
+    connectors.update(0, down, false, 700);
+    connectors.update(0, usb, false, 800);
+    assert(!connectors.request() && connectors.changes() == 4);
+    connectors.settle(900);
+    assert(connectors.info(0).mux == 1 && connectors.changes() == 4);
+    connectors.update(0, up, false, 1000);
+    connectors.update(0, down, false, 1100);
+    connectors.update(0, packPort(1, 2, 3, 0xff01, true), false, 1200);
+    assert(connectors.request() == 2 && connectors.changes() == 6 && !connectors.signalled(1));
+    // A wired port has no alternate mode that would tell.
+    connectors.update(0, usb, false, 1300);
+    connectors.update(2, packFixedDp(true), false, 1400);
+    const uint32_t wired = connectors.changes();
+    connectors.update(2, packFixedDp(false), false, 1500);
+    assert(!connectors.request() && connectors.changes() == wired + 1);
+}
+
 void testDpuMirror()
 {
     using namespace x1e_typec_dp;
@@ -1158,6 +1198,7 @@ int main()
     testDpuMirror();
     testFastMirror();
     testConnectorSelection();
+    testConnectorPulse();
     testGeniI2cMock();
     testClockAndGdscOffsets();
     testQmpComInitDp();

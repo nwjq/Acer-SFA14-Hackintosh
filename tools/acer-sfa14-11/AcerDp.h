@@ -12,8 +12,8 @@ struct Connectors : x1e_typec_dp::DpConnectors {
     static constexpr uint64_t hpdBase = 0x0f100000ULL + 126 * 0x1000;
     int lastSample = -1;
 
-    void pan(uint32_t port, uint32_t word, bool restarting = false) {
-        if (port == 0) update(port, word, restarting);
+    void pan(uint32_t port, uint32_t word, bool restarting = false, uint64_t until = 0) {
+        if (port == 0) update(port, word, restarting, until);
     }
 
     // Called under the same battery work-loop lock as PAN. Ignore transient HPD pulses.

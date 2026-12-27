@@ -234,6 +234,11 @@ static inline bool desktopPort(const PanPortInfo &port)
 struct DpConnectors {
     uint32_t words[kPortCount] = {};
     uint32_t selection = 0;
+    // Only HPD of the monitor in use went down, the alternate mode is still there and so is the cable. Monitors do that for
+    // a moment when they wake up. To take the picture away and let go of the port sends them back to sleep, over and over.
+    uint32_t low = 0, lowPort = 0;  // what the port says since then, 0: HPD is up
+    uint64_t lowUntil = 0;
+    uint32_t pulses = 0;            // how often it came back in time
 
     PanPortInfo info(uint32_t index) const {
         return unpackPort(__atomic_load_n(&words[index], __ATOMIC_ACQUIRE));
@@ -244,13 +249,24 @@ struct DpConnectors {
         const uint32_t code = request();
         return code ? (code - 1u) / 2u : kPortCount;
     }
-    void update(uint32_t index, uint32_t word, bool restarting = false) {
+    // HPD that goes down counts at the time "until", 0 is now.
+    void update(uint32_t index, uint32_t word, bool restarting = false, uint64_t until = 0) {
         if (index >= kPortCount) return;
         const auto incoming = unpackPort(word);
         const auto active = info(index);
         if (restarting && index == candidate() && desktopPort(active) && incoming.valid &&
             incoming.mux == 1 && incoming.svid == 0xff00 && incoming.orientation == active.orientation)
             return;
+        if (until && index == candidate() && !active.fixed && active.hpd && !incoming.hpd &&
+            word == packPort(active.orientation, active.mux, active.pinAssign, active.svid, false)) {
+            if (!low) { lowUntil = until; lowPort = index; }
+            __atomic_store_n(&low, word, __ATOMIC_RELEASE);
+            return;
+        }
+        if (low && index == lowPort) {
+            if (word == words[index]) __atomic_store_n(&pulses, pulses + 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&low, 0u, __ATOMIC_RELEASE);
+        }
         const uint32_t previous = __atomic_exchange_n(&words[index], word, __ATOMIC_ACQ_REL);
         if (previous == word) return;
         const uint32_t current = candidate();
@@ -263,6 +279,13 @@ struct DpConnectors {
         if (chosen == kPortCount && current == kPortCount) return;
         const uint32_t code = chosen < kPortCount ? 1u + 2u * chosen + info(chosen).orientation : 0u;
         __atomic_store_n(&selection, ((changes() + 1u) << 8) | code, __ATOMIC_RELEASE);
+    }
+    // It has not come back: the monitor is off.
+    void settle(uint64_t now) {
+        if (low && now >= lowUntil) update(lowPort, low);
+    }
+    bool signalled(uint32_t seen) const {
+        return !__atomic_load_n(&low, __ATOMIC_ACQUIRE) && __atomic_load_n(&pulses, __ATOMIC_ACQUIRE) != seen;
     }
 };
 
@@ -2166,6 +2189,7 @@ struct Dp0State {
     IOLock *lock = nullptr;
     uint32_t portIndex = 0;
     uint32_t generation = 0;
+    uint32_t pulses = 0;  // of HPD, up to which the link is known to be good
     const DpHardware &hardware() const { return kDpPorts[portIndex]; }
     int32_t lastCtrl = 0;
     int32_t lastRc = 0;
@@ -3260,6 +3284,7 @@ static inline int runCtrl(int cmd, const DpConnectors &connectors, bool desktopF
     } else if (cmd == 7 || cmd == 8 || (cmd >= 16 && cmd <= 18)) {
         rc = ctrlDp0TpgLocked(st, cmd != 8, cmd >= 16, cmd == 18 ? 144u : cmd == 17 ? 120u : 0u);
     } else if (cmd == 4 || cmd == 5 || cmd == 6) {
+        st->pulses = __atomic_load_n(&connectors.pulses, __ATOMIC_ACQUIRE);
         rc = ctrlDp0LinkTrainLocked(st, p0, cmd == 4 ? 5400u : (cmd == 5 ? 2700u : 1620u), desktopFallback);
     } else {
         snprintf(st->status, sizeof(st->status), "ctrl=%d err=unsupported", cmd);

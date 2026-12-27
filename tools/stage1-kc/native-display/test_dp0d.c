@@ -22,11 +22,12 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
 
 enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
-                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, narrowLink };
+                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, narrowLink, wakePulse,
+                wakePulseLost, asleep };
 static struct {
     enum Scenario scenario;
     int tick, policy, port, changes, armed, heartbeat;
-    int starts, releases, probes, attempts, activations, retrains, mode;
+    int starts, releases, probes, attempts, activations, retrains, mode, checks;
     int recoveries;
 } sim;
 
@@ -55,6 +56,7 @@ static unsigned simulatedSleep(unsigned seconds)
             sim.port |= 512;
         }
     }
+    if ((sim.scenario == wakePulse || sim.scenario == wakePulseLost) && (sim.tick == 5 || sim.tick == 20)) sim.port |= 1024;
     if (sim.scenario == moveCable && (sim.tick == 5 || sim.tick == 10)) {
         sim.port = (sim.port & 256) | (sim.tick == 5 ? 4 : 5);
         sim.changes += 2;
@@ -94,8 +96,14 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
         return 0;
     }
     if (!strcmp(name, "debug.x1e_dp0_ctrl")) {
-        assert(in && size == sizeof(int) && sim.armed && sim.heartbeat == 20);
+        assert(in && size == sizeof(int) && (*(int *)in == 21 || (sim.armed && sim.heartbeat == 20)));
         switch (*(int *)in) {
+        case 21:
+            assert((sim.port & 1280) == 1280);
+            ++sim.checks;
+            if (sim.scenario == wakePulseLost) { errno = EIO; return -1; }
+            sim.port &= ~1024;
+            break;
         case 2:
             if (sim.scenario == bootADSP) assert(sim.tick >= 14 && sim.port == 6);
             if (sim.scenario == bootNoADSP) assert(sim.tick > 16 && sim.tick < 22);
@@ -107,7 +115,7 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
             break;
         case 4:
             ++sim.attempts;
-            if (sim.scenario == failTraining) { errno = EIO; return -1; }
+            if (sim.scenario == failTraining || (sim.scenario == asleep && sim.attempts < 9)) { errno = EIO; return -1; }
             if (sim.scenario == changeDuringTraining && sim.attempts == 1) sim.changes += 2;
             break;
         case 5:
@@ -196,7 +204,7 @@ int main(void)
     simulate(disconnect);
     assert(sim.starts == 1 && sim.releases == 1 && sim.port == 0);
     simulate(failTraining);
-    assert(sim.attempts == 2 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
+    assert(sim.attempts == 20 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
     simulate(failAux);
     assert(sim.starts == 3 && sim.probes == 15 && sim.releases == 3 && !sim.activations);
     simulate(changeDuringTraining);
@@ -231,6 +239,12 @@ int main(void)
     assert(sim.recoveries == 0 && sim.activations == 1);
     simulate(narrowLink);       // 2.7 GHz is not tried
     assert(sim.starts == 1 && sim.attempts == 1 && !sim.retrains && sim.activations == 1 && sim.mode == 16);
+    simulate(wakePulse);        // the picture stays
+    assert(sim.starts == 1 && sim.activations == 1 && !sim.releases && sim.checks == 2 && sim.port == 257);
+    simulate(wakePulseLost);    // the link is made again, the port is kept
+    assert(sim.starts == 1 && sim.activations == 3 && !sim.releases && sim.checks == 4 && sim.port == 257);
+    simulate(asleep);           // it answers in the end, the port is not let go in between
+    assert(sim.starts == 1 && sim.probes == 1 && sim.attempts == 9 && !sim.releases && sim.activations == 1);
     puts("test_dp0d: ALL_PASSED");
     return 0;
 }

@@ -3401,8 +3401,10 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                     ps.vid = pm.vid;
                     ps.events++;
                     const bool restarting = pm.vid == 0 && mach_absolute_time() < tp->panRestartDeadline;
+                    uint64_t until = 0;
+                    clock_interval_to_deadline(3, NSEC_PER_SEC, &until);
                     gX1EDpConnectors.update(port, x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
-                                                                       ps.svid, ps.hpd), restarting);
+                                                                       ps.svid, ps.hpd), restarting, until);
                     tp->pendingAckMask |= (1u << port);
                     IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
                           port, pm.orientation, pm.mux, hdr.opcode, svid, pm.svid, ext,
@@ -3777,6 +3779,7 @@ static void x1eBattPollStepLocked()
                 if (panMode >= 2 && !gX1EUcsiDeferred && tp->enableSent)
                     x1eUcsiPollLocked(tp->ucsi, panMode == 3, now);
                 if (panMode == 3 && !gX1EUcsiDeferred) x1e_usb_phy::update(tp->ucsi);
+                gX1EDpConnectors.settle(now);
             }
         }
     }
@@ -4613,7 +4616,7 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
         val = st->lastCtrl;
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
-        if (val == 13 || val == 14 || val == 15)
+        if (val == 13 || val == 14 || val == 15 || val == 21)
             err = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(val) : ENODEV;
         else
             err = x1e_typec_dp::runCtrl(val, gX1EDpConnectors);
@@ -4805,6 +4808,8 @@ static int x1eDp0PortSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     int value = static_cast<int>(gX1EDpConnectors.request());
     const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
     if (options) value |= 0x100;
+    auto *state = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
+    if (options && state && gX1EDpConnectors.signalled(state->pulses)) value |= 0x400;
     if (options & x1e_typec_dp::kRetiming) {
         auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
         if (link && link->lock && IOLockTryLock(link->lock)) {
@@ -4815,7 +4820,7 @@ static int x1eDp0PortSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     return SYSCTL_OUT(req, &value, sizeof(value));
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_port, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-            nullptr, 0, x1eDp0PortSysctl, "I", "Four-lane DP request (1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect)");
+            nullptr, 0, x1eDp0PortSysctl, "I", "Four-lane DP request (1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect, bit 10 monitor signalled)");
 
 static int x1eDp0ChangesSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -10309,6 +10314,13 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
     } else if (cmd == 14) {
         detach();
         snprintf(st->status, sizeof(st->status), "mirror off");
+    } else if (cmd == 21) {
+        // The monitor lowered HPD for a moment. Whether its receiver still has the link.
+        const uint32_t pulses = __atomic_load_n(&gX1EDpConnectors.pulses, __ATOMIC_ACQUIRE);
+        char health[96] = {};
+        rc = on && dp0HealthString(health, sizeof(health), st->linkLanes, hw) ? 0 : EIO;
+        if (!rc) st->pulses = pulses;
+        snprintf(st->status, sizeof(st->status), "signal %u link %s %s", pulses, rc ? "lost" : "kept", health);
     } else {
         char err[128] = {};
         uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
@@ -10362,7 +10374,9 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             const uint32_t flush = fDpuMdp[(control + kCtlFlush) / 4u];
             const uint32_t fsr = fDpuCb ? fDpuCb[0x58u / 4u] : 0u;
             char dh[96] = {};
-            const bool linkHealthy = dp0HealthString(dh, sizeof(dh), st->linkLanes, hw);
+            // A monitor that wakes up lowers HPD about now and does not answer. The service looks at the link afterwards.
+            const bool linkHealthy = dp0HealthString(dh, sizeof(dh), st->linkLanes, hw) ||
+                __atomic_load_n(&gX1EDpConnectors.low, __ATOMIC_ACQUIRE) || gX1EDpConnectors.signalled(st->pulses);
             const bool pixels = !(opts & kMirOptMisr) ||
                 ((fDpuMdp[(intfBase + 0x180u) / 4u] & fDpuMdp[(kMdpLm2 + 0x310u) / 4u] & 0x200u) != 0);
             const uint32_t expected = static_cast<uint32_t>((uint64_t(st->mode.pclkKhz) * 1000u +

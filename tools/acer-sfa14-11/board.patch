@@ -218,14 +218,14 @@
      gX1EBattSnap.infoValid = false;
      gX1EBattSnap.statusValid = false;
      gX1EBattSnap.timeToEmptyValid = false;
-@@ -3121,8 +3182,8 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
-                     ps.vid = pm.vid;
-                     ps.events++;
+@@ -3403,8 +3474,8 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                      const bool restarting = pm.vid == 0 && mach_absolute_time() < tp->panRestartDeadline;
+                     uint64_t until = 0;
+                     clock_interval_to_deadline(3, NSEC_PER_SEC, &until);
 -                    gX1EDpConnectors.update(port, x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
--                                                                       ps.svid, ps.hpd), restarting);
+-                                                                       ps.svid, ps.hpd), restarting, until);
 +                    gX1EDpConnectors.pan(port, x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
-+                                                                    ps.svid, ps.hpd), restarting);
++                                                                    ps.svid, ps.hpd), restarting, until);
                      tp->pendingAckMask |= (1u << port);
                      IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
                            port, pm.orientation, pm.mux, hdr.opcode, svid, pm.svid, ext,
@@ -362,8 +362,8 @@
      return SYSCTL_OUT(req, out, strlen(out) + 1u);
  }
  SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_typec_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-@@ -4308,7 +4398,7 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
-         if (val == 13 || val == 14 || val == 15)
+@@ -4619,7 +4719,7 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
+         if (val == 13 || val == 14 || val == 15 || val == 21)
              err = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(val) : ENODEV;
          else
 -            err = x1e_typec_dp::runCtrl(val, gX1EDpConnectors);
