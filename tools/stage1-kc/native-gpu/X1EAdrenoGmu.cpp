@@ -792,19 +792,12 @@ static bool bootGmuCm3AndHfi(bool reloadFirmware, bool verbose)
 // ---------------------------------------------------------------------------
 // Step 2: RSCC/PDC setup + gen70500_gmu.bin load + CM3 boot + HFI init
 // ---------------------------------------------------------------------------
-static bool coldStartGmu()
-{
-    if (!gGmu.gpu.open(kGpuPhys, kGpuBytes) ||
-        !gGmu.rscc.open(kRsccPhys, kRsccBytes) ||
-        !gGmu.gmuCore.open(kGmuCorePhys, kGmuCoreBytes) ||
-        !gGmu.cxMisc.open(kCxMiscPhys, kCxMiscBytes) ||
-        !gGmu.pdc.open(kPdcPhys, kPdcBytes) ||
-        !gGmu.gpucc.open(kGpuccPhys, kGpuccBytes)) {
-        IOLog("[x1e-gpu] GMU MMIO open failed\n");
-        return false;
-    }
-    gGmu.gpuccVa = gGmu.gpucc.va;
+static const uint32_t kRsccUcode[5] = {
+    0xEAAAE5A0u, 0xE1A1EBABu, 0xA2E0A581u, 0xECAC82E2u, 0x0020EDADu
+};
 
+static void setupRscc()
+{
     // RSCC + PDC setup (A740/X1-85 family, pdc_in_aop=true)
     volatile uint32_t *rscc = gGmu.rscc.va;
     wr32(rscc, kRsccStatus0Drv0 * 4u, 1u << 24);
@@ -820,15 +813,27 @@ static bool coldStartGmu()
     wr32(rscc, kRsccPdcMatchLo * 4u, 0x4510u);
     wr32(rscc, kRsccPdcMatchHi * 4u, 0x4514u);
 
-    static const uint32_t kRsccUcode[5] = {
-        0xEAAAE5A0u, 0xE1A1EBABu, 0xA2E0A581u, 0xECAC82E2u, 0x0020EDADu
-    };
     for (uint32_t i = 0; i < 5u; i++)
         wr32(rscc, (kRsccSeqMem0A740 + i) * 4u, kRsccUcode[i]);
 
     wr32(gGmu.pdc.va, kPdcGpuSeqStartAddr * 4u, 0u);
     wr32(gGmu.pdc.va, kPdcGpuEnable * 4u, 0x80000001u);
+}
 
+static bool coldStartGmu()
+{
+    if (!gGmu.gpu.open(kGpuPhys, kGpuBytes) ||
+        !gGmu.rscc.open(kRsccPhys, kRsccBytes) ||
+        !gGmu.gmuCore.open(kGmuCorePhys, kGmuCoreBytes) ||
+        !gGmu.cxMisc.open(kCxMiscPhys, kCxMiscBytes) ||
+        !gGmu.pdc.open(kPdcPhys, kPdcBytes) ||
+        !gGmu.gpucc.open(kGpuccPhys, kGpuccBytes)) {
+        IOLog("[x1e-gpu] GMU MMIO open failed\n");
+        return false;
+    }
+    gGmu.gpuccVa = gGmu.gpucc.va;
+
+    setupRscc();
     return bootGmuCm3AndHfi(/*reloadFirmware=*/true, /*verbose=*/true);
 }
 
@@ -2035,6 +2040,62 @@ bool x1eGmuCutPower()
 uint32_t x1eGmuIfpcCount()
 {
     return gGmu.hfiReady ? gmuRd(gGmu.gmuCore.va, kGmuPowerCounterXoclk4L) : 0u;
+}
+
+// What this driver has set up in the GPU's own SMMU: a bank each for the GPU and for the GMU, and who goes there.
+static void keepSmmu(bool restore)
+{
+    static constexpr uint32_t kBanks = 2u, kRoutes = 3u;
+    static constexpr uint32_t kBankRegs[] = { 0x04u, 0x10u, 0x20u, 0x24u, 0x28u, 0x2Cu, 0x30u, 0x38u, 0x3Cu }; // ACTLR TCR2 TTBR0 TTBR1 TCR MAIR
+    static struct { uint32_t sctlr, cbar, cba2r, regs[9]; } bank[kBanks];
+    static struct { uint32_t s2cr, smr; } route[kRoutes];
+
+    volatile uint32_t *smmu = gGmu.smmu.va;
+    const uint32_t idr1 = rd32(smmu, 0x24u);
+    const uint32_t stride = (idr1 >> 31) ? 0x10000u : 0x1000u;
+    const uint32_t cb0 = stride << (((idr1 >> 28) & 7u) + 1u);
+    auto each = [&](uint32_t reg, uint32_t &value) { if (restore) wr32(smmu, reg, value); else value = rd32(smmu, reg); };
+
+    for (uint32_t b = 0; b < kBanks; ++b) {
+        const uint32_t cb = cb0 + b * stride;
+        if (restore) {
+            wr32(smmu, cb, 0u);
+            wr32(smmu, cb + 0x58u, 0xFFFFFFFFu); // FSR
+        }
+        each(stride + b * 4u, bank[b].cbar);
+        each(stride + 0x800u + b * 4u, bank[b].cba2r);
+        for (uint32_t i = 0; i < 9u; ++i) each(cb + kBankRegs[i], bank[b].regs[i]);
+        if (restore) {
+            wr32(smmu, cb + 0x618u, 0u);          // TLBIALL
+            wr32(smmu, cb + 0x7F0u, 0xFFFFFFFFu); // TLBSYNC
+            for (unsigned us = 0; us < 10000u && (rd32(smmu, cb + 0x7F4u) & 1u); ++us) IODelay(1);
+        }
+        each(cb, bank[b].sctlr);
+    }
+    for (uint32_t i = 0; i < kRoutes; ++i) {
+        each(0xC00u + i * 4u, route[i].s2cr);
+        each(0x800u + i * 4u, route[i].smr);
+    }
+}
+
+// The GPU is asleep already, see x1eGmuPowerDownToSlumber(). Here goes the side of it that stays on otherwise.
+void x1eGmuDeepSleep(bool enter)
+{
+    static bool off;
+    if (!gGmu.gpuccVa || !gGmu.cxMisc.va || !gGmu.smmu.va) return;
+    if (enter) {
+        if (!gGmu.rscAsleep) return; // still at work: it keeps the chip awake with its votes
+        keepSmmu(false);
+        wr32(gGmu.cxMisc.va, kCxMiscTcmRetCntl * 4u, 0u); // the wake loads the firmware again
+        off = true;
+        (void)x1eGpuSetCxPower(gGmu.gpuccVa, false);
+    } else if (off) {
+        off = false;
+        const bool ok = x1eGpuSetCxPower(gGmu.gpuccVa, true);
+        if (rd32(gGmu.rscc.va, kRsccSeqMem0A740 * 4u) != kRsccUcode[0]) setupRscc();
+        keepSmmu(true);
+        if (!ok) IOLog("[x1e-gpu] the GMU has no power or clock after the sleep\n");
+    }
 }
 
 void x1eGmuPreSystemSleep()

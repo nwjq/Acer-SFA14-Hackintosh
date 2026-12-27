@@ -305,9 +305,82 @@ static bool setRcg2(volatile uint32_t *cc, uint32_t rcgr, uint32_t sel, uint32_t
         IODelay(1);
     }
     wr32(cc, rcgr, cmd & ~2u); // clear ROOT_EN
-    IOLog("[x1e-gpu] RCG %s: %s (%u us) CMD=%#x CFG=%#x\n",
-          name, updated ? "OK" : "TIMEOUT", polls, rd32(cc, rcgr), rd32(cc, rcgr + 4u));
+    if (name || !updated)
+        IOLog("[x1e-gpu] RCG %s: %s (%u us) CMD=%#x CFG=%#x\n",
+          name ? name : "gmu", updated ? "OK" : "TIMEOUT", polls, rd32(cc, rcgr), rd32(cc, rcgr + 4u));
     return updated;
+}
+
+// The side of the GPU that stays on between frames: the GMU, its RPMh controller and the SMMU. Returns the wait in us.
+static unsigned powerCxOn(volatile uint32_t *cc)
+{
+    unsigned waited = 0;
+    const uint32_t gdscr = rd32(cc, kCcCxGdscr);
+    if (!gdscOn(gdscr)) {
+        wr32(cc, kCcCxGdscr, gdscr & ~1u); // clear SW_COLLAPSE
+        IODelay(1);
+        for (; !gdscOn(rd32(cc, kCcCxGdsHwCtrl)) && waited < 2000u; waited += 10u)
+            IODelay(10);
+        if (gdscOn(rd32(cc, kCcCxGdsHwCtrl))) {
+            uint32_t v = rd32(cc, kCcCxGdscr);
+            v |= (1u << 14) | (1u << 13); // RETAIN_MEM | RETAIN_PERIPH
+            wr32(cc, kCcCxGdscr, v);
+            IODelay(1);
+            v |= (1u << 11); // RETAIN_FF_ENABLE
+            wr32(cc, kCcCxGdscr, v);
+            IODelay(1);
+        }
+    }
+    return waited;
+}
+
+static unsigned clockSmmuOn(volatile uint32_t *cc)
+{
+    setBit0(cc, kCcCbClkCbcr);
+    setBit0(cc, kCcAhbCbcr);
+    setBit0(cc, kCcSmmuVoteCbcr);
+    unsigned waited = 0;
+    for (; !clockOn(rd32(cc, kCcSmmuVoteCbcr)) && waited < 500u; waited += 10u)
+        IODelay(10);
+    return waited;
+}
+
+static unsigned clockGmuOn(volatile uint32_t *cc)
+{
+    setBit0(cc, kCcCxoAonCbcr);
+    setBit0(cc, kCcDemetCbcr);
+    setBit0(cc, kCcAhbCbcr);
+    setBit0(cc, kCcCxGmuCbcr);
+    setBit0(cc, kCcCxoCbcr);
+    setBit0(cc, kCcHubCxIntCbcr);
+    unsigned waited = 0;
+    for (; !clockOn(rd32(cc, kCcCxGmuCbcr)) && waited < 500u; ++waited)
+        IODelay(1);
+    return waited;
+}
+
+// Without CX and its reference clock the chip keeps nothing of what is behind this power domain, although the domain says it is
+// on, and the PLL loses its lock. So the domain goes off before such a sleep, and comes back the way it does at boot.
+static bool setCxPower(volatile uint32_t *cc, bool on)
+{
+    if (on) {
+        powerCxOn(cc);
+        clockSmmuOn(cc);
+        if (!configureAndEnablePll1(cc) || !setRcg2(cc, kCcGmuRcgr, 3u, 3u, nullptr)) return false;
+        clockGmuOn(cc);
+        return gdscOn(rd32(cc, kCcCxGdsHwCtrl)) && clockOn(rd32(cc, kCcCxGmuCbcr)) && clockOn(rd32(cc, kCcSmmuVoteCbcr));
+    }
+    if (!setRcg2(cc, kCcGmuRcgr, 0u, 1u, nullptr)) return false; // XO
+    wr32(cc, kCcPll1Base + 0x00u, rd32(cc, kCcPll1Base + 0x00u) & ~1u); // OUTCTRL
+    wr32(cc, kCcPll1Base + 0x18u, rd32(cc, kCcPll1Base + 0x18u) & ~7u); // PLL_OUT_MASK
+    wr32(cc, kCcPll1Base + 0x04u, 0u);                                  // STANDBY
+    static constexpr uint32_t kClocks[] = { kCcHubCxIntCbcr, kCcCxoCbcr, kCcCxGmuCbcr, kCcSmmuVoteCbcr };
+    for (uint32_t clock : kClocks)
+        wr32(cc, clock, rd32(cc, clock) & ~1u);
+    wr32(cc, kCcCxGdscr, rd32(cc, kCcCxGdscr) | 1u); // SW_COLLAPSE
+    for (unsigned us = 0; us < 1000u && gdscOn(rd32(cc, kCcCxGdsHwCtrl)); us += 10u)
+        IODelay(10);
+    return !gdscOn(rd32(cc, kCcCxGdsHwCtrl));
 }
 
 static void probeGpuHardware(uint32_t powerMode)
@@ -350,42 +423,16 @@ static void probeGpuHardware(uint32_t powerMode)
     // Stage 4.2A: Power up GPU_CX_GDSC and enable AHB + SMMU vote clocks
     if (powerMode >= 1) {
         if (!gdscOn(cxGdscr)) {
-            wr32(gpucc.va, kCcCxGdscr, cxGdscr & ~1u); // clear SW_COLLAPSE
-            IODelay(1);
-            unsigned waited = 0;
-            for (;;) {
-                cxHwCtrl = rd32(gpucc.va, kCcCxGdsHwCtrl);
-                if (gdscOn(cxHwCtrl) || waited >= 2000u)
-                    break;
-                IODelay(10);
-                waited += 10u;
-            }
-            if (gdscOn(cxHwCtrl)) {
-                uint32_t v = rd32(gpucc.va, kCcCxGdscr);
-                v |= (1u << 14) | (1u << 13); // RETAIN_MEM | RETAIN_PERIPH
-                wr32(gpucc.va, kCcCxGdscr, v);
-                IODelay(1);
-                v |= (1u << 11); // RETAIN_FF_ENABLE
-                wr32(gpucc.va, kCcCxGdscr, v);
-                IODelay(1);
-            }
+            const unsigned waited = powerCxOn(gpucc.va);
+            cxHwCtrl = rd32(gpucc.va, kCcCxGdsHwCtrl);
             cxGdscr = rd32(gpucc.va, kCcCxGdscr);
             IOLog("[x1e-gpu] GPU_CX_GDSC enable (%u us): CX=%#x(on=%u) CX_HW=%#x(on=%u)\n",
                   waited, cxGdscr, gdscOn(cxGdscr) ? 1u : 0u, cxHwCtrl, gdscOn(cxHwCtrl) ? 1u : 0u);
         }
 
         if (gdscOn(cxGdscr) || gdscOn(cxHwCtrl)) {
-            setBit0(gpucc.va, kCcCbClkCbcr);
-            setBit0(gpucc.va, kCcAhbCbcr);
-            setBit0(gpucc.va, kCcSmmuVoteCbcr);
-            unsigned waited = 0;
-            for (;;) {
-                smmuCbcr = rd32(gpucc.va, kCcSmmuVoteCbcr);
-                if (clockOn(smmuCbcr) || waited >= 500u)
-                    break;
-                IODelay(10);
-                waited += 10u;
-            }
+            const unsigned waited = clockSmmuOn(gpucc.va);
+            smmuCbcr = rd32(gpucc.va, kCcSmmuVoteCbcr);
             ahbCbcr = rd32(gpucc.va, kCcAhbCbcr);
             IOLog("[x1e-gpu] SMMU/AHB clocks (%u us): AHB=%#x(on=%u) SMMU=%#x(on=%u) CB=%#x\n",
                   waited, ahbCbcr, clockOn(ahbCbcr) ? 1u : 0u, smmuCbcr, clockOn(smmuCbcr) ? 1u : 0u,
@@ -452,23 +499,10 @@ static void probeGpuHardware(uint32_t powerMode)
     if (!setRcg2(gpucc.va, kCcGmuRcgr, 3u, 3u, "gmu_220M")) // PLL1(440M) / 2 = 220 MHz
         return;
 
-    setBit0(gpucc.va, kCcCxoAonCbcr);
-    setBit0(gpucc.va, kCcDemetCbcr);
-    setBit0(gpucc.va, kCcAhbCbcr);
-    setBit0(gpucc.va, kCcCxGmuCbcr);
-    setBit0(gpucc.va, kCcCxoCbcr);
-    setBit0(gpucc.va, kCcHubCxIntCbcr);
     setBit0(gccGpu.va, kGccDdrssGpuAxiOff);
     setBit0(gccGpu.va, kGccMemnocGfxOff);
-
-    unsigned waited = 0;
-    for (;;) {
-        cxGmuCbcr = rd32(gpucc.va, kCcCxGmuCbcr);
-        if (clockOn(cxGmuCbcr) || waited >= 500u)
-            break;
-        IODelay(1);
-        waited++;
-    }
+    const unsigned waited = clockGmuOn(gpucc.va);
+    cxGmuCbcr = rd32(gpucc.va, kCcCxGmuCbcr);
     ahbCbcr = rd32(gpucc.va, kCcAhbCbcr);
     IOLog("[x1e-gpu] GMU branches (%u us): AHB=%#x(on=%u) CX_GMU=%#x(on=%u) CXO=%#x HUB_CX=%#x DEMET=%#x\n",
           waited, ahbCbcr, clockOn(ahbCbcr) ? 1u : 0u, cxGmuCbcr, clockOn(cxGmuCbcr) ? 1u : 0u,
@@ -506,10 +540,13 @@ static void probeGpuHardware(uint32_t powerMode)
 
 } // namespace
 
+bool x1eGpuSetCxPower(volatile uint32_t *gpuccVa, bool on) { return setCxPower(gpuccVa, on); }
+
 class X1EAdrenoProbe : public IOService {
     OSDeclareDefaultStructors(X1EAdrenoProbe)
 public:
     bool start(IOService *provider) override;
+    IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d) override;
 };
 OSDefineMetaClassAndStructors(X1EAdrenoProbe, IOService)
 
@@ -525,9 +562,23 @@ bool X1EAdrenoProbe::start(IOService *provider)
     if (enableProbe) {
         probeCmdDb();
         probeGpuHardware(powerMode);
+        setProperty("IOPlatformQuiesceAction", 79000, 32);
+        setProperty("IOPlatformActiveAction", 79000, 32);
     }
     registerService();
     return true;
+}
+
+// The last thing before a system sleep and the first thing after it, with every other core stopped: nobody else can look at
+// registers that have no power.
+IOReturn X1EAdrenoProbe::callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d)
+{
+    const bool enter = name && name->isEqualTo("IOPlatformQuiesceAction");
+    if (enter || (name && name->isEqualTo("IOPlatformActiveAction"))) {
+        x1eGmuDeepSleep(enter);
+        return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(name, wait, a, b, c, d);
 }
 
 extern "C" {

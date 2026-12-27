@@ -62,6 +62,8 @@ struct X1EGpuGxUse {
     const bool on = x1eGmuGxAcquire();
     ~X1EGpuGxUse() { x1eGmuGxRelease(); }
 };
+bool     x1eGpuSetCxPower(volatile uint32_t *gpuccVa, bool on);
+void     x1eGmuDeepSleep(bool enter); // with every other core stopped
 void     x1eGmuPreSystemSleep();
 void     x1eGmuPostSystemWake();
 
