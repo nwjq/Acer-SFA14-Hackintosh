@@ -62,53 +62,70 @@ int main()
         gpu.limit(normal, false, false, 1, 10000000, 2000000, 11);
     assert(tick(31) == 11);
     constexpr uint64_t ms = CpuBudget::ms;
+    GpuCompute compute;
+    auto calc = [&](bool submitted, unsigned pct, unsigned maxOpp = 11, uint32_t mode = saver) {
+        return compute.limit(mode, submitted, pct, 10 * ms, maxOpp);
+    };
+    assert(calc(false, 100) == 8); // graphics alone cannot trigger compute boost
+    assert(calc(true, 90, 6) == 6); // thermal limit
+    for (int i = 1; i < 29; ++i) assert(calc(false, 90) == 11); // one long dispatch
+    assert(calc(true, 90) == 8);
+    for (int i = 0; i < 169; ++i) assert(calc(true, 90) == 8);
+    for (int i = 0; i < 40; ++i) assert(calc(true, 90) == 7);
+    assert(calc(false, 0) == 7 && calc(true, 90) == 7);
+    for (int i = 0; i < 60; ++i) calc(false, 0);
+    assert(calc(true, 90) == 11);
+    assert(compute.limit(saver, true, 80, 1500 * ms, 11) == 11 && !compute.workNs);
+    for (int i = 0; i < 400; ++i) assert(calc(true, 90, 11, normal) == 11);
+    assert(calc(false, 15, 11, legacy) == 11);
+
     CpuBudget budget;
-    // Input wakes at 4 ms and regular timer intervals must reach the same
-    // limits at the same elapsed time, including fractional milliseconds.
+    // Equal wall time at different sampling periods, including input wakes.
     for (uint64_t dt : {4 * ms, 8 * ms, 16 * ms, uint64_t(4250000)}) {
         budget = {};
-        for (uint64_t t = 0; t < 300 * ms; t += dt) {
-            assert(budget.limit(normal, true, false) == 12);
-            budget.sample(350, dt, 66000);
+        for (uint64_t t = 0; t < 350 * ms; t += dt) {
+            budget.sample(105, dt, 55000);
+            assert(budget.limit(normal, true) == 12);
+            assert(budget.limit(saver, true) == (t + dt < 300 * ms ? 12u : 8u));
+            assert(budget.limit(saver, false) == 8);
         }
-        assert(budget.limit(normal, true, false) == 10 && budget.limit(normal, true, true) == 12);
+        for (uint64_t t = 0; t < 350 * ms; t += dt) {
+            budget.sample(200, dt, 55000);
+            assert(budget.limit(normal, true) == 10);
+            assert(budget.limit(saver, true) == (t + dt < 300 * ms ? 8u : 7u));
+        }
         budget.sample(350, UINT64_MAX, 66000);
-        assert(budget.busyNs == 10300 * ms && budget.limit(normal, false, false) == 10); // some cores: 2.98 GHz for as long as it takes
-        budget.sample(0, UINT64_MAX, 66000);
-        assert(!budget.busyNs && budget.limit(normal, false, false) == 12);
+        assert(budget.limit(normal, false) == 10 && budget.limit(saver, false) == 6);
+        budget.sample(160, dt, 60000);
+        assert(budget.limit(normal, true) == 10); // hysteresis near two cores
+        budget.sample(0, UINT64_MAX, 54000);
+        assert(!budget.multiNs && !budget.activeNs && budget.limit(saver, true) == 12);
+        assert(budget.thermalNs() == 450 * ms);
+        for (uint64_t t = 0; t < 2400 * ms; t += dt) {
+            budget.sample(1200, dt, 60000);
+            assert(budget.limit(normal, true) == (t + dt < 2000 * ms ? 10u : 8u));
+            assert(budget.limit(legacy, true) == 12);
+        }
+        assert(budget.thermalNs() == 100 * ms);
+        budget.sample(100, dt, 60000);
+        budget.sample(1200, dt, 60000);
+        assert(budget.limit(normal, true) == 8);
     }
-    // All cores: a burst, 2.98 GHz, 2.71 if the die gets hot, and after ten seconds 2.52, input or not.
-    budget = {};
-    assert(budget.thermalNs() == 450 * ms);
-    for (int i = 0; i < 18; ++i) budget.sample(1200, 16 * ms, 60000);
-    assert(budget.limit(normal, false, false) == 12 && budget.limit(saver, true, false) == 8 && budget.thermalNs() == 100 * ms);
-    for (int i = 0; i < 100; ++i) budget.sample(1200, 16 * ms, 80000);
-    assert(budget.limit(normal, false, false) == 10 && budget.limit(saver, false, false) == 6);
-    for (int i = 0; i < 100; ++i) budget.sample(1200, 16 * ms, 87000);
-    assert(budget.limit(normal, false, false) == 9);
-    for (int i = 0; i < 410; ++i) budget.sample(1200, 16 * ms, 80000);
-    assert(budget.limit(normal, false, false) == 8 && budget.limit(normal, true, true) == 8);
-    // The die ends a burst early, and a pause brings the next one.
     budget = {};
     budget.sample(1200, 16 * ms, 87000);
-    assert(budget.limit(normal, true, true) == 9);
+    assert(budget.limit(normal, true) == 9 && budget.limit(saver, true) == 6);
     budget.sample(1200, 16 * ms, 92000);
-    assert(budget.limit(normal, true, true) == 8);
+    assert(budget.limit(normal, true) == 8);
     budget.sample(1200, 16 * ms, 85000);
-    assert(budget.limit(normal, false, false) == 8);
+    assert(budget.limit(normal, false) == 8);
     budget.sample(1200, 16 * ms, 83000);
-    assert(budget.limit(normal, false, false) == 9);
+    assert(budget.limit(normal, false) == 9);
     budget.sample(1200, 16 * ms, 69000);
-    assert(budget.limit(normal, false, false) == 12);
-    for (int i = 0; i < 600; ++i) budget.sample(1200, 16 * ms, 75000);
-    assert(budget.limit(normal, false, false) == 10);
-    for (int i = 0; i < 150; ++i) budget.sample(50, 16 * ms, 55000);
-    assert(budget.limit(normal, false, false) == 12 && !budget.hot && !budget.warm);
-    // One busy core has nothing to do with this.
-    for (int i = 0; i < 2000; ++i) budget.sample(120, 16 * ms, 76000);
-    assert(budget.limit(normal, true, false) == 12 && budget.limit(legacy, false, false) == 12);
-    budget = {};
-    assert(budget.limit(saver, true, false) == 8);
+    assert(budget.limit(normal, false) == 10);
+    budget.sample(100, 16 * ms, 69000);
+    assert(budget.limit(normal, true) == 12 && budget.limit(saver, true) == 6);
+    budget.sample(100, 16 * ms, 55000);
+    assert(budget.limit(saver, true) == 12 && !budget.hot && !budget.warm);
     for (unsigned m = normal; m <= saver; ++m) {
         for (unsigned i = 0; i <= 12; ++i) {
             // Only the active cluster needs the HID floor, and none goes below 998 MHz, idle or busy.
@@ -121,7 +138,8 @@ int main()
             const uint32_t once = cpuLevel(m,khz,i,100,100,true,true,true,8200);
             assert(once >= (i + 2 > 3 ? (i + 2 < top ? i + 2 : top) : 3) && (i > 3 || once <= 6));
             assert(cpuLevel(m,khz,i,100,100,true,true,true,16400) >= middle);
-            assert(cpuLevel(m,khz,i,100,100,true,false,false,24600) == top);
+            assert(cpuLevel(m,khz,i,100,100,true,false,false,24600) == 12);
+            assert(cpuLevel(m,khz,i,100,100,false,false,false,24600) == top);
             assert(cpuLevel(m,khz,i,50,240,true,false,false,0) == top);
             unsigned previous = 0;
             for (unsigned u = 0; u <= 100; ++u) {

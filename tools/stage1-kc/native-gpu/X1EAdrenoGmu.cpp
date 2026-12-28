@@ -1399,6 +1399,7 @@ static void gpuDcvsThread(void *, wait_result_t)
     uint64_t slumberFailedNs = 0;
     x1e_slumber::CpuFloor cpuFloor{};
     x1e_power::GpuBudget gpuBudget{};
+    x1e_power::GpuCompute computeBudget{};
 
     x1e_dcvs::X1EDcvsState dcvsState = {};
     dcvsState.curOpp = cur;
@@ -1412,7 +1413,11 @@ static void gpuDcvsThread(void *, wait_result_t)
 
         const bool isSleeping = __atomic_load_n(&gGmu.systemSleeping, __ATOMIC_ACQUIRE);
         const bool isSlumbering = x1eGpuIsSlumbering();
-        if (isSleeping || isSlumbering) gpuBudget = {};
+        if (isSleeping || isSlumbering) {
+            gpuBudget = {};
+            computeBudget = {};
+            hasLastCompute = false;
+        }
         if (isSleeping) {
             cpuFloor = {};
             if (isSlumbering)
@@ -1460,7 +1465,6 @@ static void gpuDcvsThread(void *, wait_result_t)
         const bool saver = mode == x1e_power::saver;
         const bool video = shared && __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED);
         if (saver && rtLock == 0) {
-            if (tmCap > 8 && minOpp <= 8u) tmCap = 8;
             if (rtSwapOpp > 4) rtSwapOpp = 4;
             if (rtTarget < 60) rtTarget = 60;
         }
@@ -1649,8 +1653,9 @@ static void gpuDcvsThread(void *, wait_result_t)
             lastComputeNs = nowNs;
             hasLastCompute = true;
         }
-        if (cBoost > 0 && rtLock == 0 &&
-            (realComputeBurst || (hasLastCompute && nowNs >= lastComputeNs && (nowNs - lastComputeNs) <= 80000000ULL && loadPct >= 45u))) {
+        const bool computeBoost = cBoost > 0 && rtLock == 0 &&
+            (realComputeBurst || (hasLastCompute && nowNs >= lastComputeNs && (nowNs - lastComputeNs) <= 80000000ULL && loadPct >= 45u));
+        if (computeBoost) {
             const uint32_t floorOpp = x1e_dcvs::clampOpp(static_cast<uint32_t>(cBoost), minOpp, effMaxOpp);
             if (want < floorOpp) {
                 want = floorOpp;
@@ -1686,8 +1691,10 @@ static void gpuDcvsThread(void *, wait_result_t)
         if (ddrFloor != 0 && !mode && sampleBusyPct >= 55u && minBwIdx < 8u)
             minBwIdx = 8u;
 
+        const uint32_t computeCap = computeBudget.limit(rtLock ? x1e_power::legacy : mode,
+                                                        computeBoost, sampleBusyPct, dtNs, effMaxOpp);
         const uint32_t cap = gpuBudget.limit(mode, inputActive || rtLock || displayOff,
-                                              video, swapDelta, dtNs, busyNs, effMaxOpp);
+                                              video, swapDelta, dtNs, busyNs, computeCap);
         want = x1e_dcvs::clampOpp(want, minOpp, cap < minOpp ? minOpp : cap);
         want = applyGpuCeiling(want);
         uint32_t wantBw = bwIndexForOpp(want);

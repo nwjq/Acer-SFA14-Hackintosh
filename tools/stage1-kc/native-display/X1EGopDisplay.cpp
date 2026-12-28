@@ -2430,7 +2430,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                                         d == top1Cluster, inputBoost, animBoost, saturatedUs[d]) :
                     x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
                                         inputBoost, animBoost, top1Cluster, top2Cluster);
-                uint32_t cap = budget.limit(mode, d == top1Cluster, inputBoost);
+                uint32_t cap = budget.limit(mode, d == top1Cluster);
                 if (cap > thermalMaxLvl) cap = thermalMaxLvl;
                 if (wantL > cap) wantL = cap;
 

@@ -40,47 +40,50 @@ struct Animation {
     }
 };
 
-// How fast the cores may run when several are busy. This never overrides a lower TSENS safety cap.
-//
-// Several busy cores get more done below their highest clock. Geekbench 7 scores 14666 with no limit, 15291 at no more than 2.98 GHz
-// and 14485 at no more than 2.71, with the die 10 and 12 C cooler afterwards: twelve cores at 3.42 GHz take 60 W and have it at 95 C
-// within a second, and the limit there leaves them less than that. For long, 2.71 GHz is what the machine can carry away. A job of
-// more than ten seconds on all cores gets 2.52: 7% slower, 42 instead of 51 W, and the fan a quarter slower.
+// Accumulate time under load, with a short reserve past the threshold so
+// one quiet sample cannot renew a burst. An idle interval pays back 4x.
+inline uint64_t loadTime(uint64_t used, uint64_t dt, bool busy, uint64_t full)
+{
+    if (busy) return dt < full - used ? used + dt : full;
+    return dt <= used / 4 ? used - 4 * dt : 0;
+}
+
+// 100% is one fully occupied core across the three clusters. A single
+// thread benefits from 3417.6 MHz. Limit parallel starts to 2976 MHz and
+// use 2515.2 MHz for sustained wide jobs, independently of HID activity.
+// Lower thermal and user ceilings still apply in the governor.
 struct CpuBudget {
-    static constexpr uint64_t ms = 1000000ULL, burst = 300 * ms, lengthy = 10000 * ms;
-    uint64_t busyNs = 0; // how long more than two cores have been busy, less four times the pauses
-    bool warm = false, hot = false; // for battery saver
-    bool parallel = false, peak = false, cooling = false;
+    static constexpr uint64_t ms = 1000000ULL, burst = 300 * ms, lengthy = 2000 * ms;
+    uint64_t activeNs = 0, multiNs = 0, wideNs = 0;
+    bool multi = false, parallel = false;
+    bool warm = false, hot = false, peak = false, cooling = false;
 
     void sample(uint32_t sum, uint64_t elapsedNs, int32_t mc)
     {
-        // Sum over 12 cores (100 = one fully occupied core). Saturation
-        // gives isolated short dips in demand time to settle.
-        // Input can wake the governor before its next 8/16 ms timer.
-        // Charge only the interval represented by this utilization sample.
-        constexpr uint64_t full = lengthy + burst;
-        if (sum >= 220) busyNs += elapsedNs < full - busyNs ? elapsedNs : full - busyNs;
-        else if (sum < 180) busyNs = busyNs / 4 > elapsedNs ? busyNs - 4 * elapsedNs : 0;
+        multi = sum >= 180 || (multi && sum >= 150);
         parallel = sum >= 650 || (parallel && sum >= 500);
+        activeNs = loadTime(activeNs, elapsedNs, sum >= 85, 2 * burst);
+        multiNs = loadTime(multiNs, elapsedNs, multi, 2 * burst);
+        wideNs = loadTime(wideNs, elapsedNs, parallel, lengthy + burst);
         if (mc <= 0) return;
         warm = mc >= 62500 || (warm && mc >= 56000);
         hot = mc >= 72500 || (hot && mc >= 64500);
         peak = mc >= 86000 || (peak && mc >= 70000);
         cooling = mc >= 91000 || (cooling && mc >= 84000);
     }
-    // How long a temperature reading is good for. All cores at full speed heat the die by 40 C in half a second.
     uint64_t thermalNs() const { return parallel ? 100 * ms : 450 * ms; }
-    uint32_t limit(uint32_t mode, bool primary, bool input) const
+    uint32_t limit(uint32_t mode, bool primary) const
     {
         if (mode == legacy) return 12;
         if (mode == saver) {
-            const bool sustained = busyNs >= burst;
-            if (primary && input) return 8;
-            return hot || (warm && sustained) ? 6 : sustained ? 7 : 8;
+            if (hot) return 6;
+            if (multi && multiNs >= burst) return warm ? 6 : 7;
+            if (!multi && primary && activeNs < burst) return 12;
+            return 8;
         }
-        if (cooling || (parallel && busyNs >= lengthy)) return 8;
+        if (cooling || (parallel && wideNs >= lengthy)) return 8;
         if (peak) return 9;
-        return busyNs < burst || (primary && input) ? 12 : 10;
+        return multi ? 10 : 12;
     }
 };
 
@@ -111,7 +114,10 @@ inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current
                          bool input, bool animation, uint32_t runUs)
 {
     const bool eco = mode == saver;
-    const uint32_t cap = eco ? 8u : 12u;
+    // Only a sustained busy core can use the saver burst. CpuBudget
+    // bounds the window across migrations and detects parallel work.
+    const bool single = first && sum < 180u && saturated(peak) && runUs >= 23000u;
+    const uint32_t cap = eco && !single ? 8u : 12u;
     if (sum >= 240u)
         return cap;
     // Scale demand with the actual operating point. Re-evaluate the
@@ -192,6 +198,31 @@ inline uint32_t gpuLoad(uint32_t busyPct, uint32_t mhz, uint32_t maxMhz)
 {
     return maxMhz ? busyPct * mhz / maxMhz : busyPct;
 }
+
+// In saver, lift the 1000 MHz ceiling only for compute. A busy ring can
+// outlive its last submit. Keep counting through it and brief gaps, even
+// with the screen off or continuous input. The video budget resets on
+// those events, so it cannot carry this timer.
+struct GpuCompute {
+    static constexpr uint64_t ms = 1000000ULL;
+    uint64_t workNs = 0;
+    uint32_t limit(uint32_t mode, bool compute, uint32_t busyPct, uint64_t dtNs, uint32_t maxOpp)
+    {
+        if (mode != saver) {
+            workNs = 0;
+            return maxOpp;
+        }
+        // The first sample after an idle wake can include the whole pause.
+        if (dtNs > 50 * ms) workNs = 0;
+        const bool active = compute || (workNs && busyPct >= 70u);
+        if (dtNs <= 50 * ms)
+            workNs = loadTime(workNs, dtNs, active, 2300 * ms);
+        uint32_t cap = 8; // 1000 MHz
+        if (active && workNs < 300 * ms) cap = 11; // 1250 MHz
+        if (workNs >= 2000 * ms) cap = 7; // 925 MHz
+        return cap < maxOpp ? cap : maxOpp;
+    }
+};
 
 // A 30 fps film can occupy a large fraction of one 10 ms tick while
 // leaving the next two ticks idle. Measure over several complete frames.
