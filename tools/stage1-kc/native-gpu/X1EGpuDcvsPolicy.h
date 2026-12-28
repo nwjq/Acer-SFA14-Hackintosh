@@ -14,7 +14,7 @@ namespace x1e_dcvs {
 // from OPP 5 (least significant) to 11. Zero leaves that entry unchanged.
 // SFA14-11 test unit only. Source votes for 744..1250 MHz come from
 // the immutable factory table, independently for each target.
-static constexpr uint32_t kAcerGxCurve = 0x9876554u;
+static constexpr uint32_t kAcerGxCurve = 0x8876554u;
 
 static inline bool validGxCurve(uint32_t curve, uint32_t maxOpp)
 {

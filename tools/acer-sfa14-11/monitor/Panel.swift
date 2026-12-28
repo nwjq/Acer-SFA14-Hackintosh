@@ -302,42 +302,42 @@ struct Panel: View {
         }
     }
 
-    private func profile(_ value: Int32) -> String {
-        switch value {
-        case -1: return "不可用"
-        case 0: return "原厂"
-        case 0xa987654: return "轻降"
-        case acerGPUDaily(): return "日常"
-        default: return "自定义"
-        }
-    }
+    // Representative PMIC medians for GX sources 4...11 on this SFA14-11.
+    // The driver acknowledges source indices, not live millivolts.
+    private var gpuMV: [Int] { [620, 636, 648, 696, 740, 784, 800, 820] }
+    private var gpuMHz: [Int] { [744, 800, 925, 1000, 1100, 1175, 1250] }
 
     private func source(_ curve: Int32, _ target: Int) -> Int {
         let vote = (Int(curve) >> (4 * (target - 5))) & 15
         return vote == 0 ? target : vote
     }
 
-    private func level(_ curve: Int32, _ target: Int) -> String {
-        guard curve >= 0 else { return "—" }
-        let delta = target - source(curve, target)
-        return delta == 0 ? "原厂" : "−\(delta) 档"
+    private func voltage(_ curve: Int32, _ target: Int) -> String {
+        let index = source(curve, target) - 4
+        return curve >= 0 && gpuMV.indices.contains(index) ? String(gpuMV[index]) : "—"
+    }
+
+    private func offset(_ curve: Int32, _ target: Int) -> String {
+        let index = source(curve, target) - 4
+        guard curve >= 0, gpuMV.indices.contains(index) else { return "—" }
+        let drop = gpuMV[target - 4] - gpuMV[index]
+        return drop == 0 ? "0" : "−\(drop)"
     }
 
     private func step(_ target: Int, _ change: Int) -> some View {
         let next = source(model.draft, target) + change
         let allowed = (4...target).contains(next)
+        let hint = allowed ? "调整至 \(gpuMV[next - 4]) mV" : "已到边界"
         return Button {
             let shift = 4 * (target - 5)
             let digit = next == target ? 0 : next
             model.draft = (model.draft & ~(15 << shift)) | (Int32(digit) << shift)
         } label: {
             icon(change < 0 ? "minus" : "plus", allowed ? .white : faint, 10)
-                .frame(width: 25, height: 22).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .frame(width: 24, height: 23).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
         }.disabled(!allowed)
-        .accessibilityLabel("\(gpuMHz[target - 5]) MHz " + (change < 0 ? "降低一档" : "提高一档"))
+        .help(hint).accessibilityLabel("\(gpuMHz[target - 5]) MHz " + hint)
     }
-
-    private var gpuMHz: [Int] { [744, 800, 925, 1000, 1100, 1175, 1250] }
 
     private func gpuRow(_ target: Int) -> some View {
         let mhz = gpuMHz[target - 5]
@@ -345,13 +345,15 @@ struct Panel: View {
         let state = model.gpu
         let requested = model.sending ?? state.requested
         return HStack(spacing: 0) {
-            Text("\(mhz)").foregroundStyle(active ? mint : .white).frame(width: 44, alignment: .leading)
-            Text(level(state.applied, target)).foregroundStyle(teal).frame(width: 56)
-            Text(level(requested, target)).foregroundStyle(soft).frame(width: 54)
-            Text(level(state.startup, target)).foregroundStyle(soft).frame(width: 54)
+            Text(String(mhz)).foregroundStyle(active ? mint : .white).frame(width: 38, alignment: .leading)
+            Text(voltage(0, target)).foregroundStyle(soft).frame(width: 39)
+            Text(voltage(state.applied, target)).foregroundStyle(teal).frame(width: 39)
+            Text(voltage(requested, target)).foregroundStyle(soft).frame(width: 39)
+            Text(voltage(state.startup, target)).foregroundStyle(soft).frame(width: 39)
             Spacer()
             step(target, -1)
-            Text(level(model.draft, target)).frame(width: 54)
+            Text(voltage(model.draft, target)).font(body13).frame(width: 39)
+            Text(offset(model.draft, target)).foregroundStyle(mint).frame(width: 39)
             step(target, 1)
         }.font(small)
     }
@@ -375,26 +377,30 @@ struct Panel: View {
                 title("slider.horizontal.3", "GPU 供电", teal)
                 Spacer()
                 if ready {
-                    Tag(model.sending != nil ? "发送中" : pending ? "等待 GPU 唤醒" : "已确认 · " + profile(state.applied), pending ? amber : mint)
+                    Tag(model.sending != nil ? "发送中" : pending ? "等待 GPU 唤醒" : "已确认", pending ? amber : mint)
                 }
             }
             if ready {
                 HStack {
-                    Choice(items: [(Int32(0), "原厂"), (0xa987654, "轻降"), (acerGPUDaily(), "日常")],
-                           selected: model.draft) { model.draft = $0 }
+                    Text("1250 MHz").foregroundStyle(soft)
+                    Choice(items: [Int32(0), 0xa987654, 0x9876554, acerGPUDaily()].map {
+                        ($0, $0 == 0 ? "原厂" : offset($0, 11))
+                    }, selected: model.draft) { model.draft = $0 }
+                        .help("按最高频降压值选择整条曲线，单位 mV")
                     Spacer()
                     Button("载入开机值") { model.draft = state.startup }.foregroundStyle(teal)
                 }.font(small)
                 HStack(spacing: 0) {
-                    Text("MHz").frame(width: 44, alignment: .leading)
-                    Text("生效").frame(width: 56)
-                    Text("请求").frame(width: 54)
-                    Text("开机").frame(width: 54)
+                    Text("MHz").frame(width: 38, alignment: .leading)
+                    Text("原厂").frame(width: 39)
+                    Text("生效").frame(width: 39)
+                    Text("请求").frame(width: 39)
+                    Text("开机").frame(width: 39)
                     Spacer()
-                    Text("编辑").frame(width: 104)
+                    Text("目标 / 偏移 (mV)").frame(width: 126)
                 }.font(small).foregroundStyle(faint)
                 ForEach(5...11, id: \.self) { gpuRow($0) }
-                Text(valid ? "相对原厂降低供电档位，保留自动调频。过低可能引发 GPU 复位。" : "频率越高，供电档位不能越低。请调整相邻档。")
+                Text(valid ? "电压单位为 mV，取自本机历史读数。绿字为相对原厂的偏移。电压过低可能引发 GPU 复位。" : "频率升高时电压不能降低。请调整相邻频点。")
                     .font(small).foregroundStyle(valid ? soft : amber).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
                     gpuButton("本次应用", teal, enabled: valid && model.sending == nil && (pending || state.requested != model.draft)) {

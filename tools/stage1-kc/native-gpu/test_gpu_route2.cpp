@@ -165,7 +165,7 @@ int main()
     assert(validGxCurve(0, 0));
     assert(validGxCurve(0x7765444, 11));
     assert(validGxCurve(x1e_dcvs::kAcerGxCurve, 11));
-    const unsigned sources[] = {4, 5, 5, 6, 7, 8, 9};
+    const unsigned sources[] = {4, 5, 5, 6, 7, 8, 8};
     for (unsigned i = 0; i < 7; ++i)
         assert(((x1e_dcvs::kAcerGxCurve >> (4 * i)) & 15u) == sources[i]);
     assert(validGxCurve(0x0000044, 6));
