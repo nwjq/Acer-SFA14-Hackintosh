@@ -932,6 +932,15 @@ static void probeGpuSpeedBinLocked()
     gGmu.fuseInfo = fi;
 }
 
+// Clamp requests, never the reported clock, hardware limits or slumber decision.
+static uint32_t applyGpuCeiling(uint32_t opp)
+{
+    const int32_t ceiling = __atomic_load_n(&gX1EGpuMaxOpp, __ATOMIC_ACQUIRE);
+    if (ceiling > 0 && opp > static_cast<uint32_t>(ceiling))
+        return static_cast<uint32_t>(ceiling);
+    return opp;
+}
+
 static uint32_t computeMaxAllowedOpp()
 {
     const uint32_t cmdMax = __atomic_load_n(&gGmu.cmdDbMaxOpp, __ATOMIC_ACQUIRE);
@@ -1169,6 +1178,7 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
     const uint32_t maxAllowed = computeMaxAllowedOpp();
     if (gpuOpp < kMinSafeOpp) gpuOpp = kMinSafeOpp;
     if (gpuOpp > maxAllowed) gpuOpp = maxAllowed;
+    gpuOpp = applyGpuCeiling(gpuOpp);
     uint32_t bwIdx = bwIndexForOpp(gpuOpp);
     if (verbose) {
         IOLog("[x1e-gpu] Voting GX OPP idx=%u (%u MHz, lvl=%u) BW idx=%u (%u KB/s)\n",
@@ -1656,6 +1666,7 @@ static void gpuDcvsThread(void *, wait_result_t)
         const uint32_t cap = gpuBudget.limit(mode, inputActive || rtLock || displayOff,
                                               video, swapDelta, dtNs, busyNs, effMaxOpp);
         want = x1e_dcvs::clampOpp(want, minOpp, cap < minOpp ? minOpp : cap);
+        want = applyGpuCeiling(want);
         uint32_t wantBw = bwIndexForOpp(want);
         if (wantBw < minBwIdx)
             wantBw = minBwIdx;
@@ -1711,6 +1722,7 @@ static void gpuDcvsThread(void *, wait_result_t)
 } // namespace
 
 volatile int32_t gX1EGpuOppLock = 0;
+volatile int32_t gX1EGpuMaxOpp = 0;
 volatile int32_t gX1EGpuDcvsTarget = 20;
 volatile int32_t gX1EGpuDcvsSwapOpp = 9;
 volatile int32_t gX1EGpuAnimOpp = 10;

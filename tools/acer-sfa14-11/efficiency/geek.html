@@ -10,6 +10,13 @@ h1,h2,p{margin:0} h1{font-size:clamp(26px,3vw,36px);margin:5px 0} h2{font-size:1
 small,p{color:var(--muted);font-size:13px}
 header b{color:var(--sea);font:bold 12px ui-monospace,monospace;letter-spacing:1px}
 main,section{margin:20px 0}
+#curves{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr));gap:14px}
+#curves article{padding:14px 18px;margin-bottom:0;min-width:0}
+svg{display:block;width:100%;touch-action:pan-y;cursor:crosshair}
+svg text{font:11px -apple-system,sans-serif;fill:var(--muted)}
+.readout{font-size:13px;background:#f1f6f6;border-radius:6px;text-align:center;padding:8px 3px}
+.readout strong{display:block;color:var(--sea);font-size:14px}
+
 header,.row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 article,section{padding:18px 24px;background:white;border:1px solid var(--line);border-radius:12px;margin:14px 0}
 button,select{padding:6px 14px;cursor:pointer;border:1px solid #bbcdd1;border-radius:6px;background:white;color:inherit;font:inherit;font-size:13px}
@@ -33,18 +40,19 @@ footer{padding:12px 0;border-top:1px solid #cddadb}footer p{margin:5px 0}
  body{padding:16px 12px}article,section{padding:12px}header button{display:none}
  td,th{padding:6px;font-size:12px}#details small{display:block;font-size:11px;text-indent:-1em}.val i{display:none}.val span{min-width:42px}
 }
-@page{size:A4 landscape;margin:8mm}
+@page{size:A4 portrait;margin:8mm}
 @media print{
  :root{background:white;print-color-adjust:exact;-webkit-print-color-adjust:exact}
- body{padding:0;zoom:.91} section,button{display:none}article{padding:10px 18px;margin:8px 0}
+ body{padding:0;zoom:.68}#curves{grid-template-columns:repeat(3,1fr)}#curves small{font-size:12px} section,button{display:none}article{padding:10px 18px;margin:8px 0}
  main{margin:8px 0}h1{font-size:25px}h2{font-size:16px}td,th{padding:4px 8px}
  table{margin-top:3px}footer{padding:4px 0}footer p{font-size:12px}
 }
 </style>
 <header><div><b>ACER SFA14-11　 /　 SNAPDRAGON X ELITE</b>
 <h1>Geekbench 7 综合负载能效对照</h1>
-<p>蓝色看得分，橙色看整机功耗，绿色看每瓦得分。各组分别比较，横条以组内最大值为满刻度。</p>
+<p>蓝色看得分，橙色看整机功耗，绿色看每瓦得分。曲线以默认自动调频为 100%，横条以组内最大值为满刻度。</p>
 </div><button onclick="window.print()">打印概览</button></header>
+<div id="curves"></div>
 <main></main>
 <section>
 <div class="row"><h2>分项功耗</h2><div><select id="part" aria-label="测试组"></select>
@@ -58,8 +66,8 @@ footer{padding:12px 0;border-top:1px solid #cddadb}footer p{margin:5px 0}
 <div class="scroll"><table id="details"></table></div>
 </section>
 <footer>
-<p>Geekbench 7.1.2　·　CPU 使用单核及多核套件，GPU 使用 Metal。每瓦得分为该组得分除以该阶段整机平均功耗。相对变化以自动调频为基准。相近档位的差距可能来自运行波动。</p>
-<p>功耗来自固件每秒记录，包含后台负载和项目间等待，排除启动和上传。能量只表示本次运行的消耗，测试用时与工作量可能变化。手动 CPU 档三簇同频，驱动保持内存带宽请求。测 GPU 时 CPU 保持自动。</p>
+<p>Geekbench 7.1.2　·　CPU 使用单核及多核套件，GPU 使用 Metal。每瓦得分为该组得分除以该阶段整机平均功耗。相对变化以自动调频为基准。相近档位的差距可能来自运行波动。GPU 频率范围只统计非零读数。</p>
+<p>功耗来自固件每秒记录，包含后台负载和项目间等待，排除启动和上传。能量只表示本次运行的消耗，测试用时与工作量可能变化。设上限时保留负载调频与休眠，固定档才锁频。测 GPU 时 CPU 保持自动。</p>
 </footer>
 <script>
 const rows=/*RESULTS*/[];
@@ -76,9 +84,11 @@ const titles={
  'Particle Physics':'粒子物理','Fluid Simulation':'流体模拟'
 };
 const $=s=>document.querySelector(s);
-const freq=r=>r.target_mhz?r.target_mhz+' MHz':'自动';
+const freq=r=>r.target_mhz?'固定 '+r.target_mhz+' MHz':r.ceiling_mhz?'上限 '+r.ceiling_mhz+' MHz':'自动';
+const baseline=r=>!r.ceiling_mhz&&!r.target_mhz;
+const byClock=r=>r.ceiling_mhz||r.target_mhz||0;
 const parts=Object.keys(label).filter(k=>rows.some(r=>r.phase===k));
-const group=p=>rows.filter(r=>r.phase===p&&!r.task).sort((a,b)=>a.target_mhz-b.target_mhz);
+const group=p=>rows.filter(r=>r.phase===p&&!r.task).sort((a,b)=>byClock(a)-byClock(b));
 const cell=(node,value,kind='td')=>{
  const td=document.createElement(kind);td.textContent=value;node.append(td);return td;
 };
@@ -93,9 +103,60 @@ function bar(tr,rs,r,key,places){
 function percent(n){
  return (n>0?'+':'')+n.toFixed(1)+'%';
 }
+// Automatic with no extra ceiling is the reference, even when the governor
+// spends little time at the hardware maximum.
+function plot(phase,rs,auto){
+ const pts=rs.filter(r=>r.ceiling_mhz>0);
+ if(pts.length<2||pts.at(-1).ceiling_mhz>=auto.max_mhz)return;
+ pts.push(auto);
+ const box=document.createElement('article');
+ $('#curves').append(box);
+ box.innerHTML='<h2></h2><small>上限 MHz　·　自动为 100%　·　点按查数</small><div></div><div class="readout"></div>';
+ box.querySelector('h2').textContent=label[phase];
+ const fields=['score','watts','points_per_watt'],colors=['#295aa8','#b45116','#007965'];
+ const value=(r,k)=>100*r[k]/auto[k];
+ const all=pts.flatMap(r=>fields.map(k=>value(r,k)));
+ const lo=Math.floor((Math.min(54,...all)-4)/10)*10,hi=Math.ceil((Math.max(116,...all)+4)/10)*10;
+ const first=pts[0].ceiling_mhz;
+ const x=r=>40+285*((r.ceiling_mhz||auto.max_mhz)-first)/(auto.max_mhz-first);
+ const y=v=>13+136*(hi-v)/(hi-lo);
+ let html='<svg viewBox="0 0 352 183" role="img" aria-label="不同上限下的得分、功耗、每瓦得分相对自动调频的百分比">';
+ for(let v=lo;v<=hi;v+=10){
+  html+=`<text x="33" y="${y(v)+3}" text-anchor="end">${v}%</text>
+   <path d="M40 ${y(v)}H325" stroke="${v===100?'#899da4':'#e3e9ea'}" stroke-dasharray="${v===100?'4 2':'none'}"/>`;
+ }
+ for(const r of pts)html+=`<text x="${x(r)}" y="171" text-anchor="middle">${r.ceiling_mhz||'自动'}</text>`;
+ fields.forEach((k,i)=>{
+  html+=`<polyline fill="none" stroke="${colors[i]}" stroke-width="2.3" points="${pts.map(r=>x(r)+','+y(value(r,k))).join(' ')}"/>`;
+  for(const r of pts)html+=`<circle cx="${x(r)}" cy="${y(value(r,k))}" r="3.6" fill="${colors[i]}" stroke="white"/>`;
+ });
+ box.querySelector('div').innerHTML=html+'<line y1="9" y2="152" stroke="#526772" stroke-dasharray="3 3"/></svg>';
+ const svg=box.querySelector('svg'), cursor=svg.querySelector('line');
+ let index=0;
+ function show(r){
+  index=pts.indexOf(r);
+  for(const k of ['x1','x2'])cursor.setAttribute(k,x(r));
+  const details=fields.map((k,i)=>`<span style="color:${colors[i]}">${['得分','功耗','分/W'][i]} ${value(r,k).toFixed(1)}%</span>`).join('　');
+  box.querySelector('.readout').innerHTML=`<strong>${freq(r)}　·　采样 ${r.min_mhz}～${r.max_mhz} MHz</strong>${details}`;
+ }
+ function move(e){
+  const b=svg.getBoundingClientRect(),q=(e.clientX-b.left)*352/b.width;
+  show(pts.reduce((a,b)=>Math.abs(q-x(a))<Math.abs(q-x(b))?a:b));
+ }
+ svg.onpointerdown=svg.onpointermove=move;
+ box.tabIndex=0;
+ box.onkeydown=e=>{
+  if(['ArrowLeft','ArrowRight'].includes(e.key)){
+   e.preventDefault();
+   show(pts[Math.max(0,Math.min(pts.length-1,index+(e.key==='ArrowRight'?1:-1)))]);
+  }
+ };
+ show(pts.reduce((a,b)=>a.points_per_watt>b.points_per_watt?a:b));
+}
 for(const p of parts){
  const rs=group(p),best=rs.reduce((a,b)=>a.points_per_watt>b.points_per_watt?a:b);
- const auto=rs.find(r=>!r.target_mhz);
+ const auto=rs.find(baseline);
+ if(auto)plot(p,rs,auto);
  const article=document.createElement('article');
  article.innerHTML='<div class="row"><h2></h2><div class="best"></div></div><div class="scroll"><table></table></div>';
  article.querySelector('h2').textContent=label[p]+'　·　'+rows.filter(r=>r.run===rs[0].run&&r.phase===p&&r.task).length+' 项';

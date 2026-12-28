@@ -85,6 +85,7 @@ void     x1eGmuGetFuseInfo(X1EGpuFuseInfo *out);
 
 // P-2 & G-2: Runtime DCVS & Slumber tuning knobs (bound to debug.x1e_gpu_* sysctls)
 extern volatile int32_t gX1EGpuOppLock;
+extern volatile int32_t gX1EGpuMaxOpp;
 extern volatile int32_t gX1EGpuDcvsTarget;
 extern volatile int32_t gX1EGpuDcvsSwapOpp;
 extern volatile int32_t gX1EGpuAnimOpp;

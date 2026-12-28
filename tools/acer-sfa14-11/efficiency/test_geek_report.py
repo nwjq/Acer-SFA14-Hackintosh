@@ -40,6 +40,17 @@ class GeekTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(read_run(self.path))
 
+    def test_automatic_ceiling(self):
+        text = self.path.read_text().replace('target_khz', 'target_khz,ceiling_khz').replace(',800000,', ',0,800000,')
+        self.path.write_text(text.replace(',800,', ',390,', 10))
+        summary = next(read_run(self.path))
+        self.assertEqual(summary['target_mhz'], 0)
+        self.assertEqual(summary['ceiling_mhz'], 800)
+        self.assertEqual((summary['min_mhz'], summary['max_mhz']), (390, 800))
+        self.path.write_text(text.replace(',800,', ',925,'))
+        with self.assertRaisesRegex(ValueError, 'exceeded'):
+            list(read_run(self.path))
+
     def test_missing_record(self):
         self.path.write_text(self.path.read_text().replace(',7,500,', ',8,500,'))
         with self.assertRaises(ValueError):

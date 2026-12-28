@@ -16,6 +16,8 @@ GOV = 'cpufreq_gov'
 SPAN = 'core_span'
 LOCK = 'gpu_opp_lock'
 KHZ = 'cpufreq_khz'
+CPU_MAX = 'cpufreq_max_khz'
+GPU_MAX = 'gpu_max_opp'
 CPU = [710400, 806400, 998400, 1190400, 1440000, 1670400, 1920000, 2188800,
        2515200, 2707200, 2976000, 3206400, 3417600]
 GPU = [0, 300, 390, 550, 687, 744, 800, 925, 1000, 1100, 1175, 1250]
@@ -66,15 +68,27 @@ def run(args):
         raise RuntimeError('use sudo from a regular login')
     command = ['/usr/bin/sudo', '-H', '-u', os.environ['SUDO_USER'], '--',
                str(args.cli.resolve())]
-    gpu = args.gpu is not None
+    gpu = args.gpu is not None or args.gpu_max is not None
+    ceiling = args.cpu_max is not None or args.gpu_max is not None
+    control = GPU_MAX if gpu else CPU_MAX
+    if ceiling:
+        for k in (CPU_MAX, GPU_MAX):
+            original[k] = key(k)
+            if original[k]:
+                raise RuntimeError(f'ceiling already set: {k}')
     command += ['--gpu', 'Metal'] if gpu else ['--cpu']
     limit = min(90000, (key('thermal_limit_c') - 3) * 1000)
     start = time.monotonic()
-    print('time,phase,task,target_khz,head,system_cw,cpu_cw,c0_khz,c1_khz,c2_khz,gpu_mhz,busy_ns,peak_mc')
+    print('time,phase,task,target_khz,head,system_cw,cpu_cw,c0_khz,c1_khz,c2_khz,'
+          'gpu_mhz,busy_ns,peak_mc,ceiling_khz')
     proc = None
     phase, task, target = 'setup', '', 0
     manual = args.cpu is not None
+    cap_khz = args.gpu_max * 1000 if gpu and ceiling else args.cpu_max or 0
     try:
+        if ceiling:
+            policy = GPU.index(args.gpu_max) if gpu else cap_khz
+            key(control, policy)
         if manual:
             key(SPAN, 0)
             time.sleep(.3)
@@ -100,7 +114,13 @@ def run(args):
                     raise RuntimeError(f'temperature {values[-1]}')
                 if manual and values[3:6] != [target]*3:
                     raise RuntimeError('unexpected cluster setting')
-                print(f'{t-start:.3f}', phase, task, target, *values, sep=',', flush=True)
+                if ceiling:
+                    if key(GOV) != 3 or key(LOCK) or key(SPAN) != original[SPAN] or key(control) != policy:
+                        raise RuntimeError('automatic policy changed')
+                    actual = values[6] * 1000 if gpu else max(values[3:6])
+                    if cap_khz and actual > cap_khz and phase not in ('setup', 'finish'):
+                        raise RuntimeError(f'{actual} kHz exceeds ceiling {cap_khz}')
+                print(f'{t-start:.3f}', phase, task, target, *values, cap_khz, sep=',', flush=True)
                 next_read = t + .1
             if not sel.select(max(0, next_read-time.monotonic())):
                 continue
@@ -128,8 +148,8 @@ def run(args):
         if code:
             raise RuntimeError(f'Geekbench exit {code}')
     finally:
-        for k in (SPAN, GOV, LOCK):
-            if (manual and k in (SPAN, GOV)) or (k == LOCK and args.gpu):
+        for k in (SPAN, GOV, LOCK, control):
+            if (manual and k in (SPAN, GOV)) or (k == LOCK and args.gpu) or (ceiling and k == control):
                 try:
                     key(k, original[k])
                 except Exception as e:
@@ -146,6 +166,10 @@ if __name__ == '__main__':
     # Older launch scripts passed this flag. Geekbench handles uploads itself.
     p.add_argument('--allow-upload', action='store_true', help=argparse.SUPPRESS)
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--cpu-max', type=int, choices=[0] + CPU, metavar='KHZ',
+                      help='keep cluster DVFS and cap all clusters (0 for the baseline)')
+    mode.add_argument('--gpu-max', type=int, choices=GPU, metavar='MHZ',
+                      help='keep GPU DCVS and cap the GPU (0 for the baseline)')
     mode.add_argument('--cpu', type=int, choices=CPU, nargs=2, metavar=('SINGLE_KHZ','MULTI_KHZ'))
     mode.add_argument('--gpu', type=int, choices=GPU, metavar='MHZ')
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):

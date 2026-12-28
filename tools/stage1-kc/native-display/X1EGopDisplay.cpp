@@ -1773,6 +1773,7 @@ static constexpr uint32_t kX1EOppKhz[13] = {
     2976000u, 3206400u, 3417600u
 };
 static volatile int gX1ECpuGovSleeping = 0;
+static uint32_t gX1ECpuMaxLevel = 13u;
 
 static uint32_t x1eCpuLevelToKhz(uint32_t lvl)
 {
@@ -2329,6 +2330,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     }
     uint32_t thermalMaxLvl = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
     if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
+    const uint32_t userMax = __atomic_load_n(&gX1ECpuMaxLevel, __ATOMIC_ACQUIRE);
+    if (thermalMaxLvl > userMax) thermalMaxLvl = userMax;
 
     uint64_t frames = gX1EDisplay ? __atomic_load_n(&gX1EDisplay->fFrames, __ATOMIC_RELAXED) : 0u;
     const uint64_t delivered = frames - gX1ECpuGovLastFrames;
@@ -2512,6 +2515,24 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         thread_call_enter_delayed(gX1ECpuGovCall, dl);
     }
 }
+
+// Independent of the fixed-frequency interface. Level 13 means no user ceiling.
+static int x1eCpuMaxKhzSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    const uint32_t level = __atomic_load_n(&gX1ECpuMaxLevel, __ATOMIC_ACQUIRE);
+    int value = level < 13u ? static_cast<int>(kX1EOppKhz[level]) : 0;
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    uint32_t next = 13u;
+    if (value != 0) {
+        next = x1eCpuKhzToNearestLevel(static_cast<uint32_t>(value));
+        if (value != static_cast<int>(kX1EOppKhz[next])) return EINVAL;
+    }
+    __atomic_store_n(&gX1ECpuMaxLevel, next, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_max_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eCpuMaxKhzSysctl, "I", "Governor ceiling in kHz (0=unlimited)");
 
 static int x1eCpuFreqGovSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -5109,6 +5130,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_probe);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_gov);
+    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_max_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_clusters);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c0_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c1_khz);

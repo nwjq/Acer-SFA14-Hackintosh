@@ -53,19 +53,26 @@ out=$(mktemp -d)
 profile_geekbench() {
     local name=$1
     shift
-    sudo python3 -Bu geekbench.py "$cli" "$@" > "$out/$name.csv" 2> "$out/$name.log"
+    sudo python3 -Bu geekbench.py "$cli" "$@" > "$out/$name.csv" 2> "$out/$name.log" || return 1
+    sleep 10
 }
-profile_geekbench cpu-auto
-profile_geekbench gpu-auto --gpu 0
-profile_geekbench cpu-eco --cpu 2976000 1920000
-profile_geekbench gpu-800 --gpu 800
-profile_geekbench cpu-fast --cpu 3417600 2976000
-profile_geekbench gpu-1250 --gpu 1250
+profile_geekbench cpu-2515 --cpu-max 2515200
+profile_geekbench gpu-800 --gpu-max 800
+profile_geekbench cpu-auto --cpu-max 0
+profile_geekbench gpu-1000 --gpu-max 1000
+profile_geekbench cpu-1920 --cpu-max 1920000
+profile_geekbench gpu-auto --gpu-max 0
+profile_geekbench cpu-2976 --cpu-max 2976000
+profile_geekbench gpu-925 --gpu-max 925
 python3 geek_report.py "$out"/cpu-*.csv "$out"/gpu-*.csv --out "$out/geek-results.csv"
 ```
 
-`--cpu` 的两个数依次为单核、多核频率，单位 kHz。收到多核阶段标记时切换档位。CPU 手动模式下所有簇同频、全部核心可供调度，内存带宽请求保持不变。这些也会影响功耗。手动模式到 90 °C 或触及系统限制前 3 °C 时中止。自动模式由原有系统温控管理。`--gpu` 的数值为 MHz，0 表示自动。采集结束恢复原调频设置。
+**自动调频加上限。** `--cpu-max` 使用 kHz，单核、多核全程共用一个上限。三簇按负载独立调频，保留核心选择、内存带宽跟随和系统温控。`--gpu-max` 使用 MHz，包含唤醒时的频率请求，空闲仍可休眠。两个选项中传 0 分别取得各自的默认基准。每次只设一项，退出后恢复。每个测试阶段检查频率读数是否超过上限。曲线以同一套件的默认结果为 100%，各点按上限排列。图中右端的自动点按该轮回报的最高频率定位。
+
+驱动接口为 `debug.x1e_cpufreq_max_khz` 和 `debug.x1e_gpu_max_opp`，后者接收硬件档位编号，脚本按 MHz 换算。两项均默认 0，不写入持久设置。若采集进程被强杀，可用 `sudo sysctl debug.x1e_cpufreq_max_khz=0 debug.x1e_gpu_max_opp=0` 撤销本次设置。
+
+**复现早期的固定频率测试。** `--cpu` 的两个数依次为单核、多核频率，单位 kHz。收到多核阶段标记时切换档位。CPU 手动模式下所有簇同频、全部核心可供调度，内存带宽请求保持不变。这些也会影响功耗。手动模式到 90 °C 或触及系统限制前 3 °C 时中止。自动模式由原有系统温控管理。`--gpu` 的数值为 MHz，0 表示自动。采集结束恢复原调频设置。
 
 - `geek_report.py` 读取同名 CSV 和日志，输出汇总 CSV 和可交互的 HTML。分项按 Geekbench 打印的起点划分，计入项目间等待，排除程序初始化和上传。整机功耗由固件秒记录按与测试窗口重叠的时长加权。轮询约 100 毫秒，跨项目的秒记录只能按时间比例分摊。末尾来不及取得的部分秒不外推，计入比例见 `coverage`。
-- `target_mhz` 为请求值，0 表示自动。`min_mhz` 和 `max_mhz` 来自三簇或 GPU 非零频率回报。`target_fraction` 为固定档命中的样本比例。`gpu_zero_fraction` 单列 GPU 回报 0 MHz 的采样占比。GPU 唤醒过渡可能出现其他档位，采样比例不等于实际工作量占比。
+- `target_mhz` 为固定频率，`ceiling_mhz` 为自动调频的上限。二者都为 0 表示默认调频。`min_mhz` 和 `max_mhz` 来自三簇或 GPU 非零频率回报。`target_fraction` 为固定档命中的样本比例。`gpu_zero_fraction` 单列 GPU 回报 0 MHz 的采样占比。GPU 唤醒过渡可能出现其他档位，采样比例不等于实际工作量占比。
 - 仅在相同套件内比较每瓦得分。每瓦得分是综合分数与平均整机功耗的比值。不同设置的运行时长和执行工作量可能变化，阶段耗能无法直接换算成相同任务的省电百分比。命令行仅输出总分，分项只看功耗、计量时长与温度。Metal 计算不能替代游戏帧率测试。

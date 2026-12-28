@@ -55,6 +55,9 @@ def read_run(path):
             raise ValueError(f'incomplete telemetry for {phase}/{name}')
         joules = sum(dt*w for dt, w in bins)
         target = samples[-1]['target_khz']/1000
+        ceiling = samples[-1].get('ceiling_khz', 0)/1000
+        if (target and ceiling) or any(r.get('ceiling_khz', 0) != round(ceiling*1000) for r in samples):
+            raise ValueError('invalid ceiling or mixed policies')
         if any(r['target_khz'] != round(target * 1000) for r in samples):
             raise ValueError('target changed during phase')
         if not scores.get(phase):
@@ -65,10 +68,13 @@ def read_run(path):
             zero_share = round(1 - len(freq)/len(samples), 4)
         else:
             freq = [r[k]/1000 for r in samples for k in ('c0_khz','c1_khz','c2_khz')]
+        if ceiling and max(freq, default=0) > ceiling:
+            raise ValueError(f'{phase}: exceeded {ceiling} MHz')
         if not name and target and (not freq or freq.count(target)/len(freq) < .95):
             raise ValueError(f'insufficient samples at {target} MHz')
         score = scores.get(phase) if not name else None
         return dict(run=path.stem, phase=phase, task=name, target_mhz=target,
+                    ceiling_mhz=ceiling,
                     coverage=round(secs/(end-begin), 4),
                     seconds=round(secs, 2), watts=round(joules/secs, 3),
                     joules=round(joules, 1), score=score,

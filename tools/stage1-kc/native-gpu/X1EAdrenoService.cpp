@@ -1871,6 +1871,10 @@ static int sysctl_x1e_surface_sync_stats(struct sysctl_oid *, void *, int, struc
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_sync_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, sysctl_x1e_surface_sync_stats, "A", "CPU users of IOSurfaces that waited for the GPU");
 
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_max_opp,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  const_cast<int32_t *>(&gX1EGpuMaxOpp), 0, x1eGpuOppSysctl, "I",
+                  "GPU OPP ceiling including wake votes (0=unlimited)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_opp_lock,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuOppLock), 0,
@@ -2198,6 +2202,7 @@ void x1eAdrenoServicePublish()
     gPublishedService = svc;
     if (!gGpuSysctlsRegistered) {
         sysctl_register_oid(&sysctl__debug_x1e_gpu_opp_lock);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_max_opp);
         sysctl_register_oid(&sysctl__debug_x1e_frame_hold);
         sysctl_register_oid(&sysctl__debug_x1e_surface_sync);
         sysctl_register_oid(&sysctl__debug_x1e_surface_sync_stats);
