@@ -197,6 +197,49 @@
      gX1EBattSnap.infoValid = false;
      gX1EBattSnap.statusValid = false;
      gX1EBattSnap.timeToEmptyValid = false;
+@@ -3310,13 +3310,15 @@
+             OSSafeReleaseNULL(gX1ESmartBattery);
+     }
+     if (!gX1ESmartBattery) return;
+-
+-    gX1ESmartBattery->publishSnapshot(gX1EBattSnap);
++    // Only the aggregate power source has telemetry on this board.
++    gX1ESmartBattery->publishSnapshot(gX1EBattSnap, false);
+     if (__atomic_load_n(&gX1EBattPackEnabled, __ATOMIC_ACQUIRE) != 0 && !gX1ESmartBatteryPack) {
+         gX1ESmartBatteryPack = OSTypeAlloc(AppleSmartBatteryPack);
+         if (gX1ESmartBatteryPack) {
+             if (gX1ESmartBatteryPack->init() && gX1ESmartBatteryPack->attach(gX1ESmartBattery)) {
+-                gX1ESmartBatteryPack->publishSnapshot(gX1EBattSnap);
++                // BAT_STATUS reports only pack totals. A fabricated bank with
++                // no DOD0 keeps powerd asking for a calibration charge.
++                gX1ESmartBatteryPack->publishSnapshot(gX1EBattSnap, 0u);
+                 gX1ESmartBatteryPack->registerService();
+                 IOLog("X1EBattery: published AppleSmartBatteryPack ID=0\n");
+             } else {
+@@ -3326,22 +3328,7 @@
+         }
+     }
+     if (gX1ESmartBatteryPack) {
+-        gX1ESmartBatteryPack->publishSnapshot(gX1EBattSnap);
+-        if (!gX1ESmartBatteryBank) {
+-            gX1ESmartBatteryBank = OSTypeAlloc(AppleSmartBatteryBank);
+-            if (gX1ESmartBatteryBank) {
+-                if (gX1ESmartBatteryBank->init() && gX1ESmartBatteryBank->attach(gX1ESmartBatteryPack)) {
+-                    gX1ESmartBatteryBank->publishSnapshot(gX1EBattSnap);
+-                    gX1ESmartBatteryBank->registerService();
+-                    IOLog("X1EBattery: published AppleSmartBatteryBank[0]\n");
+-                } else {
+-                    gX1ESmartBatteryBank->release();
+-                    gX1ESmartBatteryBank = nullptr;
+-                }
+-            }
+-        }
+-        if (gX1ESmartBatteryBank)
+-            gX1ESmartBatteryBank->publishSnapshot(gX1EBattSnap);
++        gX1ESmartBatteryPack->publishSnapshot(gX1EBattSnap, 0u);
+     }
+     if (first) {
+         // Publish only once the first snapshot and pack hierarchy are ready.
 @@ -3403,8 +3474,8 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                      const bool restarting = pm.vid == 0 && mach_absolute_time() < tp->panRestartDeadline;
                      uint64_t until = 0;

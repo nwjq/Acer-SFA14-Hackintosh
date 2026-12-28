@@ -15,6 +15,11 @@ int main() {
     auto stopped = flow(0, 1, 2, 0, 97, 97);
     assert(!stopped.charging && stopped.held);
     assert(!flow(0, 1, 2, 0, 96, 97).held);
+    // A lower user limit while already at 99% does not imply that
+    // charging has stopped until the reported power reaches zero.
+    assert(!flow(0, 1, 2, 2450, 99, 85).held);
+    assert(flow(0, 1, 2, 0, 99, 85).held);
+    assert(!flow(0, 1, 2, 0, 99, 100).held);
     for (auto invalid : {0x80000000u, 0xffffffffu}) {
         auto s = flow(0, 1, 2, invalid, 97, 97);
         assert(!s.charging && !s.held);

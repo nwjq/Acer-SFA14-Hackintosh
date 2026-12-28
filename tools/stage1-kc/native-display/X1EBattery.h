@@ -378,9 +378,9 @@ public:
             OSSafeReleaseNULL(sym);
         }
     }
-    void publishSnapshot(const x1e_batt::BattSnapshot &s) {
+    void publishSnapshot(const x1e_batt::BattSnapshot &s, bool gaugedPacks = true) {
         setBatteryInstalled(true);
-        setNum("BatteryPackCount", 1);
+        if (gaugedPacks) setNum("BatteryPackCount", 1);
         setExternalConnected(s.external);
         setExternalChargeCapable(s.external);
         setIsCharging(s.charging);
@@ -500,10 +500,10 @@ OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 class AppleSmartBatteryPack : public IOService {
     OSDeclareDefaultStructors(AppleSmartBatteryPack)
 public:
-    void publishSnapshot(const x1e_batt::BattSnapshot &s) {
+    void publishSnapshot(const x1e_batt::BattSnapshot &s, uint32_t bankCount = 1u) {
         setProperty("ID", 0ULL, 32u);
         if (s.stableSerial[0]) setProperty("Serial", s.stableSerial);
-        setProperty("BankCount", 1ULL, 32u);
+        setProperty("BankCount", static_cast<unsigned long long>(bankCount), 32u);
         setProperty("FeatureFlags", 1024ULL, 32u);
         OSDictionary *batteryData = x1e_batt::createBatteryData(s);
         if (batteryData) {
