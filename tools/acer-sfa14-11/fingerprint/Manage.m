@@ -9,10 +9,10 @@
 #import "Paths.h"
 
 extern bool configureScreen(bool enable);
-static NSString *const binding=@STATE "/binding.plist";
 static NSString *const enabled=@STATE "/enabled";
 static NSString *owner;
-static NSDictionary *record;
+static Tags tags;
+static unsigned verified;
 
 static NSString *session(bool locked) {
     struct stat console;
@@ -34,107 +34,110 @@ static NSString *session(bool locked) {
 
 static bool active(void) { return access(enabled.fileSystemRepresentation,F_OK)==0; }
 
-static bool publish(NSString *stage,int count) {
-    NSDictionary *status=@{@"stage":stage,@"samples":@(count),@"bound":@(record!=nil),
-                           @"verified":@([record[@"verified"] boolValue]),@"enabled":@(active())};
-    if (![status writeToFile:@PUBLIC_STATE atomically:YES]) return false;
-    return chmod(PUBLIC_STATE,0644)==0;
+// sheng-fp-cli compatibility. Preserve the original slot and its owner in place.
+static NSString *path(unsigned i) {
+    return i==0 ? @STATE "/binding.plist" :
+        [NSString stringWithFormat:@STATE "/binding-%u.plist",i+1];
 }
 
 static bool progress(int count,bool retry) {
-    return [owner isEqual:session(false)] && publish(retry ? @"retry":@"capture",count);
+    printf("activity=%s remaining=%d\n",retry ? "retry":"lift",samples-count);
+    return [owner isEqual:session(false)];
 }
 
-static bool save(NSString *tag,bool verified) {
-    NSDictionary *next=@{@"owner":owner,@"tag":tag,@"verified":@(verified)};
-    if (![next writeToFile:binding atomically:YES]) return false;
-    record=next;
-    return true;
+static int restore(void) {
+    if (unlink(enabled.fileSystemRepresentation) && errno!=ENOENT) return STORAGE;
+    return configureScreen(false) ? OK : POLICY;
 }
 
 static int enroll(void) {
-    if (record || active()) return BUSY;
+    unsigned i=0;
+    while (i<fingers && tags[i][0]) i++;
+    if (i==fingers) return FULL;
     uint8_t random[12];
     arc4random_buf(random,sizeof(random));
     NSMutableString *tag=[@"AC-" mutableCopy];
-    for (unsigned i=0;i<sizeof(random);i++) [tag appendFormat:@"%02x",random[i]];
-    // Save the pending ID first so an interrupted commit remains removable.
-    if (!save(tag,false)) return STORAGE;
+    for (unsigned j=0;j<sizeof(random);j++) [tag appendFormat:@"%02x",random[j]];
+    NSMutableDictionary *record=[@{@"owner":owner,@"tag":tag,@"verified":@NO} mutableCopy];
+    if (![record writeToFile:path(i) atomically:YES]) return STORAGE;
     int result=readerEnroll(tag.UTF8String,progress);
-    if (result!=OK && result!=DEVICE) {
-        if (!unlink(binding.fileSystemRepresentation)) record=nil;
+    if (result==OK && [owner isEqual:session(false)]) {
+        Tags pending={0};
+        memcpy(pending[i],tag.UTF8String,tagSize);
+        puts("confirm=1");
+        result=readerMatch(pending,30);
+        if (result==OK && [owner isEqual:session(false)]) {
+            record[@"verified"]=@YES;
+            return [record writeToFile:path(i) atomically:YES] ? OK : STORAGE;
+        }
     }
-    return result;
+    // Clean up only this attempt's random label. Never reset the reader.
+    int rc=readerRemove(tag.UTF8String);
+    if (rc==OK || rc==MISSING) unlink(path(i).fileSystemRepresentation);
+    return result==OK ? SESSION : result;
 }
 
-static int run(NSString *action) {
-    if ([action isEqual:@"restore"]) {
-        if (unlink(enabled.fileSystemRepresentation) && errno!=ENOENT) return STORAGE;
-        return configureScreen(false) ? OK : POLICY;
-    }
+static int run(NSString *action,unsigned fid) {
+    if ([action isEqual:@"restore"]) return restore();
     bool unlock=[action isEqual:@"unlock"];
     owner=session(unlock);
-    if (!owner || (record && ![owner isEqual:record[@"owner"]])) return SESSION;
-    if ([action isEqual:@"enroll"]) {
-        int result=enroll();
-        if (result!=OK) return result;
-        action=@"verify";
+    NSString *uid=[NSString stringWithContentsOfFile:@STATE "/owner_uid" encoding:NSUTF8StringEncoding error:nil];
+    struct stat console;
+    if (!owner || stat("/dev/console",&console) || (uid_t)uid.intValue!=console.st_uid) return SESSION;
+    if ([action isEqual:@"disable"]) return restore();
+    for (unsigned i=0;i<fingers;i++) {
+        if (access(path(i).fileSystemRepresentation,F_OK)) continue;
+        NSDictionary *record=[NSDictionary dictionaryWithContentsOfFile:path(i)];
+        if (![owner isEqual:record[@"owner"]]) return SESSION;
+        NSString *tag=record[@"tag"];
+        if (![tag isKindOfClass:NSString.class] || ![tag hasPrefix:@"AC-"] ||
+            [tag lengthOfBytesUsingEncoding:NSUTF8StringEncoding]!=tagSize-1) return STORAGE;
+        memcpy(tags[i],tag.UTF8String,tagSize);
+        if ([record[@"verified"] boolValue]) verified |= 1U<<i;
     }
-    NSString *tag=record[@"tag"];
-    if (![tag isKindOfClass:NSString.class] || ![tag hasPrefix:@"AC-"] ||
-        [tag lengthOfBytesUsingEncoding:NSUTF8StringEncoding]!=tagSize-1) return MISSING;
     if (unlock) {
-        if (!active() || ![record[@"verified"] boolValue]) return REJECT;
-        int result=readerMatch(tag.UTF8String,6);
+        if (!active() || !verified) return REJECT;
+        for (unsigned i=0;i<fingers;i++) if (!(verified & (1U<<i))) tags[i][0]=0;
+        int result=readerMatch(tags,6);
         if (result!=OK) return result;
         return active() && [owner isEqual:session(true)] ? OK : SESSION;
     }
-    if ([action isEqual:@"verify"]) {
-        if (!publish(@"verify",samples)) return STORAGE;
-        int result=readerMatch(tag.UTF8String,30);
-        if (result!=OK) return result;
-        if (![owner isEqual:session(false)]) return SESSION;
-        return save(tag,true) ? OK : STORAGE;
+    if ([action isEqual:@"list"]) {
+        unsigned mask;
+        if (readerList(tags,&mask)!=OK) return DEVICE;
+        for (unsigned i=0;i<fingers;i++) if (mask & (1U<<i)) printf("fid=%u\n",i+1);
+        return OK;
     }
+    if ([action isEqual:@"enroll"]) return enroll();
     if ([action isEqual:@"enable"]) {
-        if (![record[@"verified"] boolValue]) return REJECT;
+        if (!verified) return REJECT;
         if (!configureScreen(true)) return POLICY;
-        if (![owner isEqual:session(false)]) {
-            configureScreen(false);
-            return SESSION;
-        }
-        if (![[NSData data] writeToFile:enabled atomically:YES]) {
-            configureScreen(false);
-            return STORAGE;
-        }
+        if (![owner isEqual:session(false)]) { restore(); return SESSION; }
+        if (![[NSData data] writeToFile:enabled atomically:YES]) { restore(); return STORAGE; }
         return OK;
     }
-    if ([action isEqual:@"remove"]) {
-        if (active()) return POLICY;
-        int result=readerRemove(tag.UTF8String);
+    if ([action isEqual:@"delete"] && fid>=1 && fid<=fingers && tags[fid-1][0]) {
+        if (active() && !(verified & ~(1U<<(fid-1))) && restore()!=OK) return POLICY;
+        int result=readerRemove(tags[fid-1]);
         if (result!=OK && result!=MISSING) return result;
-        if (unlink(binding.fileSystemRepresentation)) return STORAGE;
-        record=nil;
-        return OK;
+        return unlink(path(fid-1).fileSystemRepresentation) ? STORAGE : OK;
     }
     return REJECT;
 }
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc!=2 || getuid()!=0 || geteuid()!=0) return SESSION;
+        if ((argc!=2 && argc!=3) || getuid()!=0 || geteuid()!=0) return SESSION;
         NSString *action=@(argv[1]);
         if ([action isEqual:@"info"]) return readerInfo();
+        setbuf(stdout,NULL);
         umask(0077);
         struct stat st;
         if (lstat(STATE,&st) || !S_ISDIR(st.st_mode) || st.st_uid || (st.st_mode&0022)) return STORAGE;
         int fd=open(STATE "/lock",O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
         if (fd<0 || flock(fd,LOCK_EX|LOCK_NB)) return BUSY;
-        record=[NSDictionary dictionaryWithContentsOfFile:binding];
-        if (!record && !access(binding.fileSystemRepresentation,F_OK) && ![action isEqual:@"restore"])
-            return STORAGE;
-        int result=run(action);
-        if (![action isEqual:@"unlock"]) publish(@"idle",0);
+        int result=run(action,argc==3 ? (unsigned)atoi(argv[2]) : 0);
+        if (result!=OK) fprintf(stderr,"Reader failed (%d)\n",result);
         close(fd);
         return result;
     }

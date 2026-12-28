@@ -25,7 +25,7 @@
 
 ## 指纹
 
-**12 月 28 日已在宏碁 macOS 读通模块，录入、比对和锁屏解锁待真人验证。** 本机 Windows 采集的 Biometric 设备为 USB `3274:9003`，匹配 `microarraymocwbdi.inf`。macOS 唤醒日志可见 Realtek USB2.0 Finger Print Bridge。实机通过 IOKit 读取了传感器当前存储区的 10 个槽位，已用 0 个。
+**12 月 29 日实机已录入并验证一枚指纹，切换小米管理工具后保留原记录。** 本机 Windows 采集的 Biometric 设备为 USB `3274:9003`，匹配 `microarraymocwbdi.inf`。macOS 唤醒日志可见 Realtek USB2.0 Finger Print Bridge。实机通过 IOKit 读取了传感器当前存储区的 10 个槽位，已用 0 个。
 
 1. **传感器。** [同型号宏碁 Linux 项目](https://github.com/Ratizux/linux-device-acer-sfa14-11)把指纹标为缺少驱动。[libfprint 开发版设备表](https://fprint.freedesktop.org/supported-devices.html)已列出完全相同的 ID。[libfprint 仓库](https://gitlab.freedesktop.org/libfprint/libfprint)的 [Realtek 驱动](https://gitlab.freedesktop.org/libfprint/libfprint/-/blob/master/libfprint/drivers/realtek/realtek.c)注册了录入和验证接口。先确认本机固件能完成录入、正确手指通过、其他手指拒绝、删除后失效，并验证睡醒后仍可用。
 2. **系统集成。** [小米平板 6S Pro 仓库](https://github.com/UniXNU/UniXNU-sheng)的[指纹服务说明](https://github.com/UniXNU/UniXNU-sheng/blob/358df514adf25918951b6391954964776d215315/scripts/fp/README.md)记录了五枚指纹管理、可选 sudo 授权和锁屏解锁。它依赖小米设备自己的传感器和固件。可借鉴服务与授权分层，宏碁的设备通信需独立验证。
@@ -33,14 +33,15 @@
 
 ### 12 月 28 日指纹试用版
 
-[宏碁指纹源码](../../tools/acer-sfa14-11/fingerprint)包含 AppKit 窗口、Realtek USB 通信、管理工具和 [Authorization Services 插件](https://developer.apple.com/documentation/security/extending-authorization-services-with-plug-ins)。安装本身不更改锁屏规则。仅在确认过的内置 USB 位置打开接口。macOS 上实测无需管理员权限也能读取槽位信息。USB 协议没有提供可验证的传感器身份，不能等同于 Apple 触控 ID 的安全保障，仅供测试机体验。
+12 月 29 日起使用 [UniXNU-sheng 的指纹管理工具](https://github.com/UniXNU/UniXNU-sheng/tree/358df514adf25918951b6391954964776d215315/scripts/fp)。[本项目引入的 Swift 源码和许可](../../tools/acer-sfa14-11/fingerprint/sheng)包含原版窗口、通信、管理工具和启动配置。上游的开关控制 sudo，宏碁版接到已有的锁屏解锁功能，不改 sudo。工具仍按上游最多显示和管理 5 枚指纹，读头有 10 个物理槽位。
 
-1. 用密码进入当前账户，在“应用程序”打开“宏碁指纹”。点“开始录入”，按系统提示授权。反复轻触键盘右上方的电源键，每次抬起并换一点角度。读头完成 8 次采样和最后 1 次合并采样后，再用同一根手指验证。窗口只显示进度和结果。
-2. “测试指纹”可单独检查匹配。录入和匹配由传感器执行。管理工具保存本机账户 UUID、随机标签和验证状态，不保存密码、指纹图像或模板。当前限一个账户、一枚指纹。删除前先恢复原锁屏，删除只操作与本地随机标签匹配的槽位。
-3. 验证通过后可选“开启指纹解锁”。按 ⌃⌘Q 锁屏，唤出解锁窗口后轻触电源键。插件只在已登录且锁定的对应账户中要求读头做一次新匹配。预期等待约 6 秒，识别失败交回系统密码分支。启用期间可能看到传统密码窗口。首登、钥匙串和 sudo 不变。
-4. 在应用里点“恢复原锁屏”可停用插件并还原原规则。桌面不可用时，通过已授权的管理员终端执行 `sudo /Library/PrivilegedHelperTools/org.sfa14.fingerprint restore`。该操作不依赖指纹读头。恢复后指纹仍保留，可在窗口单独删除。
+1. 打开“宏碁指纹”，点“刷新”读取列表。原有第一枚指纹可直接用。要添加时点“录入指纹”，反复轻触电源键并抬起，完成 9 次采样后再轻触一次确认。可选择列表中的指纹重命名或删除。
+2. 勾选“启用指纹解锁”，点“锁定屏幕”或按 ⌃⌘Q，唤出解锁界面后轻触电源键。预期未识别或等待约 6 秒后交回系统密码分支。启用期间可能显示传统密码窗口。首登和钥匙串不变。
+3. 取消勾选可恢复原锁屏，保留指纹。桌面不可用时，可从已授权的管理员终端执行 `sudo /Library/PrivilegedHelperTools/org.sfa14.fingerprint restore`。删除最后一枚有效指纹前会先停用解锁。
 
-从仓库根目录执行 `tools/acer-sfa14-11/fingerprint/build.sh "$out"`，其中 `out` 指向一个空目录。核对产物后只在目标宏碁上运行目录内的 `sudo ./install.sh`。目标机原有第三方锁屏规则不自动覆盖。尚未验证的项目包括正确与错误手指的实际表现、锁屏宿主能否加载插件、密码回退、睡醒后识别及删除和恢复。
+**权限和存储。** 启动服务通过本地套接字核验内核提供的账户 UID，只接受原管理工具的六种固定动作。与上游相同，服务信任该账户的进程，录入和删除也不逐次要求管理员密码。管理工具记录显示名称，读头适配层校验已登录账户和模板标签。模板留在传感器，不保存密码、指纹图像或模板副本。USB 通信未提供可验证的传感器身份，不具备 Apple 触控 ID 的安全保障，仅供测试机体验。
+
+**构建和更新。** 在仓库根目录运行 `tools/acer-sfa14-11/fingerprint/build.sh "$out"`，其中 `out` 指向空目录。核对产物后在目标宏碁的所有者账户登录期间运行产物目录中的 `sudo ./install.sh`。已启用时安装器核对并保留在用的锁屏插件。首枚本地绑定、原锁屏备份和开关均保留。上游许可随应用置于 `Contents/Resources/UniXNU-LICENSE`。
 
 ## 其他可追踪的仓库
 

@@ -26,11 +26,19 @@ for item in "$app" "$plugin"; do
 </dict></plist>
 PLIST
 done
-xcrun clang "${flags[@]}" -fobjc-arc App.m -framework Cocoa -o "$app/Contents/MacOS/Manager"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$app/Contents/Resources"
+cp sheng/LICENSE "$app/Contents/Resources/UniXNU-LICENSE"
+cp sheng/org.sfa14.fingerprint.plist "$out/"
+cp sheng/XiaomiFingerprint.swift "$tmp/main.swift"
+xcrun swiftc -target arm64-apple-macos14 -O sheng/FingerprintIPC.swift "$tmp/main.swift" -o "$app/Contents/MacOS/Manager"
+cp sheng/FingerprintManager.swift "$tmp/main.swift"
+xcrun swiftc -target arm64-apple-macos14 -O sheng/FingerprintIPC.swift "$tmp/main.swift" -o "$out/org.sfa14.fingerprint.service"
 xcrun clang "${flags[@]}" -bundle Authorization.c -framework Security -o "$plugin/Contents/MacOS/AcerFingerprint"
 xcrun clang "${flags[@]}" -fobjc-arc Reader.c Manage.m Policy.m -framework Foundation -framework IOKit \
     -framework CoreFoundation -o "$out/org.sfa14.fingerprint"
-for item in "$app" "$plugin" "$out/org.sfa14.fingerprint"; do
+for item in "$app" "$plugin" "$out/org.sfa14.fingerprint" "$out/org.sfa14.fingerprint.service"; do
     codesign --force -s - "$item"
     codesign --verify --strict "$item"
 done

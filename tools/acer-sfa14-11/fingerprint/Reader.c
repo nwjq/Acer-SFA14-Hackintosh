@@ -198,17 +198,38 @@ done:
     return result;
 }
 
-int readerMatch(const char tag[tagSize], unsigned waitSeconds) {
+static unsigned present(const Reader *r, const Tags tags) {
+    unsigned mask=0;
+    for (unsigned i=0;i<fingers;i++)
+        if (tags[i][0] && find(r,tags[i])>=0) mask |= 1U<<i;
+    return mask;
+}
+
+int readerList(const Tags tags, unsigned *mask) {
+    Reader r={0};
+    bool ok=initialize(&r);
+    if (ok) *mask=present(&r,tags);
+    disconnect(&r);
+    return ok ? OK : DEVICE;
+}
+
+int readerMatch(const Tags tags, unsigned waitSeconds) {
     Reader r={0};
     int result=DEVICE, token=waitSeconds>6 ? cancelToken() : -1;
     uint64_t deadline=now()+waitSeconds*1000000000ULL;
     if (!initialize(&r)) goto done;
-    if (find(&r,tag)<0) { result=MISSING; goto done; }
+    unsigned mask=present(&r,tags);
+    if (!mask) { result=MISSING; goto done; }
     result=capture(&r,2,deadline,token);
     if (result==OK) {
         uint8_t answer[42];
         if (!command(&r,0x22,0,answer,sizeof(answer))) result=DEVICE;
-        else if (answer[0] || answer[1]!=0xff || memcmp(answer+2,tag,tagSize)) result=REJECT;
+        else {
+            result=REJECT;
+            for (unsigned i=0;i<fingers;i++)
+                if ((mask & (1U<<i)) && !answer[0] && answer[1]==0xff &&
+                    !memcmp(answer+2,tags[i],tagSize)) result=OK;
+        }
     }
     if (!command(&r,7,2,NULL,0)) result=DEVICE;
     if (now()>=deadline) result=TIMEOUT;
