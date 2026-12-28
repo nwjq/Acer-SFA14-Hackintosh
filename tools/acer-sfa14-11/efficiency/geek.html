@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Geekbench 7 · 宏碁 SFA14-11 能效对照</title>
+<style>
+:root{font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#142e39;background:#f2f5f5;font-variant-numeric:tabular-nums;--sea:#007965;--muted:#536a76;--line:#dce5e6}
+body{max-width:1210px;margin:0 auto;padding:32px 4vw}
+h1,h2,p{margin:0} h1{font-size:clamp(26px,3vw,36px);margin:5px 0} h2{font-size:19px}
+small,p{color:var(--muted);font-size:13px}
+header b{color:var(--sea);font:bold 12px ui-monospace,monospace;letter-spacing:1px}
+main,section{margin:20px 0}
+header,.row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+article,section{padding:18px 24px;background:white;border:1px solid var(--line);border-radius:12px;margin:14px 0}
+button,select{padding:6px 14px;cursor:pointer;border:1px solid #bbcdd1;border-radius:6px;background:white;color:inherit;font:inherit;font-size:13px}
+.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;margin-top:8px;white-space:nowrap}
+td,th{padding:7px 10px;text-align:right} th{color:var(--muted);font-size:12px;font-weight:500}
+td{border-top:1px solid #e4ebec}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+td:last-child,th:last-child{padding-right:0}
+.val{display:flex;align-items:center;justify-content:flex-end;gap:9px}
+.val i{display:block;width:clamp(35px,8vw,118px);height:8px;background:#edf1f2;border-radius:2px;overflow:hidden}
+.val em{display:block;height:100%;background:#4871b6;border-radius:2px}
+.val span{min-width:50px}
+td:nth-child(3) em{background:#c16b31}td:nth-child(4) em{background:var(--sea)}
+td:nth-child(4){font-weight:600;color:var(--sea)}
+.best{background:#eef8f5;color:#006652;padding:3px 8px;border-radius:5px;font-size:13px}
+#details{font-size:14px}#details td:first-child{min-width:140px}
+#details td{color:inherit;font-weight:400}
+footer{padding:12px 0;border-top:1px solid #cddadb}footer p{margin:5px 0}
+@media(max-width:700px){
+ body{padding:16px 12px}article,section{padding:12px}header button{display:none}
+ td,th{padding:6px;font-size:12px}#details small{display:block;font-size:11px;text-indent:-1em}.val i{display:none}.val span{min-width:42px}
+}
+@page{size:A4 landscape;margin:8mm}
+@media print{
+ :root{background:white;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+ body{padding:0;zoom:.91} section,button{display:none}article{padding:10px 18px;margin:8px 0}
+ main{margin:8px 0}h1{font-size:25px}h2{font-size:16px}td,th{padding:4px 8px}
+ table{margin-top:3px}footer{padding:4px 0}footer p{font-size:12px}
+}
+</style>
+<header><div><b>ACER SFA14-11　 /　 SNAPDRAGON X ELITE</b>
+<h1>Geekbench 7 综合负载能效对照</h1>
+<p>蓝色看得分，橙色看整机功耗，绿色看每瓦得分。各组分别比较，横条以组内最大值为满刻度。</p>
+</div><button onclick="window.print()">打印概览</button></header>
+<main></main>
+<section>
+<div class="row"><h2>分项功耗</h2><div><select id="part" aria-label="测试组"></select>
+<select id="unit" aria-label="指标">
+<option value="watts">整机平均功耗 · W</option>
+<option value="joules">阶段能量 · J</option>
+<option value="seconds">计量时长 · s</option>
+<option value="peak_c">最高温度 · °C</option>
+</select></div></div>
+<p>按命令行输出的项目起点划分，含到下一项开始前的等待。项目附原文，命令行只给出整组分数。</p>
+<div class="scroll"><table id="details"></table></div>
+</section>
+<footer>
+<p>Geekbench 7.1.2　·　CPU 使用单核及多核套件，GPU 使用 Metal。每瓦得分为该组得分除以该阶段整机平均功耗。相对变化以自动调频为基准。相近档位的差距可能来自运行波动。</p>
+<p>功耗来自固件每秒记录，包含后台负载和项目间等待，排除启动和上传。能量只表示本次运行的消耗，测试用时与工作量可能变化。手动 CPU 档三簇同频，驱动保持内存带宽请求。测 GPU 时 CPU 保持自动。</p>
+</footer>
+<script>
+const rows=/*RESULTS*/[];
+const label={'Single-Core':'CPU 单核','Multi-Core':'CPU 多核','GPU':'GPU Metal'};
+const titles={
+ 'File Compression':'文件压缩',Navigation:'导航','HTML5 Browser':'网页浏览','PDF Viewer':'PDF 阅读',
+ 'Photo Library':'照片图库',Clang:'代码编译','Text Processing':'文本处理','Asset Compression':'资源压缩',
+ HDR:'高动态范围成像','Photo Editor':'照片编辑','Ray Tracer':'光线追踪',
+ 'Structure from Motion':'多视图三维重建','Game Physics':'游戏物理',
+ 'Video Encoder':'视频编码','Audio Encoder':'音频编码','Video Player':'视频播放',
+ 'Background Blur':'背景虚化','Face Tracking':'人脸跟踪','Super Resolution':'超分辨率',
+ 'Horizon Detection':'地平线检测','Photo Filter':'照片滤镜','Video Filter':'视频滤镜',
+ RAW:'原始图像处理','Feature Matching':'特征匹配','Path Tracer':'路径追踪',
+ 'Particle Physics':'粒子物理','Fluid Simulation':'流体模拟'
+};
+const $=s=>document.querySelector(s);
+const freq=r=>r.target_mhz?r.target_mhz+' MHz':'自动';
+const parts=Object.keys(label).filter(k=>rows.some(r=>r.phase===k));
+const group=p=>rows.filter(r=>r.phase===p&&!r.task).sort((a,b)=>a.target_mhz-b.target_mhz);
+const cell=(node,value,kind='td')=>{
+ const td=document.createElement(kind);td.textContent=value;node.append(td);return td;
+};
+function header(table,words){
+ const tr=table.insertRow();words.forEach(t=>cell(tr,t,'th'));
+}
+function bar(tr,rs,r,key,places){
+ const val=cell(tr,'');val.innerHTML='<div class="val"><i><em></em></i><span></span></div>';
+ val.querySelector('span').textContent=r[key].toFixed(places);
+ val.querySelector('em').style.width=100*r[key]/Math.max(...rs.map(x=>x[key]))+'%';
+}
+function percent(n){
+ return (n>0?'+':'')+n.toFixed(1)+'%';
+}
+for(const p of parts){
+ const rs=group(p),best=rs.reduce((a,b)=>a.points_per_watt>b.points_per_watt?a:b);
+ const auto=rs.find(r=>!r.target_mhz);
+ const article=document.createElement('article');
+ article.innerHTML='<div class="row"><h2></h2><div class="best"></div></div><div class="scroll"><table></table></div>';
+ article.querySelector('h2').textContent=label[p]+'　·　'+rows.filter(r=>r.run===rs[0].run&&r.phase===p&&r.task).length+' 项';
+ article.querySelector('.best').textContent='本组每瓦得分最高　'+freq(best);
+ const table=article.querySelector('table');
+ header(table,['档位','Geekbench 得分','整机 W','分 / W','能效变化','计量 s','能量 Wh','片上最高 °C']);
+ for(const r of rs){
+  const tr=table.insertRow();cell(tr,freq(r));
+  bar(tr,rs,r,'score',0);bar(tr,rs,r,'watts',2);bar(tr,rs,r,'points_per_watt',1);
+  cell(tr,auto&&r!==auto?percent(100*(r.points_per_watt/auto.points_per_watt-1)):'—');
+  cell(tr,r.seconds.toFixed(1));cell(tr,(r.joules/3600).toFixed(3));cell(tr,r.peak_c.toFixed(1));
+ }
+ $('main').append(article);
+ $('#part').add(new Option(label[p],p));
+}
+function draw(){
+ const p=$('#part').value,key=$('#unit').value,table=$('#details'),rs=group(p);
+ table.replaceChildren();
+ header(table,['测试项目',...rs.map(freq)]);
+ const tasks=rows.filter(r=>r.run===rs[0].run&&r.phase===p&&r.task);
+ for(const task of tasks){
+  const tr=table.insertRow(),td=cell(tr,titles[task.task]||task.task);
+  if(titles[task.task]){
+   const sub=document.createElement('small');sub.textContent='　'+task.task;td.append(sub);
+  }
+  for(const cfg of rs){
+   const r=rows.find(s=>s.run===cfg.run&&s.task===task.task&&s.phase===p);
+   cell(tr,r?r[key].toFixed(key==='watts'?2:1):'—');
+  }
+ }
+}
+$('#unit').onchange=$('#part').onchange=draw;
+draw();
+</script>
+</html>
