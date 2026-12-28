@@ -181,7 +181,7 @@ static void testDisplayPower() {
     s.step = S::Status;
     receive(S::kDone, {0, 0, 0x2b, 0x20, 0xe1, 0x84, 3, 0x53, 2});
     s.step = S::Idle;
-    assert(!acer_dp::displaySupply(s) && !command(false, false));
+    assert(acer_dp::receivingPD(s) && !command(false, false));
     s.canReadPdos = false;
     assert(!command(true, false));
     s.canReadPdos = true;
@@ -195,26 +195,30 @@ static void testDisplayPower() {
     s.sent(target);
     receive(S::kDone, {0x2c, 0x91, 0xe1, 6, 0x2c, 0xd1, 2, 0,
                        0x2c, 0xc1, 3, 0, 4, 0xb1, 4, 0});
-    assert(acer_dp::displaySupply(s));
-    for (auto &pdo : s.sourcePdos) {
-        pdo ^= 1;
-        assert(!acer_dp::displaySupply(s));
-        pdo ^= 1;
-    }
     assert(command(true, false) == S::kCommandAck);
     s.sent(target);
     receive(S::kAck, {});
+    for (auto rdo : {0x43041104u, 0x530384e1u, 0x230320c8u}) {
+        s.conn[0].request = rdo;
+        assert(command(true, false) == 0x2810009);
+        assert(command(false, true) == 0x2810009);
+    }
+    s.sourcePdos[0] ^= 1;
+    assert(command(true, false) == 0x2810009);
+    s.sourcePdos[0] &= ~(1u << 25);
     assert(!command(true, false));
+    uint8_t edid[128] = {};
+    assert(!acer_dp::arcIdentity(edid, 128));
+    edid[8]=0x4a; edid[9]=0x8b; edid[10]=0x46; edid[11]=0x7f;
+    assert(acer_dp::arcIdentity(edid, 128) && !acer_dp::arcIdentity(edid, 16));
     auto &p = s.conn[0];
     p.power = 0x13;
-    assert(!command(false, true) && !acer_dp::displaySupply(s));
+    assert(!command(false, true) && !acer_dp::receivingPD(s));
     p.power = 3;
     p.partnerType = 2;
     assert(!command(false, true));
     p.partnerType = 1;
-    p.request ^= 1;
-    assert(!command(false, true) && !acer_dp::displaySupply(s));
-    p.request ^= 1;
+    assert(!command(false, false));
     assert(command(false, true) == 0x2810009 && target == S::SetHost);
     s.sent(target);
     receive(S::kDone | S::kFailure, {});
@@ -227,7 +231,7 @@ static void testDisplayPower() {
     s.sent(target);
     receive(S::kDone | 2, {0, 0, 0, 0});
     assert(!s.requestedHost && !s.queriedPdos && !s.sourcePdos[0]);
-    assert(!acer_dp::displaySupply(s));
+    assert(!acer_dp::receivingPD(s));
 }
 
 int main() {

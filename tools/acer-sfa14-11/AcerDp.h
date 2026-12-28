@@ -5,28 +5,45 @@
 
 namespace acer_dp {
 static constexpr char kAcerDisplayFw[] = "/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/display";
-// Arc Display, RTK 7f46. The boot PMIC can read the partner's source PDOs.
-// A 45 W request alone does not identify a monitor.
-static inline bool displayContract(const x1e_batt::UcsiSession &s) {
-    const auto &p = s.conn[0];
-    return s.numConn && p.connected && p.power == 3 && p.request == 0x530384e1u;
+// PD contracts can change while the same monitor remains attached.
+// The RDO, advertised voltages and currents are not display identifiers.
+static inline bool receivingPD(const x1e_batt::UcsiSession &s) {
+    return s.numConn && s.conn[0].connected && s.conn[0].power == 3;
 }
-static inline bool displaySupply(const x1e_batt::UcsiSession &s) {
-    const auto *p = s.sourcePdos;
-    return displayContract(s) && p[0] == 0x06e1912cu && p[1] == 0x0002d12cu &&
-           p[2] == 0x0003c12cu && p[3] == 0x0004b104u;
+
+static inline bool arcIdentity(const uint8_t *edid, unsigned length) {
+    return length >= 128 && edid[8] == 0x4a && edid[9] == 0x8b && edid[10] == 0x46 && edid[11] == 0x7f;
 }
+
 static inline x1e_batt::UcsiSession::PortCommand portCommand(const x1e_batt::UcsiSession &s,
                                                             bool boot, bool displayFirmware) {
     using Session = x1e_batt::UcsiSession;
-    if (!displayContract(s)) return Session::None;
-    if (boot) return Session::ReadSource;
-    // After the ADSP restart the display can be the data host as well as the
-    // power source. Reclaim only the data role, once for this attachment.
-    if (displayFirmware && s.conn[0].partnerFlags == 1 && s.conn[0].partnerType == 1)
+    if (!receivingPD(s) || s.conn[0].partnerFlags != 1 || s.conn[0].partnerType != 1)
+        return Session::None;
+    // When the screen is initially the USB host there is no EDID yet. Only
+    // probe data role for a fixed supply with USB comms and dual-role data,
+    // without dual-role power. Never request power swaps.
+    if (boot) {
+        if (!s.queriedPdos) return Session::ReadSource;
+        if ((s.sourcePdos[0] & 0xe6000000u) != 0x06000000u) return Session::None;
         return Session::RequestHost;
-    return Session::None;
+    }
+    return displayFirmware ? Session::RequestHost : Session::None;
 }
+
+#ifdef KERNEL
+static inline bool arcConnected(const x1e_typec_dp::DpConnectors &ports) {
+    using namespace x1e_typec_dp;
+    auto *st = __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool match = st->portIndex == 0 && ports.candidate() == 0 &&
+        st->generation == ports.changes() && desktopPort(ports.info(0)) &&
+        arcIdentity(st->edid, st->edidLen);
+    IOLockUnlock(st->lock);
+    return match;
+}
+#endif
 
 constexpr uint32_t cursorSpace = (1600u << 16) | 2560u;
 

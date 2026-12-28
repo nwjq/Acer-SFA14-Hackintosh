@@ -20,7 +20,7 @@ wait_for() {
 # A matched second OEM pair is optional. Only probe a live first connector
 # while the boot ADSP still owns UCSI. Full firmware cannot read source PDOs.
 display_survey() {
-    local dir=/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/display i state
+    local dir=/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/display i state edid
     [[ -d "$dir" && " $(sysctl -n kern.bootargs) " != *" adsp-fw="* ]] || return 1
     [[ "$(sysctl -n debug.x1e_typec_pan 2>/dev/null)" == 3 ]] || return 1
     (cd "$dir" && shasum -a 256 -c - >/dev/null <<'SUMS'
@@ -35,21 +35,26 @@ SUMS
         sleep .25
     done
     [[ "$state" == *"p0(v=1,o="?",m="[12]","* ]] || return 1
-    # Start UCSI before the GLINK handoff to identify the power supply.
+    # Start UCSI and wait for DP to reveal the display identity.
     sysctl -w debug.x1e_typec_pan=3 >/dev/null || return 1
     for i in {1..48}; do
         state=$(sysctl -n debug.x1e_typec_status 2>/dev/null) || return 1
         if [[ "$state" == *"ucsi(st=10,"*" displayPD=1 "* ]]; then
-            sleep 1
-            sysctl -w debug.x1e_adsp_pas=3 || return 1
-            echo "Selected display ADSP pair for connector 1"
-            return 0
+            edid=$(sysctl -n debug.x1e_dp0_edid 2>/dev/null) || edid=
+            if [[ "$edid" == 00ffffffffffff004a8b467f* ]]; then
+                # A contract change can briefly make UCSI busy between the
+                # status read and the guarded survey. Recheck before retrying.
+                if sysctl -w debug.x1e_adsp_pas=3; then
+                    echo "Selected display ADSP pair for Arc Display on connector 1"
+                    return 0
+                fi
+                [[ "$(pas)" == "st=0 run=0 "* ]] || return 1
+            elif [[ -n "$edid" && "$state" == *"p0(v=1,o="?",m=2,"* ]]; then
+                return 1
+            fi
         fi
         [[ "$state" != *"ucsi(st=11,"* ]] || return 1
-        # Allow the initial Type-C current announcement to become a PD
-        # contract, but avoid a long delay for a different device.
-        if (( i >= 12 )) && [[ "$state" == *"ucsi(st=10,"* &&
-            "$state" != *"c1[1:"*"pw=03/530384e1]"* ]]; then
+        if (( i >= 12 )) && [[ "$state" == *"ucsi(st=10,"*" displayPD=0 "* ]]; then
             return 1
         fi
         sleep .25

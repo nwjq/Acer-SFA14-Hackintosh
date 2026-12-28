@@ -354,9 +354,9 @@
 +            return EBUSY;
 +        IOLockLock(gX1EBattLock);
 +        auto *pan = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE);
-+        const bool allowed = pan && pan->ucsi.step == x1e_batt::UcsiSession::Idle && acer_dp::displaySupply(pan->ucsi);
++        const bool allowed = pan && pan->ucsi.step == x1e_batt::UcsiSession::Idle && acer_dp::receivingPD(pan->ucsi);
 +        IOLockUnlock(gX1EBattLock);
-+        if (!allowed) return ENODEV;
++        if (!allowed || !acer_dp::arcConnected(gX1EDpConnectors)) return ENODEV;
 +    }
      x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
 -    int rc = x1e_adsp_pas::triggerMode(val);
@@ -370,7 +370,7 @@
      }
 +    const size_t used = strlen(out);
 +    snprintf(out + used, sizeof(out) - used, " displayPD=%d hdmiHPD=%d",
-+             tp && acer_dp::displaySupply(tp->ucsi), gX1EDpConnectors.hpd());
++             tp && acer_dp::receivingPD(tp->ucsi), gX1EDpConnectors.hpd());
      return SYSCTL_OUT(req, out, strlen(out) + 1u);
  }
  SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_typec_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
