@@ -143,8 +143,8 @@ def run(args):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('cli', type=Path)
-    p.add_argument('--allow-upload', action='store_true', required=True,
-                   help='allow Geekbench Browser to receive system details and results')
+    # Older launch scripts passed this flag. Geekbench handles uploads itself.
+    p.add_argument('--allow-upload', action='store_true', help=argparse.SUPPRESS)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--cpu', type=int, choices=CPU, nargs=2, metavar=('SINGLE_KHZ','MULTI_KHZ'))
     mode.add_argument('--gpu', type=int, choices=GPU, metavar='MHZ')

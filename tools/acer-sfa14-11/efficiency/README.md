@@ -45,7 +45,7 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_core_span debug.x1e_gpu_opp_lock
 
 先用前面的固定计算量测出高效区，再用 Geekbench 7.1.2 对比少数候选档和正常调度。此处每个设置跑一次完整套件，CPU 按单核和多核分段，GPU 使用 Metal。需要宏碁开发系统、已安装的 Geekbench 7 和 Python 3，工具不包含 Geekbench。
 
-**免费版需要联网并会向 Geekbench Browser 上传系统信息及成绩，成绩可能公开。** 下面的 `--allow-upload` 表示允许这次运行上传。仅保留项目标记、成绩和功耗数据，不记录系统详情或成绩认领链接。采集进程通过 sudo 读固件功耗计，跑分程序以原登录用户身份启动。
+免费版联网后自动向 Geekbench Browser 上传系统信息和成绩，成绩可能公开。采集脚本仅保留项目标记、成绩和功耗数据，不记录系统详情或成绩认领链接。采集进程通过 sudo 读固件功耗计，跑分程序以原登录用户身份启动。
 
 ```sh
 cli="/Applications/Geekbench 7.app/Contents/Resources/geekbench7"
@@ -53,7 +53,7 @@ out=$(mktemp -d)
 profile_geekbench() {
     local name=$1
     shift
-    sudo python3 -Bu geekbench.py --allow-upload "$cli" "$@" > "$out/$name.csv" 2> "$out/$name.log"
+    sudo python3 -Bu geekbench.py "$cli" "$@" > "$out/$name.csv" 2> "$out/$name.log"
 }
 profile_geekbench cpu-auto
 profile_geekbench gpu-auto --gpu 0
