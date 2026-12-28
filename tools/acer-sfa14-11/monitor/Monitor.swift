@@ -93,6 +93,10 @@ final class Monitor: ObservableObject {
     @Published var curve: Curve?
     @Published var recording: Date?
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
+    @Published var showGPU = false
+    @Published var draft: Int32 = 0
+    @Published var sending: Int32?
+    private(set) var gpu = AcerGPU(requested: -1, applied: -1, startup: -1)
     @Published var showMore: Bool { didSet { store.set(showMore, forKey: "more") } }
 
     var pinChanged: (() -> Void)?
@@ -114,6 +118,12 @@ final class Monitor: ObservableObject {
         blank.connected = -1
         blank.swapped = UInt64.max
         reading = preview ?? blank
+        if preview != nil {
+            gpu = AcerGPU(requested: acerGPUDaily(), applied: acerGPUDaily(), startup: acerGPUDaily())
+        } else {
+            gpu = acerGPURead()
+        }
+        draft = max(0, gpu.requested)
         self.samples = samples
         pinned = store.bool(forKey: "pinned")
         showMore = store.bool(forKey: "more")
@@ -143,6 +153,10 @@ final class Monitor: ObservableObject {
             if item.work >= 0 {
                 self.samples.removeAll { $0.date < item.time - Self.history }
                 self.samples.append(PointInTime(date: item.time, work: item.work, watts: item.systemWatts, mode: item.mode))
+            }
+            if self.visible {
+                self.gpu = acerGPURead()
+                if self.sending == self.gpu.requested { self.sending = nil }
             }
             self.reading = item
             if self.recording != nil { self.rows.append(Self.row(item)) }
@@ -187,6 +201,30 @@ final class Monitor: ObservableObject {
         } else {
             say("切换失败（\(status)），请检查当前驱动")
         }
+    }
+
+    func setGPU(_ value: Int32, live: Bool, startup: Bool) {
+        let error = acerGPUSet(value, live ? 1 : 0, startup ? 1 : 0)
+        guard error == 0 else {
+            say("GPU 设置失败（\(error)），请检查调节服务和管理员权限")
+            return
+        }
+        gpu = acerGPURead()
+        draft = value
+        if startup {
+            guard gpu.startup == value else { say("无法核对开机曲线"); return }
+            say(value == 0 ? "开机使用原厂曲线" : "已保存开机曲线")
+        }
+        if live && gpu.requested != value {
+            sending = value
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, self.sending == value else { return }
+                self.sending = nil
+                self.gpu = acerGPURead()
+                if self.gpu.requested != value { self.say("驱动未收到请求，请检查 GPU 调节服务") }
+            }
+        }
+        update()
     }
 
     func batterySettings() {

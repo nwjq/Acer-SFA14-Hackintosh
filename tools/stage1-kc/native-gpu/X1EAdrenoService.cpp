@@ -7,7 +7,7 @@
 #include "X1EAdrenoService.h"
 #include "X1EAdrenoCp.h"
 #include "X1EAdrenoGmu.h"
-#if X1E_GPU_UV_TEST
+#if X1E_GPU_UV_TEST || ACER_GPU_UV_PRESET
 #include "X1EGpuDcvsPolicy.h"
 #endif
 #include "X1EAdrenoPreempt.h"
@@ -2154,7 +2154,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_oc_max_opp,
                   x1eGpuOcMaxOppSysctl, "I",
                   "X1E Route 2: optional GPU OC ceiling OPP (0=fuse-safe, 11..cmdDbMaxOpp)");
 
-#if X1E_GPU_UV_TEST
+#if X1E_GPU_UV_TEST || ACER_GPU_UV_PRESET
 static int x1eGpuUvSysctl(struct sysctl_oid *oidp, void *arg, int curve, struct sysctl_req *req)
 {
     auto *slot = static_cast<int32_t *>(arg);
@@ -2176,16 +2176,18 @@ static int x1eGpuUvSysctl(struct sysctl_oid *oidp, void *arg, int curve, struct 
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_uv_curve, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   &gX1EGpuUvOpp, 1, x1eGpuUvSysctl, "I",
-                  "GX source indices for OPP 11..5 (hex digits, 0 retains stock), replaces single test");
+                  "GX source indices for OPP 11..5 (hex digits, 0 retains stock), applied on GMU wake");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_uv_curve_applied, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
                   &gX1EGpuUvApplied, 1, x1eGpuUvSysctl, "I",
                   "GX source indices in last acknowledged curve, excluding unchanged entries");
+#if X1E_GPU_UV_TEST
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_uv_opp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   &gX1EGpuUvOpp, 0, x1eGpuUvSysctl, "I",
                   "Lower GX by one table entry at one OPP on next GMU start (0 restores stock)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_uv_applied, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
                   &gX1EGpuUvApplied, 0, x1eGpuUvSysctl, "I",
                   "Modified OPP in the last acknowledged table (0 stock), not measured voltage");
+#endif
 #endif
 
 static int x1eGpuFuseInfoSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -2261,11 +2263,13 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_contig2m_alloc);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_oc_max_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_fuse_info);
-#if X1E_GPU_UV_TEST
-        sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_opp);
+#if X1E_GPU_UV_TEST || ACER_GPU_UV_PRESET
         sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_curve);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_curve_applied);
+#if X1E_GPU_UV_TEST
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_applied);
+#endif
 #endif
         gGpuSysctlsRegistered = true;
     }

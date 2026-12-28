@@ -84,7 +84,7 @@ uint32_t x1eGmuGetCmdDbMaxOpp();
 void     x1eGmuGetFuseInfo(X1EGpuFuseInfo *out);
 
 // P-2 & G-2: Runtime DCVS & Slumber tuning knobs (bound to debug.x1e_gpu_* sysctls)
-#if X1E_GPU_UV_TEST
+#if X1E_GPU_UV_TEST || ACER_GPU_UV_PRESET
 extern int32_t gX1EGpuUvOpp;
 extern int32_t gX1EGpuUvApplied;
 #endif

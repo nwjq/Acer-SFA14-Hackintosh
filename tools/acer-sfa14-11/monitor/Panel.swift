@@ -280,7 +280,16 @@ struct Panel: View {
             }.help("每簇 4 核：占用、区间平均频率和簇内最高温度")
             VStack(spacing: 5) {
                 line("CPU 占用", pct(r.cpu, 1))
-                line("GPU", r.asleep > 0 ? "休眠" : "\(pct(r.gpu, 1)) · \(formatted(Double(r.megahertz), 0)) MHz · \(formatted(r.gpuTemp, 0))°")
+                Button {
+                    if !model.showGPU { model.draft = max(0, model.gpu.requested) }
+                    model.showGPU.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        line("GPU", r.asleep > 0 ? "休眠" : "\(pct(r.gpu, 1)) · \(formatted(Double(r.megahertz), 0)) MHz · \(formatted(r.gpuTemp, 0))°")
+                        Text("调节").font(small).foregroundStyle(teal)
+                        icon(model.showGPU ? "chevron.up" : "chevron.down", teal, 9)
+                    }.contentShape(Rectangle())
+                }
                 if r.videoFault != 0 {
                     line("视频引擎", "异常", amber)
                 } else {
@@ -288,6 +297,119 @@ struct Panel: View {
                          : "硬解 \(videoRate(r.decodeRate))" + (r.encodeRate > 0 ? " · 硬编 \(videoRate(r.encodeRate))" : ""),
                          r.decodeRate > 0 || r.encodeRate > 0 ? teal : soft)
                 }
+            }
+            if model.showGPU { gpuControls.id("gpu") }
+        }
+    }
+
+    private func profile(_ value: Int32) -> String {
+        switch value {
+        case -1: return "不可用"
+        case 0: return "原厂"
+        case 0xa987654: return "轻降"
+        case acerGPUDaily(): return "日常"
+        default: return "自定义"
+        }
+    }
+
+    private func source(_ curve: Int32, _ target: Int) -> Int {
+        let vote = (Int(curve) >> (4 * (target - 5))) & 15
+        return vote == 0 ? target : vote
+    }
+
+    private func level(_ curve: Int32, _ target: Int) -> String {
+        guard curve >= 0 else { return "—" }
+        let delta = target - source(curve, target)
+        return delta == 0 ? "原厂" : "−\(delta) 档"
+    }
+
+    private func step(_ target: Int, _ change: Int) -> some View {
+        let next = source(model.draft, target) + change
+        let allowed = (4...target).contains(next)
+        return Button {
+            let shift = 4 * (target - 5)
+            let digit = next == target ? 0 : next
+            model.draft = (model.draft & ~(15 << shift)) | (Int32(digit) << shift)
+        } label: {
+            icon(change < 0 ? "minus" : "plus", allowed ? .white : faint, 10)
+                .frame(width: 25, height: 22).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        }.disabled(!allowed)
+        .accessibilityLabel("\(gpuMHz[target - 5]) MHz " + (change < 0 ? "降低一档" : "提高一档"))
+    }
+
+    private var gpuMHz: [Int] { [744, 800, 925, 1000, 1100, 1175, 1250] }
+
+    private func gpuRow(_ target: Int) -> some View {
+        let mhz = gpuMHz[target - 5]
+        let active = Int(model.reading.megahertz) == mhz && model.reading.asleep == 0
+        let state = model.gpu
+        let requested = model.sending ?? state.requested
+        return HStack(spacing: 0) {
+            Text("\(mhz)").foregroundStyle(active ? mint : .white).frame(width: 44, alignment: .leading)
+            Text(level(state.applied, target)).foregroundStyle(teal).frame(width: 56)
+            Text(level(requested, target)).foregroundStyle(soft).frame(width: 54)
+            Text(level(state.startup, target)).foregroundStyle(soft).frame(width: 54)
+            Spacer()
+            step(target, -1)
+            Text(level(model.draft, target)).frame(width: 54)
+            step(target, 1)
+        }.font(small)
+    }
+
+    private func gpuButton(_ label: String, _ color: Color, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label).font(small).frame(maxWidth: .infinity).frame(height: 27)
+                .foregroundStyle(color).background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }.disabled(!enabled).opacity(enabled ? 1 : 0.42)
+    }
+
+    private var gpuControls: some View {
+        let state = model.gpu
+        let ready = state.requested >= 0 && state.applied >= 0 && state.startup >= 0
+        let valid = acerGPUValid(model.draft) != 0
+        let pending = model.sending != nil || state.requested != state.applied
+        return VStack(alignment: .leading, spacing: 7) {
+            Divider()
+            HStack {
+                title("slider.horizontal.3", "GPU 供电", teal)
+                Spacer()
+                if ready {
+                    Tag(model.sending != nil ? "发送中" : pending ? "等待 GPU 唤醒" : "已确认 · " + profile(state.applied), pending ? amber : mint)
+                }
+            }
+            if ready {
+                HStack {
+                    Choice(items: [(Int32(0), "原厂"), (0xa987654, "轻降"), (acerGPUDaily(), "日常")],
+                           selected: model.draft) { model.draft = $0 }
+                    Spacer()
+                    Button("载入开机值") { model.draft = state.startup }.foregroundStyle(teal)
+                }.font(small)
+                HStack(spacing: 0) {
+                    Text("MHz").frame(width: 44, alignment: .leading)
+                    Text("生效").frame(width: 56)
+                    Text("请求").frame(width: 54)
+                    Text("开机").frame(width: 54)
+                    Spacer()
+                    Text("编辑").frame(width: 104)
+                }.font(small).foregroundStyle(faint)
+                ForEach(5...11, id: \.self) { gpuRow($0) }
+                Text(valid ? "相对原厂降低供电档位，保留自动调频。过低可能引发 GPU 复位。" : "频率越高，供电档位不能越低。请调整相邻档。")
+                    .font(small).foregroundStyle(valid ? soft : amber).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    gpuButton("本次应用", teal, enabled: valid && model.sending == nil && (pending || state.requested != model.draft)) {
+                        model.setGPU(model.draft, live: true, startup: false)
+                    }
+                    gpuButton("保存到开机", mint, enabled: valid && state.startup != model.draft && model.sending == nil) {
+                        model.setGPU(model.draft, live: false, startup: true)
+                    }
+                    gpuButton("全部恢复原厂", amber, enabled: model.sending == nil) {
+                        model.setGPU(0, live: true, startup: true)
+                    }.help("立即恢复 GPU 原表，同时清除开机降压")
+                }
+            } else {
+                Text(state.requested < 0 ? "当前驱动未开启 GPU 曲线调节。" : "请安装 GPU 调节服务。")
+                    .font(small).foregroundStyle(amber)
             }
         }
     }
@@ -471,6 +593,9 @@ struct Panel: View {
             if scrolls {
                 ScrollViewReader { place in
                     ScrollView(showsIndicators: false) { sections }
+                        .onChange(of: model.showGPU) { _, open in
+                            if open { DispatchQueue.main.async { withAnimation { place.scrollTo("gpu", anchor: .center) } } }
+                        }
                         .onChange(of: model.showMore) { _, open in
                             // Let the new rows take their size before moving to them.
                             if open { DispatchQueue.main.async { withAnimation { place.scrollTo("more", anchor: .bottom) } } }

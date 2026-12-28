@@ -43,6 +43,13 @@ SEG_SH="$WORK/segaddrs${KCONF_SUFFIX}.sh"
 SEG_JSON="$WORK/segaddrs${KCONF_SUFFIX}.json"
 
 if [[ "${X1E_POWER_LAB:-0}" == 1 ]]; then export X1E_KEXT_DEFINES="$X1E_KEXT_DEFINES -DX1E_POWER_LAB=1"; fi
+if [[ "${ACER_GPU_UV_PRESET:-0}" == 1 ]]; then
+  if [[ "${X1E_GPU_UV_TEST:-0}" == 1 ]]; then
+    echo "Select either ACER_GPU_UV_PRESET or X1E_GPU_UV_TEST" >&2
+    exit 1
+  fi
+  export X1E_KEXT_DEFINES="$X1E_KEXT_DEFINES -DACER_GPU_UV_PRESET=1"
+fi
 if [[ "${X1E_GPU_UV_TEST:-0}" == 1 ]]; then export X1E_KEXT_DEFINES="$X1E_KEXT_DEFINES -DX1E_GPU_UV_TEST=1"; fi
 if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
   [[ -s "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache" ]] || {

@@ -54,7 +54,7 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
         monitor.close = { [weak self] in self?.hide() }
         monitor.onRead = { [weak self] in self?.updateItem() }
         // The section below can fold, and the message or the display size can change.
-        changes = monitor.$showMore.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.fit() }
+        changes = monitor.$showMore.merge(with: monitor.$showGPU).dropFirst(2).receive(on: RunLoop.main).sink { [weak self] _ in self?.fit() }
         updateItem()
         monitor.run(visible: false)
         // The menu bar places a new item a moment after launch.
@@ -183,6 +183,7 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let model = Monitor(preview: r, samples: points)
         model.showMore = CommandLine.arguments.contains("--more")
+        model.showGPU = CommandLine.arguments.contains("--gpu")
         let image = ImageRenderer(content: Panel(model: model, scrolls: false))
         image.scale = 2
         guard let cg = image.cgImage else { exit(1) }

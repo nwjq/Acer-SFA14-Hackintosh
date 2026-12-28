@@ -1160,7 +1160,7 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
     if (!gGmu.hfiLock) gGmu.hfiLock = IOLockAlloc();
     if (!gGmu.gxLock) gGmu.gxLock = IOLockAlloc();
 
-#if X1E_GPU_UV_TEST
+#if X1E_GPU_UV_TEST || ACER_GPU_UV_PRESET
     // Every wake starts from the immutable native table, including rollback.
     alignas(4) auto trial = gGmu.cachedPerfMsg;
     // A single atomic choice prevents mixing a curve and a single-OPP trial.
@@ -1744,7 +1744,7 @@ static void gpuDcvsThread(void *, wait_result_t)
 
 } // namespace
 
-#if X1E_GPU_UV_TEST
+#if X1E_GPU_UV_TEST || ACER_GPU_UV_PRESET
 int32_t gX1EGpuUvOpp = 0;
 int32_t gX1EGpuUvApplied = 0;
 #endif

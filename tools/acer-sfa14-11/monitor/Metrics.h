@@ -31,3 +31,5 @@ typedef struct {
 // Negative scalar readings mean "unavailable", not a measured zero.
 AcerReading acerRead(AcerSampler *state, int readFan);
 int acerSelectMode(int mode);
+
+#include "GPU.h"
