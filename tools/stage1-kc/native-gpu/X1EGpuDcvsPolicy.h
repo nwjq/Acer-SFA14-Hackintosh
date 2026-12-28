@@ -10,8 +10,20 @@
 
 namespace x1e_dcvs {
 
+// Lab mode encodes a curve as seven source indices, one nibble per target
+// from OPP 5 (least significant) to 11. Zero leaves that entry unchanged.
+static inline bool validGxCurve(uint32_t curve, uint32_t maxOpp)
+{
+    if (curve >> 28) return false;
+    for (unsigned i = 5; i <= 11; ++i) {
+        unsigned src = (curve >> (4 * (i - 5))) & 15u;
+        if (src && (i > maxOpp || src >= i)) return false;
+    }
+    return true;
+}
+
 // Only the GX ARC level and its primary index move. Keep the GMXC vote
-// associated with this frequency, even when it differs from the previous OPP.
+// associated with this frequency, even when it differs from the source OPP.
 static inline uint32_t lowerGxVote(uint32_t current, uint32_t previous)
 {
     if (!(previous >> 16) || (previous >> 16) >= (current >> 16) ||

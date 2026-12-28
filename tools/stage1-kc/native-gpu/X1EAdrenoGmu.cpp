@@ -1163,12 +1163,21 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
 #if X1E_GPU_UV_TEST
     // Every wake starts from the immutable native table, including rollback.
     alignas(4) auto trial = gGmu.cachedPerfMsg;
-    const uint32_t i = __atomic_load_n(&gX1EGpuUvOpp, __ATOMIC_RELAXED);
+    // A single atomic choice prevents mixing a curve and a single-OPP trial.
+    const int32_t request = __atomic_load_n(&gX1EGpuUvOpp, __ATOMIC_ACQUIRE);
+    const uint32_t curve = request < 0 ? 0u - static_cast<uint32_t>(request) : 0;
     int32_t applied = 0;
-    if (i >= 2 && i <= kMaxSafeOpp && i < trial.num_gpu_levels && i <= gGmu.fuseInfo.effMaxOpp) {
+    for (uint32_t i = 2; i <= kMaxSafeOpp && i < trial.num_gpu_levels && i <= gGmu.fuseInfo.effMaxOpp; ++i) {
+        const uint32_t shift = i < 5 ? 0 : (i - 5) * 4;
+        const uint32_t src = request == static_cast<int32_t>(i) ? i - 1 :
+                             (i < 5 ? 0 : (curve >> shift) & 15u);
+        if (!src || src >= i) continue;
         const uint32_t stock = trial.gx[i].vote;
-        trial.gx[i].vote = x1e_dcvs::lowerGxVote(stock, trial.gx[i - 1].vote);
-        if (trial.gx[i].vote != stock) applied = static_cast<int32_t>(i);
+        const uint32_t lower = gGmu.cachedPerfMsg.gx[src].vote;
+        trial.gx[i].vote = x1e_dcvs::lowerGxVote(stock, lower);
+        if (trial.gx[i].vote == stock) continue;
+        if (curve) applied -= static_cast<int32_t>(src << shift);
+        else applied = request;
     }
     if (!hfiSendAndWaitAck(4u, &trial, sizeof(trial), "PERF_TABLE", verbose)) return false;
     __atomic_store_n(&gX1EGpuUvApplied, applied, __ATOMIC_RELEASE);

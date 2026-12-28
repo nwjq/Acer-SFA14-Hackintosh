@@ -161,6 +161,15 @@ static void testDcvsPolicyBounds()
 
 int main()
 {
+    using x1e_dcvs::validGxCurve;
+    assert(validGxCurve(0, 0));
+    assert(validGxCurve(0x7765444, 11));
+    assert(validGxCurve(0x0000044, 6));
+    assert(!validGxCurve(0x7765444, 10));
+    assert(!validGxCurve(0x7765445, 11));
+    assert(validGxCurve(0x7767444, 11));
+    assert(!validGxCurve(0x7768444, 11));
+    assert(!validGxCurve(0x17765444, 11));
     using x1e_dcvs::lowerGxVote;
     assert(lowerGxVote(0x01c00b0b, 0x01b00a0a) == 0x01b00b0a);
     assert(lowerGxVote(0x01800808, 0x01400707) == 0x01400807);

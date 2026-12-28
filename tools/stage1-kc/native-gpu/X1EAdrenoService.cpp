@@ -7,6 +7,9 @@
 #include "X1EAdrenoService.h"
 #include "X1EAdrenoCp.h"
 #include "X1EAdrenoGmu.h"
+#if X1E_GPU_UV_TEST
+#include "X1EGpuDcvsPolicy.h"
+#endif
 #include "X1EAdrenoPreempt.h"
 #include "NativeAdrenoABI.h"
 #include "X1EFrameHold.h"
@@ -2152,18 +2155,31 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_oc_max_opp,
                   "X1E Route 2: optional GPU OC ceiling OPP (0=fuse-safe, 11..cmdDbMaxOpp)");
 
 #if X1E_GPU_UV_TEST
-static int x1eGpuUvSysctl(struct sysctl_oid *oidp, void *arg, int, struct sysctl_req *req)
+static int x1eGpuUvSysctl(struct sysctl_oid *oidp, void *arg, int curve, struct sysctl_req *req)
 {
     auto *slot = static_cast<int32_t *>(arg);
-    int value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    // Positive values select the original single-entry test. Negative values
+    // hold a source map. Writing zero through either control restores stock.
+    const int32_t raw = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    int value = curve ? (raw < 0 ? -raw : 0) : (raw > 0 ? raw : 0);
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (slot != &gX1EGpuUvOpp) return EPERM;
-    if (value && (value < 2 || value > 11 || static_cast<uint32_t>(value) > x1eGmuGetMaxAllowedOpp()))
+    const uint32_t maxOpp = x1eGmuGetMaxAllowedOpp();
+    if (curve) {
+        if (!x1e_dcvs::validGxCurve(static_cast<uint32_t>(value), maxOpp)) return EINVAL;
+    } else if (value && (value < 2 || value > 11 || static_cast<uint32_t>(value) > maxOpp)) {
         return EINVAL;
-    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(slot, curve ? -value : value, __ATOMIC_RELEASE);
     return 0;
 }
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_uv_curve, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  &gX1EGpuUvOpp, 1, x1eGpuUvSysctl, "I",
+                  "GX source indices for OPP 11..5 (hex digits, 0 retains stock), replaces single test");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_uv_curve_applied, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  &gX1EGpuUvApplied, 1, x1eGpuUvSysctl, "I",
+                  "GX source indices in last acknowledged curve, excluding unchanged entries");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_uv_opp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   &gX1EGpuUvOpp, 0, x1eGpuUvSysctl, "I",
                   "Lower GX by one table entry at one OPP on next GMU start (0 restores stock)");
@@ -2247,6 +2263,8 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_fuse_info);
 #if X1E_GPU_UV_TEST
         sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_opp);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_curve);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_curve_applied);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_applied);
 #endif
         gGpuSysctlsRegistered = true;
