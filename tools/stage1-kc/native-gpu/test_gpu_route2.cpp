@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 
 struct DummyMd {
     int id = 0;
@@ -160,6 +161,11 @@ static void testDcvsPolicyBounds()
 
 int main()
 {
+    using x1e_dcvs::lowerGxVote;
+    assert(lowerGxVote(0x01c00b0b, 0x01b00a0a) == 0x01b00b0a);
+    assert(lowerGxVote(0x01800808, 0x01400707) == 0x01400807);
+    for (uint32_t invalid : {0u, 0x01000200u, 0x00000002u, 0x01c00707u, 0x0140070bu, 0x02000707u})
+        assert(lowerGxVote(0x01c00b0b, invalid) == 0x01c00b0b);
     testSpeedBinDecode();
     testTlbBatchQueue();
     testDcvsPolicyBounds();

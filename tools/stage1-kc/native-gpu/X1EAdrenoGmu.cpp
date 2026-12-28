@@ -1160,7 +1160,21 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
     if (!gGmu.hfiLock) gGmu.hfiLock = IOLockAlloc();
     if (!gGmu.gxLock) gGmu.gxLock = IOLockAlloc();
 
+#if X1E_GPU_UV_TEST
+    // Every wake starts from the immutable native table, including rollback.
+    alignas(4) auto trial = gGmu.cachedPerfMsg;
+    const uint32_t i = __atomic_load_n(&gX1EGpuUvOpp, __ATOMIC_RELAXED);
+    int32_t applied = 0;
+    if (i >= 2 && i <= kMaxSafeOpp && i < trial.num_gpu_levels && i <= gGmu.fuseInfo.effMaxOpp) {
+        const uint32_t stock = trial.gx[i].vote;
+        trial.gx[i].vote = x1e_dcvs::lowerGxVote(stock, trial.gx[i - 1].vote);
+        if (trial.gx[i].vote != stock) applied = static_cast<int32_t>(i);
+    }
+    if (!hfiSendAndWaitAck(4u, &trial, sizeof(trial), "PERF_TABLE", verbose)) return false;
+    __atomic_store_n(&gX1EGpuUvApplied, applied, __ATOMIC_RELEASE);
+#else
     if (!hfiSendAndWaitAck(4u, &gGmu.cachedPerfMsg, sizeof(gGmu.cachedPerfMsg), "PERF_TABLE", verbose)) return false;
+#endif
     if (!hfiSendAndWaitAck(3u, &gGmu.cachedBwMsg, sizeof(gGmu.cachedBwMsg), "BW_TABLE", verbose)) return false;
 
     // Collapse between frames, feature 9 with the usual hysteresis. Nothing happens while GX is held on.
@@ -1721,6 +1735,10 @@ static void gpuDcvsThread(void *, wait_result_t)
 
 } // namespace
 
+#if X1E_GPU_UV_TEST
+int32_t gX1EGpuUvOpp = 0;
+int32_t gX1EGpuUvApplied = 0;
+#endif
 volatile int32_t gX1EGpuOppLock = 0;
 volatile int32_t gX1EGpuMaxOpp = 0;
 volatile int32_t gX1EGpuDcvsTarget = 20;

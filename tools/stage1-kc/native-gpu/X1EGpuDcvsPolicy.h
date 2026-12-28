@@ -10,6 +10,16 @@
 
 namespace x1e_dcvs {
 
+// Only the GX ARC level and its primary index move. Keep the GMXC vote
+// associated with this frequency, even when it differs from the previous OPP.
+static inline uint32_t lowerGxVote(uint32_t current, uint32_t previous)
+{
+    if (!(previous >> 16) || (previous >> 16) >= (current >> 16) ||
+        !(previous & 0xffu) || (previous & 0xffu) >= (current & 0xffu))
+        return current;
+    return (previous & 0xffff00ffu) | (current & 0xff00u);
+}
+
 static constexpr uint32_t kMinSafeOpp  = 1u;
 static constexpr uint32_t kMaxSafeOpp  = 11u;
 static constexpr uint32_t kMaxTableOpp = 13u;

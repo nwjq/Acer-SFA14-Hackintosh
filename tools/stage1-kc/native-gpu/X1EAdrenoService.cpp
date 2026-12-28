@@ -2151,6 +2151,27 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_oc_max_opp,
                   x1eGpuOcMaxOppSysctl, "I",
                   "X1E Route 2: optional GPU OC ceiling OPP (0=fuse-safe, 11..cmdDbMaxOpp)");
 
+#if X1E_GPU_UV_TEST
+static int x1eGpuUvSysctl(struct sysctl_oid *oidp, void *arg, int, struct sysctl_req *req)
+{
+    auto *slot = static_cast<int32_t *>(arg);
+    int value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (slot != &gX1EGpuUvOpp) return EPERM;
+    if (value && (value < 2 || value > 11 || static_cast<uint32_t>(value) > x1eGmuGetMaxAllowedOpp()))
+        return EINVAL;
+    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_uv_opp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  &gX1EGpuUvOpp, 0, x1eGpuUvSysctl, "I",
+                  "Lower GX by one table entry at one OPP on next GMU start (0 restores stock)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_uv_applied, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  &gX1EGpuUvApplied, 0, x1eGpuUvSysctl, "I",
+                  "Modified OPP in the last acknowledged table (0 stock), not measured voltage");
+#endif
+
 static int x1eGpuFuseInfoSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp;
@@ -2224,6 +2245,10 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_contig2m_alloc);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_oc_max_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_fuse_info);
+#if X1E_GPU_UV_TEST
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_opp);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_uv_applied);
+#endif
         gGpuSysctlsRegistered = true;
     }
     x1eAdrenoServiceRefreshTelemetry();
