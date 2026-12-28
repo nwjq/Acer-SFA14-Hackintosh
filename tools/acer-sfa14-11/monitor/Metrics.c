@@ -24,7 +24,7 @@ int acerSelectMode(int mode) {
     const char *key = "debug.x1e_power_mode";
     if (sysctlbyname(key, NULL, NULL, &mode, sizeof(mode))) return errno;
     if (integer(key) != mode) return EIO;
-    (void)notify_post("org.x1e.power-mode"); // x1e-low-power changes macOS's Low Power Mode to match
+    (void)notify_post("org.x1e.power-mode"); // x1e-power changes macOS's Low Power Mode to match
     return 0;
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Keeps the drivers and macOS's Low Power Mode alike, whichever of the two was changed. On a Mac, thermalmonitord tells Apple's
-// power controller. launchd runs this at boot and on every change, so nothing stays in memory in between.
+// One launchd job handles macOS power mode notifications and GPU curve writes.
+#include "monitor/GPU.h"
+#include <errno.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/ps/IOPSKeys.h>
@@ -14,14 +15,19 @@
 #include <xpc/xpc.h>
 
 static const char driverKey[] = "debug.x1e_power_mode"; // 1 normal, 2 power saving
-static unsigned events;
+static unsigned events, retries;
+static int curveError, modeEvent;
+static dispatch_source_t writes;
 static int expected = -1; // what macOS will announce because of us
 
 static int systemLow(void)
 {
     int token;
     uint64_t low = 0;
-    return notify_register_check("com.apple.system.lowpowermode", &token) || notify_get_state(token, &low) ? -1 : low != 0;
+    if (notify_register_check("com.apple.system.lowpowermode", &token)) return -1;
+    int error = notify_get_state(token, &low);
+    notify_cancel(token);
+    return error ? -1 : low != 0;
 }
 
 static int driverMode(void)
@@ -64,20 +70,43 @@ static void leaveSoon(void)
     const unsigned seen = events;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (seen != events) return;
-        if (!seen) systemChanged(); // started at boot, not by a change
-        exit(0);
+        // Let any queued panel notification win over boot reconciliation.
+        if (!modeEvent) systemChanged();
+        if (curveError == EAGAIN && retries++ < 60) {
+            curveError = acerGPUApply();
+            leaveSoon();
+            return;
+        }
+        exit(curveError ? 1 : 0);
     });
 }
 
 int main(void)
 {
+    // WatchPaths starts the job. While it is alive, catch further writes
+    // from existing panels, even when a mode change started the job.
+    int fd = acerGPUWatch();
+    if (fd >= 0) {
+        writes = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd, DISPATCH_VNODE_WRITE,
+                                        dispatch_get_main_queue());
+        if (writes) {
+            dispatch_source_set_event_handler(writes, ^{
+                ++events;
+                curveError = acerGPUApply();
+                leaveSoon();
+            });
+            dispatch_resume(writes);
+        } else close(fd);
+    }
     xpc_set_event_stream_handler("com.apple.notifyd.matching", dispatch_get_main_queue(), ^(xpc_object_t event) {
         const char *name = xpc_dictionary_get_string(event, XPC_EVENT_KEY_NAME);
         ++events;
+        modeEvent = 1;
         if (name && !strcmp(name, "org.x1e.power-mode")) panelChanged();
         else systemChanged();
         leaveSoon();
     });
+    curveError = acerGPUApply();
     leaveSoon();
     dispatch_main();
 }

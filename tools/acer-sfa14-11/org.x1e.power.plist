@@ -3,13 +3,17 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>org.x1e.low-power</string>
+    <string>org.x1e.power</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/libexec/x1e-low-power</string>
+        <string>/usr/local/libexec/x1e-power</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
+    <key>WatchPaths</key>
+    <array>
+        <string>/Library/Preferences/org.x1e.gpu-curve</string>
+    </array>
     <key>LaunchEvents</key>
     <dict>
         <key>com.apple.notifyd.matching</key>

@@ -104,30 +104,30 @@ int acerGPUSet(int curve, int live, int startup) {
     return error;
 }
 
-#ifdef ACER_GPU_LOADER
-int main() {
-    uuid_t now;
-    if (sessionID(now)) return 1;
-    // The driver may still be registering its sysctls when launchd starts.
-    for (int i = 0; i < 120; ++i) {
-        int current = readCurve(requestKey);
-        Settings data;
-        int fd = readSettings(data);
-        if (fd >= 0) close(fd);
-        if (current < 0 || fd == -EWOULDBLOCK) {
-            usleep(500000);
-            continue;
-        }
-        if (fd < 0) return 2;
-        int curve = uuid_compare(data.session, now) ? data.startup : data.live;
-        if (current == curve && readCurve(appliedKey) == curve) return 0;
-        if (current != curve && sysctlbyname(requestKey, nullptr, nullptr, &curve, sizeof(curve))) return 3;
-        // Ask the existing GPU idle path to drain the rings. Mode 2 is a
-        // one-shot request and preserves automatic scaling and sleep policy.
-        int once = 2;
-        if (sysctlbyname("debug.x1e_gpu_slumber", nullptr, nullptr, &once, sizeof(once))) return 4;
-        return 0;
+#ifdef ACER_POWER_SERVICE
+int acerGPUWatch() {
+    return open(path, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+int acerGPUApply() {
+    // Driver registration and a panel write can both overlap launch.
+    // Never block delivery of the power mode notifications while waiting.
+    int current = readCurve(requestKey);
+    if (current < 0) {
+        // Builds without GPU voltage control still support power mode sync.
+        return errno == ENOENT && readCurve("debug.x1e_gpu_slumber") >= 0 ? 0 : EAGAIN;
     }
-    return 5;
+    uuid_t now;
+    if (sessionID(now)) return EAGAIN;
+    Settings data;
+    int fd = readSettings(data);
+    if (fd < 0) return -fd;
+    close(fd);
+    int curve = uuid_compare(data.session, now) ? data.startup : data.live;
+    if (current == curve && readCurve(appliedKey) == curve) return 0;
+    if (current != curve && sysctlbyname(requestKey, nullptr, nullptr, &curve, sizeof(curve))) return errno;
+    // Drain the rings once, preserving automatic scaling and sleep policy.
+    int once = 2;
+    return sysctlbyname("debug.x1e_gpu_slumber", nullptr, nullptr, &once, sizeof(once)) ? errno : 0;
 }
 #endif
