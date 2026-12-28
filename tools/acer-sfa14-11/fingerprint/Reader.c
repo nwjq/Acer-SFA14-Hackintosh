@@ -2,8 +2,6 @@
 // Device protocol reference: Realtek's MOC driver in libfprint (realtek.c, realtek.h).
 // SFA14-11 onboard USB only. Matching and template storage stay on the sensor.
 #include "Reader.h"
-#include "Paths.h"
-#include <notify.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOCFPlugIn.h>
 #include <IOKit/usb/IOUSBLib.h>
@@ -140,12 +138,10 @@ static int find(const Reader *r, const char *tag) {
 
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 
-static int capture(Reader *r, uint8_t purpose, uint64_t deadline, int token) {
+static int capture(Reader *r, uint8_t purpose, uint64_t deadline) {
     if (!command(r,5,0,NULL,0)) return DEVICE;
     uint8_t buf[9];
     while (now()<deadline) {
-        int changed=0;
-        if (token>=0 && notify_check(token,&changed)==NOTIFY_STATUS_OK && changed) return CANCELLED;
         if (!command(r,6,0,buf,5)) return DEVICE;
         if (buf[0]==0) {
             if (!command(r,8,purpose,buf,9)) return DEVICE;
@@ -157,16 +153,9 @@ static int capture(Reader *r, uint8_t purpose, uint64_t deadline, int token) {
     return TIMEOUT;
 }
 
-static int cancelToken(void) {
-    int token=-1,changed=0;
-    if (notify_register_check(CANCEL_NAME,&token)!=NOTIFY_STATUS_OK) return -1;
-    notify_check(token,&changed);
-    return token;
-}
-
 int readerEnroll(const char tag[tagSize], Progress progress) {
     Reader r={0};
-    int result=DEVICE, token=cancelToken();
+    int result=DEVICE;
     if (!initialize(&r)) goto done;
     unsigned slot=0;
     while (slot<r.slots && r.entries[slot][0]) ++slot;
@@ -177,13 +166,13 @@ int readerEnroll(const char tag[tagSize], Progress progress) {
     bool retry=false;
     // Eight placement samples followed by the sensor's final merge sample.
     while (count<samples) {
-        if (!progress(count,retry)) { result=SESSION; goto cancel; }
-        int rc=capture(&r,4,deadline,token);
+        if (progress && !progress(count,retry)) { result=CANCELLED; goto cancel; }
+        int rc=capture(&r,4,deadline);
         retry=rc==REJECT && count<samples-1;
         if (rc==OK) count++;
         else if (!retry) { result=rc; goto cancel; }
     }
-    if (!progress(samples,false)) { result=SESSION; goto cancel; }
+    if (progress && !progress(samples,false)) { result=CANCELLED; goto cancel; }
     uint8_t check[34], payload[32]={0};
     if (!command(&r,0x10,0,check,sizeof(check))) goto cancel;
     if (!check[0]) { result=DUPLICATE; goto cancel; }
@@ -193,7 +182,6 @@ int readerEnroll(const char tag[tagSize], Progress progress) {
 cancel:
     if (!command(&r,7,4,NULL,0)) result=DEVICE;
 done:
-    if (token>=0) notify_cancel(token);
     disconnect(&r);
     return result;
 }
@@ -215,12 +203,12 @@ int readerList(const Tags tags, unsigned *mask) {
 
 int readerMatch(const Tags tags, unsigned waitSeconds) {
     Reader r={0};
-    int result=DEVICE, token=waitSeconds>6 ? cancelToken() : -1;
+    int result=DEVICE;
     uint64_t deadline=now()+waitSeconds*1000000000ULL;
     if (!initialize(&r)) goto done;
     unsigned mask=present(&r,tags);
     if (!mask) { result=MISSING; goto done; }
-    result=capture(&r,2,deadline,token);
+    result=capture(&r,2,deadline);
     if (result==OK) {
         uint8_t answer[42];
         if (!command(&r,0x22,0,answer,sizeof(answer))) result=DEVICE;
@@ -234,7 +222,6 @@ int readerMatch(const Tags tags, unsigned waitSeconds) {
     if (!command(&r,7,2,NULL,0)) result=DEVICE;
     if (now()>=deadline) result=TIMEOUT;
 done:
-    if (token>=0) notify_cancel(token);
     disconnect(&r);
     return result;
 }
