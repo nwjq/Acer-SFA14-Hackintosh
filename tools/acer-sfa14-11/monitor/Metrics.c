@@ -217,3 +217,32 @@ AcerReading acerRead(AcerSampler *s, int readFan) {
     }
     return r;
 }
+
+// On older Acer drivers a late PWM ramp overwrites the compositor's wake
+// request with the final dimming frame. Replay only this mismatch and only
+// after the internal panel is lit. New drivers queue the request themselves.
+static int backlightValue(CFDictionaryRef diag, CFStringRef key) {
+    CFNumberRef value = CFDictionaryGetValue(diag, key);
+    int number = -1;
+    return value && CFGetTypeID(value) == CFNumberGetTypeID() &&
+           CFNumberGetValue(value, kCFNumberIntType, &number) ? number : -1;
+}
+
+void acerRestoreWakeBrightness(void) {
+    if (integer("debug.x1e_brightness") != 1) return;
+    io_service_t light = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("X1EBacklight"));
+    if (!light) return;
+    CFDictionaryRef diag = IORegistryEntryCreateCFProperty(light, CFSTR("X1EBacklightDiag"), kCFAllocatorDefault, 0);
+    if (diag && CFGetTypeID(diag) == CFDictionaryGetTypeID() &&
+        !CFDictionaryContainsKey(diag, CFSTR("ReplaysWakeRequests"))) {
+        const int level = backlightValue(diag, CFSTR("Level"));
+        const int nits = backlightValue(diag, CFSTR("LastNitsQ16"));
+        if ((level == 20 || level == 21) && nits > (5 << 16) && nits <= (500 << 16) &&
+            backlightValue(diag, CFSTR("MaxRaw")) == 2047) {
+            IORegistryEntrySetCFProperty(light, CFSTR("brightness-nits"),
+                                         CFDictionaryGetValue(diag, CFSTR("LastNitsQ16")));
+        }
+    }
+    if (diag) CFRelease(diag);
+    IOObjectRelease(light);
+}

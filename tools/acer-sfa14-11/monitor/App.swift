@@ -57,6 +57,7 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
         changes = monitor.$showMore.merge(with: monitor.$showGPU).dropFirst(2).receive(on: RunLoop.main).sink { [weak self] _ in self?.fit() }
         updateItem()
         monitor.run(visible: false)
+        acerRestoreWakeBrightness()
         // The menu bar places a new item a moment after launch.
         if CommandLine.arguments.contains("--open") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.show() }

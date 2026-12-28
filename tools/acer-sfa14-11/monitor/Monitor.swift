@@ -128,6 +128,7 @@ final class Monitor: ObservableObject {
         pinned = store.bool(forKey: "pinned")
         showMore = store.bool(forKey: "more")
         label = BarLabel(rawValue: store.string(forKey: "label") ?? "") ?? .power
+        if preview != nil { return }
         for (name, off) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.screen(off: off) }
@@ -176,6 +177,11 @@ final class Monitor: ObservableObject {
         schedule()
         guard !off else { return }
         update()
+        // The Acer wake ramp can take up to 1.44 seconds.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            guard let self, !self.screenOff else { return }
+            acerRestoreWakeBrightness()
+        }
         // Loads are the difference between two readings.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.update() }
     }

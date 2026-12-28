@@ -254,8 +254,13 @@ public:
         fRequests[source]++;
         if (fDisplayOff) {
             if (level > 0u) {
-                fLevel = level;
-                fLastNitsQ16 = nitsQ16;
+                // The compositor restores the slider while the panel may
+                // still be blank. Keep its last positive request across
+                // the wake ramp, without turning on the backlight early.
+                fPending = true;
+                fPendingLevel = level;
+                fPendingNits = nitsQ16;
+                fPendingSource = source;
             }
             IOLockUnlock(fLock);
             return kIOReturnSuccess;
@@ -305,8 +310,8 @@ public:
         if (!fLock) return;
         IOLockLock(fLock);
         if (!on) {
+            if (!fDisplayOff) fPending = false;
             fDisplayOff = true;
-            fPending = false;
             fArmed = false;
             IOLockUnlock(fLock);
             if (fTimer)
@@ -321,7 +326,12 @@ public:
             fLevel = 1024u;
             fShownLevel = 1024u;
         }
+        // wakeRaw is what the panel just restored, not necessarily the
+        // last value requested by CoreBrightness. Apply the latter once.
+        bool replay = fPending && !fArmed && !fStopped;
+        if (replay) fArmed = true;
         IOLockUnlock(fLock);
+        if (replay && fTimer) fTimer->setTimeoutMS(0);
         publish();
     }
 
@@ -329,7 +339,7 @@ private:
     void apply(IOTimerEventSource *)
     {
         IOLockLock(fLock);
-        if (!fPending || fStopped) {
+        if (!fPending || fStopped || fDisplayOff) {
             fArmed = false;
             IOLockUnlock(fLock);
             return;
@@ -352,7 +362,7 @@ private:
         } else {
             fErrors++;
         }
-        bool again = fPending && !fStopped;
+        bool again = fPending && !fStopped && !fDisplayOff;
         if (!again) fArmed = false;
         uint64_t calls = fApplied + fErrors;
         IOLockUnlock(fLock);
@@ -407,6 +417,7 @@ private:
             IOLockUnlock(fLock);
             x1e_bl::putNum(diag, "Level", lvl);
             x1e_bl::putNum(diag, "MaxRaw", maxR);
+            x1e_bl::putNum(diag, "ReplaysWakeRequests", 1);
             x1e_bl::putNum(diag, "Applied", app, 64);
             x1e_bl::putNum(diag, "Errors", err, 64);
             x1e_bl::putNum(diag, "Coalesced", coal, 64);
