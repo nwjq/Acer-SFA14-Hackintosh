@@ -374,6 +374,28 @@
      return SYSCTL_OUT(req, out, strlen(out) + 1u);
  }
  SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_typec_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+@@ -4765,3 +4765,21 @@
++static int acerArcBrightness(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    auto *shared = x1ePlatformShared();
++    if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) return EBUSY;
++    int level = 0;
++    if (req->newptr == USER_ADDR_NULL) {
++        int err = acer_dp::arcLuminance(level, false, gX1EDpConnectors);
++        return err ? err : sysctl_handle_int(oidp, &level, 0, req);
++    }
++    int err = SYSCTL_IN(req, &level, sizeof(level));
++    if (err) return err;
++    if (level < 0 || level > 100) return EINVAL;
++    return acer_dp::arcLuminance(level, true, gX1EDpConnectors);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, acer_arc_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, acerArcBrightness, "I",
++                  "Arc Display 7f46 hardware luminance via DDC/CI (0..100)");
++
+ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)arg1; (void)arg2;
 @@ -4626,7 +4726,7 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
          if (val == 13 || val == 14 || val == 15 || val == 21 || val == 22)
              err = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(val) : ENODEV;
@@ -493,6 +515,11 @@
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
          x1eUseCores(x1e_power::CoreSpan::all);
          if (gX1ECpuFreqReady)
+@@ -5314,3 +5314,4 @@
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_status);
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_ctrl);
++    sysctl_register_oid(&sysctl__debug_acer_arc_brightness);
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_edid);
 @@ -4663,7 +4819,21 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
              acknowledgeSleepWakeNotification(messageArgument);
          return kIOReturnSuccess;

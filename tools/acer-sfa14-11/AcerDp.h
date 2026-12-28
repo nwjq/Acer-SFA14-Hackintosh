@@ -31,6 +31,22 @@ static inline x1e_batt::UcsiSession::PortCommand portCommand(const x1e_batt::Ucs
     return displayFirmware ? Session::RequestHost : Session::None;
 }
 
+// DDC/CI over DP AUX. Only VCP 0x10 (luminance) is exposed.
+static inline uint8_t ddcXor(uint8_t seed, const uint8_t *p, unsigned n) {
+    while (n--) seed ^= *p++;
+    return seed;
+}
+static inline bool parseLuminance(const uint8_t *p, unsigned n, unsigned &cur, unsigned &maxValue) {
+    if (n != 11 || p[0] != 0x6e || p[1] != 0x88 || p[2] != 2 || p[3] || p[4] != 0x10 ||
+        p[5] || ddcXor(0x50, p, n)) return false;
+    unsigned m = (unsigned(p[6]) << 8) | p[7];
+    unsigned v = (unsigned(p[8]) << 8) | p[9];
+    if (!m || v > m) return false;
+    maxValue = m;
+    cur = v;
+    return true;
+}
+
 #ifdef KERNEL
 static inline bool arcConnected(const x1e_typec_dp::DpConnectors &ports) {
     using namespace x1e_typec_dp;
@@ -42,6 +58,56 @@ static inline bool arcConnected(const x1e_typec_dp::DpConnectors &ports) {
         arcIdentity(st->edid, st->edidLen);
     IOLockUnlock(st->lock);
     return match;
+}
+static inline int arcLuminance(int &level, bool set, const x1e_typec_dp::DpConnectors &ports) {
+    using namespace x1e_typec_dp;
+    auto *st = __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return ENODEV;
+    IOLockLock(st->lock);
+    auto connected = [&]() {
+        return st->pipeActive && !st->standby && st->portIndex == 0 && ports.candidate() == 0 &&
+            st->generation == ports.changes() && desktopPort(ports.info(0)) &&
+            arcIdentity(st->edid, st->edidLen);
+    };
+    int rc = connected() ? dp0SameMonitor(st) : ENODEV;
+    volatile uint8_t *dp = nullptr;
+    auto *map = !rc ? mapPhys(st->hardware().dpBase, kDpPhysSize, &dp) : nullptr;
+    if (!rc && !map) rc = ENOMEM;
+    unsigned cur = 0, peak = 0;
+    uint8_t reply[11] = {};
+    const unsigned value = set ? unsigned(level) : 0;
+    if (map) {
+        KernMmioCtx ctx{dp};
+        MmioOps io{&ctx, kernRd32, kernWr32, kernDelayUs};
+        auto readLevel = [&]() -> int {
+            if (!connected()) return ENODEV;
+            uint8_t msg[] = {0x51, 0x82, 1, 0x10, 0xac};
+            if (dpAuxTransfer(io, kAuxI2cWr, 0x37, msg, sizeof(msg), true)) return EIO;
+            IOSleep(50);
+            if (!connected()) return ENODEV;
+            if (dpAuxTransfer(io, kAuxI2cRd, 0x37, reply, sizeof(reply), true)) return EIO;
+            if (!parseLuminance(reply, sizeof(reply), cur, peak)) return EIO;
+            return 0;
+        };
+        rc = readLevel();
+        if (!rc && peak != 100) rc = ENOTSUP;
+        if (!rc && set && value > peak) rc = EINVAL;
+        if (!rc && set && value != cur) {
+            uint8_t msg[] = {0x51, 0x84, 3, 0x10, uint8_t(value >> 8), uint8_t(value), 0};
+            msg[6] = ddcXor(0x6e, msg, 6);
+            if (!connected() || dp0SameMonitor(st)) rc = ENODEV;
+            else if (dpAuxTransfer(io, kAuxI2cWr, 0x37, msg, sizeof(msg), true)) rc = EIO;
+            else {
+                IOSleep(100);
+                rc = readLevel();
+                if (!rc && (cur != value || peak != 100)) rc = EIO;
+            }
+        }
+        map->release();
+    }
+    if (!rc) level = int(cur);
+    IOLockUnlock(st->lock);
+    return rc;
 }
 #endif
 

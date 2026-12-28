@@ -126,6 +126,7 @@ void testAuxHeaders()
     using namespace x1e_typec_dp;
     assert(auxTransCtrlFor(kAuxNativeRd) == 0x200u);
     assert(auxTransCtrlFor(kAuxNativeWr) == 0x200u);
+    assert(auxTransCtrlFor(kAuxI2cWr) == 0x700u);
     assert(auxTransCtrlFor(kAuxI2cWrMot) == 0xF00u); /* I2C|GO|NO_SEND_ADDR|NO_SEND_STOP */
     assert(auxTransCtrlFor(kAuxI2cRd) == 0x700u);    /* I2C|GO|NO_SEND_ADDR, STOP at end */
     assert(!x1e_typec_dp::buildAuxHeader(x1e_typec_dp::kAuxI2cRd, 0x80u, 1u, h));

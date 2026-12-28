@@ -377,13 +377,13 @@ static inline bool auxCmdIsRead(uint8_t cmd) { return (cmd & 0x1u) != 0u; }
  * The controller builds the wire request nibble itself: native vs I2C comes
  * from TRANS_CTRL.I2C, MOT comes from NO_SEND_STOP. Like msm_dp_aux_transfer,
  * every I2C transaction sets NO_SEND_ADDR (the controller never emits its own
- * address-only start), writes keep the bus open (NO_SEND_STOP = MOT) and reads
+ * address-only start), EDID offset writes use MOT, standalone DDC writes and reads
  * finish with a STOP. */
 static inline uint32_t auxTransCtrlFor(uint8_t cmd)
 {
     if (!auxCmdIsI2c(cmd)) return kDpAuxTransGo;
     uint32_t v = kDpAuxTransI2c | kDpAuxTransNoSendAddr | kDpAuxTransGo;
-    if (!auxCmdIsRead(cmd)) v |= kDpAuxTransNoSendStop;
+    if (cmd == kAuxI2cWrMot) v |= kDpAuxTransNoSendStop;
     return v;
 }
 

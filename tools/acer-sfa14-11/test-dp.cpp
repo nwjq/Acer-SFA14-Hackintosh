@@ -234,7 +234,24 @@ static void testDisplayPower() {
     assert(!acer_dp::receivingPD(s));
 }
 
+static void testDdc() {
+    uint8_t msg[] = {0x51,0x82,1,0x10};
+    assert(acer_dp::ddcXor(0x6e,msg,4)==0xac);
+    uint8_t data[] = {0x6e,0x88,2,0,0x10,0,0,100,0,55,0};
+    unsigned current=0, high=0;
+    auto parse = [&]() { data[10] = acer_dp::ddcXor(0x50,data,10);
+        return acer_dp::parseLuminance(data,11,current,high); };
+    assert(parse() && current==55 && high==100);
+    data[10]^=1;
+    assert(!acer_dp::parseLuminance(data,11,current,high));
+    assert(!acer_dp::parseLuminance(data,3,current,high));
+    data[9]=101; assert(!parse());
+    data[9]=0; assert(parse() && current==0);
+    data[3]=1; assert(!parse());
+    data[3]=0; data[4]=0x12; assert(!parse());
+}
 int main() {
+    testDdc();
     testDisplayPower();
     testDesktopFallback();
     testMirror();
