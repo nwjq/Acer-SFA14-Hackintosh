@@ -84,48 +84,34 @@ int main()
     for (uint64_t dt : {4 * ms, 8 * ms, 16 * ms, uint64_t(4250000)}) {
         budget = {};
         for (uint64_t t = 0; t < 350 * ms; t += dt) {
-            budget.sample(105, dt, 55000);
+            budget.sample(105, dt);
             assert(budget.limit(normal, true) == 12);
             assert(budget.limit(saver, true) == (t + dt < 300 * ms ? 12u : 8u));
             assert(budget.limit(saver, false) == 8);
         }
         for (uint64_t t = 0; t < 350 * ms; t += dt) {
-            budget.sample(200, dt, 55000);
+            budget.sample(200, dt);
             assert(budget.limit(normal, true) == 10);
             assert(budget.limit(saver, true) == (t + dt < 300 * ms ? 8u : 7u));
         }
-        budget.sample(350, UINT64_MAX, 66000);
-        assert(budget.limit(normal, false) == 10 && budget.limit(saver, false) == 6);
-        budget.sample(160, dt, 60000);
+        budget.sample(350, UINT64_MAX);
+        assert(budget.limit(normal, false) == 10 && budget.limit(saver, false) == 7);
+        budget.sample(160, dt);
         assert(budget.limit(normal, true) == 10); // hysteresis near two cores
-        budget.sample(0, UINT64_MAX, 54000);
+        budget.sample(0, UINT64_MAX);
         assert(!budget.multiNs && !budget.activeNs && budget.limit(saver, true) == 12);
         assert(budget.thermalNs() == 450 * ms);
         for (uint64_t t = 0; t < 2400 * ms; t += dt) {
-            budget.sample(1200, dt, 60000);
+            budget.sample(1200, dt);
             assert(budget.limit(normal, true) == (t + dt < 2000 * ms ? 10u : 8u));
+            assert(budget.limit(saver, true) == (t + dt < 300 * ms ? 8u : 7u));
             assert(budget.limit(legacy, true) == 12);
         }
         assert(budget.thermalNs() == 100 * ms);
-        budget.sample(100, dt, 60000);
-        budget.sample(1200, dt, 60000);
+        budget.sample(100, dt);
+        budget.sample(1200, dt);
         assert(budget.limit(normal, true) == 8);
     }
-    budget = {};
-    budget.sample(1200, 16 * ms, 87000);
-    assert(budget.limit(normal, true) == 9 && budget.limit(saver, true) == 6);
-    budget.sample(1200, 16 * ms, 92000);
-    assert(budget.limit(normal, true) == 8);
-    budget.sample(1200, 16 * ms, 85000);
-    assert(budget.limit(normal, false) == 8);
-    budget.sample(1200, 16 * ms, 83000);
-    assert(budget.limit(normal, false) == 9);
-    budget.sample(1200, 16 * ms, 69000);
-    assert(budget.limit(normal, false) == 10);
-    budget.sample(100, 16 * ms, 69000);
-    assert(budget.limit(normal, true) == 12 && budget.limit(saver, true) == 6);
-    budget.sample(100, 16 * ms, 55000);
-    assert(budget.limit(saver, true) == 12 && !budget.hot && !budget.warm);
     for (unsigned m = normal; m <= saver; ++m) {
         for (unsigned i = 0; i <= 12; ++i) {
             // Only the active cluster needs the HID floor, and none goes below 998 MHz, idle or busy.

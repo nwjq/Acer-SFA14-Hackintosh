@@ -56,33 +56,25 @@ struct CpuBudget {
     static constexpr uint64_t ms = 1000000ULL, burst = 300 * ms, lengthy = 2000 * ms;
     uint64_t activeNs = 0, multiNs = 0, wideNs = 0;
     bool multi = false, parallel = false;
-    bool warm = false, hot = false, peak = false, cooling = false;
 
-    void sample(uint32_t sum, uint64_t elapsedNs, int32_t mc)
+    void sample(uint32_t sum, uint64_t elapsedNs)
     {
         multi = sum >= 180 || (multi && sum >= 150);
         parallel = sum >= 650 || (parallel && sum >= 500);
         activeNs = loadTime(activeNs, elapsedNs, sum >= 85, 2 * burst);
         multiNs = loadTime(multiNs, elapsedNs, multi, 2 * burst);
         wideNs = loadTime(wideNs, elapsedNs, parallel, lengthy + burst);
-        if (mc <= 0) return;
-        warm = mc >= 62500 || (warm && mc >= 56000);
-        hot = mc >= 72500 || (hot && mc >= 64500);
-        peak = mc >= 86000 || (peak && mc >= 70000);
-        cooling = mc >= 91000 || (cooling && mc >= 84000);
     }
     uint64_t thermalNs() const { return parallel ? 100 * ms : 450 * ms; }
     uint32_t limit(uint32_t mode, bool primary) const
     {
         if (mode == legacy) return 12;
         if (mode == saver) {
-            if (hot) return 6;
-            if (multi && multiNs >= burst) return warm ? 6 : 7;
+            if (multi && multiNs >= burst) return 7;
             if (!multi && primary && activeNs < burst) return 12;
             return 8;
         }
-        if (cooling || (parallel && wideNs >= lengthy)) return 8;
-        if (peak) return 9;
+        if (parallel && wideNs >= lengthy) return 8;
         return multi ? 10 : 12;
     }
 };

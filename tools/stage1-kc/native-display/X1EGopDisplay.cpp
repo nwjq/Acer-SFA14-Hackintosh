@@ -2318,15 +2318,13 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     }
 
     static uint64_t lastThermalSample = 0;
-    static int32_t budgetTempMc = 0;
     static x1e_power::CpuBudget budget;
     uint64_t sinceThermal = 0;
     if (sampleTime >= lastThermalSample)
         absolutetime_to_nanoseconds(sampleTime - lastThermalSample, &sinceThermal);
     if (!lastThermalSample || sampleTime < lastThermalSample || sinceThermal >= budget.thermalNs()) {
         lastThermalSample = sampleTime;
-        const auto snap = x1eTsensSampleAndUpdate();
-        budgetTempMc = snap.valid ? snap.overallMaxMc : 0;
+        (void)x1eTsensSampleAndUpdate();
     }
     uint32_t thermalMaxLvl = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
     if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
@@ -2400,7 +2398,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             const uint32_t cores = span.step(__atomic_load_n(&gX1ECoreSpan, __ATOMIC_RELAXED) ? mode : x1e_power::legacy, totalBusyPct, elapsedNs);
             // Scrolling has its deadlines in milliseconds, and keeps the deeper idle state.
             x1eUseCores(cores, span.heavy && !animBoost && mode != x1e_power::saver);
-            budget.sample(totalBusyPct, elapsedNs, budgetTempMc);
+            budget.sample(totalBusyPct, elapsedNs);
             uint32_t busiestCluster = 0u;
             if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;
             if (sumU[2] > sumU[busiestCluster]) busiestCluster = 2u;
