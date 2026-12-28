@@ -211,9 +211,6 @@ struct PasState {
 };
 
 static PasState gPas;
-// Chosen by the board at survey time, before loading either image. Firmware
-// directories are constant strings. An explicit adsp-fw boot argument wins.
-static const char *gSurveyDir = kDefaultFwDir;
 static Image gDtbImg;
 static Image gAdspImg;
 static Window gSmemW, gMutexW, gIpccW, gAossW, gRscW;
@@ -388,7 +385,7 @@ static void getFwDir(char *dir, size_t cap)
 {
     dir[0] = '\0';
     if (!PE_parse_boot_argn("adsp-fw", dir, static_cast<int>(cap)) || !dir[0])
-        strlcpy(dir, __atomic_load_n(&gSurveyDir, __ATOMIC_ACQUIRE), cap);
+        strlcpy(dir, kDefaultFwDir, cap);
 }
 
 static bool lookupRails(QcomRpmhResource *lcx, QcomRpmhResource *lmx, uint32_t *lcxIdx, uint32_t *lmxIdx)
@@ -1259,7 +1256,7 @@ static int runIsolatedStep(int step)
     return EINVAL;
 }
 
-static inline int triggerMode(int mode, const char *surveyDir = kDefaultFwDir)
+static inline int triggerMode(int mode)
 {
     if (mode != 1 && mode != 2 && !(mode >= 10 && mode <= 15))
         return EINVAL;
@@ -1269,7 +1266,6 @@ static inline int triggerMode(int mode, const char *surveyDir = kDefaultFwDir)
         return EBUSY;
     }
     if (mode == 1) {
-        __atomic_store_n(&gSurveyDir, surveyDir, __ATOMIC_RELEASE);
         int rc = runSurveyOnly();
         __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
         return rc;

@@ -4,31 +4,8 @@
 #include "X1EUcsi.h"
 
 namespace acer_dp {
-static constexpr char kAcerDisplayFw[] = "/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/display";
-// PD contracts can change while the same monitor remains attached.
-// The RDO, advertised voltages and currents are not display identifiers.
-static inline bool receivingPD(const x1e_batt::UcsiSession &s) {
-    return s.numConn && s.conn[0].connected && s.conn[0].power == 3;
-}
-
 static inline bool arcIdentity(const uint8_t *edid, unsigned length) {
     return length >= 128 && edid[8] == 0x4a && edid[9] == 0x8b && edid[10] == 0x46 && edid[11] == 0x7f;
-}
-
-static inline x1e_batt::UcsiSession::PortCommand portCommand(const x1e_batt::UcsiSession &s,
-                                                            bool boot, bool displayFirmware) {
-    using Session = x1e_batt::UcsiSession;
-    if (!receivingPD(s) || s.conn[0].partnerFlags != 1 || s.conn[0].partnerType != 1)
-        return Session::None;
-    // When the screen is initially the USB host there is no EDID yet. Only
-    // probe data role for a fixed supply with USB comms and dual-role data,
-    // without dual-role power. Never request power swaps.
-    if (boot) {
-        if (!s.queriedPdos) return Session::ReadSource;
-        if ((s.sourcePdos[0] & 0xe6000000u) != 0x06000000u) return Session::None;
-        return Session::RequestHost;
-    }
-    return displayFirmware ? Session::RequestHost : Session::None;
 }
 
 // DDC/CI over DP AUX. Only VCP 0x10 (luminance) is exposed.
@@ -48,17 +25,6 @@ static inline bool parseLuminance(const uint8_t *p, unsigned n, unsigned &cur, u
 }
 
 #ifdef KERNEL
-static inline bool arcConnected(const x1e_typec_dp::DpConnectors &ports) {
-    using namespace x1e_typec_dp;
-    auto *st = __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE);
-    if (!st || !st->lock) return false;
-    IOLockLock(st->lock);
-    const bool match = st->portIndex == 0 && ports.candidate() == 0 &&
-        st->generation == ports.changes() && desktopPort(ports.info(0)) &&
-        arcIdentity(st->edid, st->edidLen);
-    IOLockUnlock(st->lock);
-    return match;
-}
 static inline int arcLuminance(int &level, bool set, const x1e_typec_dp::DpConnectors &ports) {
     using namespace x1e_typec_dp;
     auto *st = __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE);

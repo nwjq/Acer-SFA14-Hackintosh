@@ -172,69 +172,63 @@ static void testDisplayPower() {
         s.reading = true;
         s.received(buf, sizeof(buf));
     };
-    auto command = [&](bool boot, bool display) {
-        return s.next(true, target, acer_dp::portCommand(s, boot, display));
-    };
+    auto command = [&]() { return s.next(true, target, true); };
     s.step = S::Capability;
-    receive(S::kDone, {0x46, 0x40, 0, 0, 2, 0x10});
-    assert(s.canReadPdos && s.numConn == 2);
+    receive(S::kDone, {0x46, 0x40, 0, 0, 2, 0});
+    assert(s.numConn == 2);
     s.step = S::Status;
     receive(S::kDone, {0, 0, 0x2b, 0x20, 0xe1, 0x84, 3, 0x53, 2});
     s.step = S::Idle;
-    assert(acer_dp::receivingPD(s) && !command(false, false));
-    s.canReadPdos = false;
-    assert(!command(true, false));
-    s.canReadPdos = true;
+    assert(!s.next(true, target) && !s.next(false, target, true));
     s.cci = 4;
-    assert(command(true, false) == 0x20012 && target == S::Change);
+    assert(command() == 0x20012 && target == S::Change);
     s.cci = S::kBusy;
-    assert(!command(true, false));
+    assert(!command());
     s.cci = 0;
-    assert(!s.next(false, target, S::ReadSource));
-    assert(command(true, false) == 0x700810010ULL && target == S::SourcePdos);
+    s.notified = true;
+    assert(!command());
+    s.notified = false;
+    auto &p = s.conn[0];
+    for (auto rdo : {0u, 0x43041104u, 0x530384e1u, 0x230320c8u}) {
+        p.request = rdo;
+        assert(command() == 0x2810009);
+    }
+    p.power = 0x13;
+    assert(!command());
+    p.power = 3;
+    p.partnerType = 2;
+    assert(!command());
+    p.partnerType = 1;
+    p.partnerFlags = 0;
+    assert(!command());
+    p.partnerFlags = 1;
+    s.conn[1] = p;
+    assert(command() == 0x2810009 && target == S::SetHost);
     s.sent(target);
-    receive(S::kDone, {0x2c, 0x91, 0xe1, 6, 0x2c, 0xd1, 2, 0,
-                       0x2c, 0xc1, 3, 0, 4, 0xb1, 4, 0});
-    assert(command(true, false) == S::kCommandAck);
+    receive(S::kDone | S::kFailure, {});
+    assert(command() == S::kCommandAck);
     s.sent(target);
     receive(S::kAck, {});
-    for (auto rdo : {0x43041104u, 0x530384e1u, 0x230320c8u}) {
-        s.conn[0].request = rdo;
-        assert(command(true, false) == 0x2810009);
-        assert(command(false, true) == 0x2810009);
-    }
-    s.sourcePdos[0] ^= 1;
-    assert(command(true, false) == 0x2810009);
-    s.sourcePdos[0] &= ~(1u << 25);
-    assert(!command(true, false));
+    assert(p.requestedHost && !s.conn[1].requestedHost);
+    assert(command() == 0x2820009 && target == S::SetHost);
+    s.sent(target);
+    receive(S::kDone, {});
+    assert(command() == S::kCommandAck);
+    s.sent(target);
+    receive(S::kAck, {});
+    assert(s.conn[1].requestedHost && !command());
+    s.cci = 2;
+    assert(command() == 0x10012 && target == S::Change);
+    s.sent(target);
+    receive(S::kDone | 2, {0, 0, 0, 0});
+    assert(!p.requestedHost && !p.connected && s.conn[1].requestedHost);
+}
+
+static void testDdc() {
     uint8_t edid[128] = {};
     assert(!acer_dp::arcIdentity(edid, 128));
     edid[8]=0x4a; edid[9]=0x8b; edid[10]=0x46; edid[11]=0x7f;
     assert(acer_dp::arcIdentity(edid, 128) && !acer_dp::arcIdentity(edid, 16));
-    auto &p = s.conn[0];
-    p.power = 0x13;
-    assert(!command(false, true) && !acer_dp::receivingPD(s));
-    p.power = 3;
-    p.partnerType = 2;
-    assert(!command(false, true));
-    p.partnerType = 1;
-    assert(!command(false, false));
-    assert(command(false, true) == 0x2810009 && target == S::SetHost);
-    s.sent(target);
-    receive(S::kDone | S::kFailure, {});
-    assert(command(false, true) == S::kCommandAck);
-    s.sent(target);
-    receive(S::kAck, {});
-    assert(s.step == S::Idle && !command(false, true));
-    s.cci = 2;
-    assert(command(false, true) == 0x10012 && target == S::Change);
-    s.sent(target);
-    receive(S::kDone | 2, {0, 0, 0, 0});
-    assert(!s.requestedHost && !s.queriedPdos && !s.sourcePdos[0]);
-    assert(!acer_dp::receivingPD(s));
-}
-
-static void testDdc() {
     uint8_t msg[] = {0x51,0x82,1,0x10};
     assert(acer_dp::ddcXor(0x6e,msg,4)==0xac);
     uint8_t data[] = {0x6e,0x88,2,0,0x10,0,0,100,0,55,0};

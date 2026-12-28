@@ -2,7 +2,7 @@
 # Run on the SFA14-11 as root with the OEM firmware directory and built bundle.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-[[ $EUID == 0 && ( $# == 2 || $# == 3 ) ]] || { echo "sudo bash $0 FIRMWARE_DIR X1EAudio.driver [DISPLAY_FIRMWARE_DIR]" >&2; exit 2; }
+[[ $EUID == 0 && $# == 2 ]] || { echo "sudo bash $0 FIRMWARE_DIR X1EAudio.driver" >&2; exit 2; }
 [[ "$(sysctl -n hw.model)" == Mac16,8 ]]
 ioreg -p IODeviceTree -l -w0 | grep -F 'Acer SFA14-11 Keyboard' >/dev/null
 sysctl -n debug.x1e_audio_status | grep '^mode=1 ' >/dev/null
@@ -15,20 +15,9 @@ plist=/Library/LaunchDaemons/$label.plist
 helper=/usr/local/libexec/acer-start-audio
 codesign --verify --strict "$2"
 test -s "$2/Contents/MacOS/X1EAudio"
-if [[ $# == 3 ]]; then
-    (cd "$3" && shasum -a 256 -c - <<'SUMS'
-cb40fa0515cf306adc4b3bd235aa453c7fe9cbf8b64fde2bf48b56f9b5cf57c8  adsp_dtbs.elf
-7aae722ca78a301eaa44d25555a4b889ed2e9d7d8096eaf13864c834f54f83b2  qcadsp8380.mbn
-SUMS
-    )
-    install -d -m 755 "$fw/display"
-    for f in adsp_dtbs.elf qcadsp8380.mbn; do
-        if ! cmp -s "$3/$f" "$fw/display/$f"; then install -m 644 "$3/$f" "$fw/display/$f"; fi
-    done
-fi
 install -d "$fw" "$base/LENOVO" /usr/local/libexec
+test -s "$1/adsp_dtbs.elf" && test -s "$1/qcadsp8380.mbn" || { echo "Incomplete ADSP pair in $1" >&2; exit 1; }
 for f in adsp_dtbs.elf qcadsp8380.mbn; do
-    test -s "$1/$f"
     if ! cmp -s "$1/$f" "$fw/$f"; then install -m 644 "$1/$f" "$fw/$f"; fi
 done
 # Existing kernels look here unless adsp-fw is set. Never replace another board's files.
