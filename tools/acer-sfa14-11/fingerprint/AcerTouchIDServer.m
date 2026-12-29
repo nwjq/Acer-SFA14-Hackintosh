@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Mesa XPC and operation lifecycle adapted from UniXNU/NativeTouchID efd6177.
+#import "AcerNativeTouchID.h"
+#include <CommonCrypto/CommonDigest.h>
+#include <stdatomic.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// The Realtek USB protocol supplies a local match, not a SEP/ACM credential.
+// Credential and keybag requests fail closed. Never claim that a keybag was
+// unlocked, or that an ACM credential exists, based on a USB match alone.
+@interface AcerTouchIDServer : BiometricKitXPCServer {
+    dispatch_queue_t _hardware;
+    atomic_uint_fast64_t _generation;
+    AcerNativeTouchID *_sensor;
+    uid_t _owner;
+    int _catalogError;
+    NSUUID *_catalogUUID;
+    BiometricOperation *_operation;
+}
+- (int)refresh;
+- (void)shutdownWithCompletion:(dispatch_block_t)completion;
+@end
+
+@implementation AcerTouchIDServer
+- (instancetype)init {
+    self=[super init];
+    if (!self) return nil;
+    _hardware=dispatch_queue_create("org.unixnu.acer.touchid.hardware",DISPATCH_QUEUE_SERIAL);
+    atomic_init(&_generation,0);
+    _catalogUUID=NSUUID.UUID;
+    _catalogError=ENODEV;
+    [self refresh];
+    [self cacheAccessories];
+    return self;
+}
+
+- (int)refresh {
+    if (_sensor) return _catalogError;
+    int err=0;
+    AcerNativeTouchID *sensor=[AcerNativeTouchID openForConsoleWithError:&err];
+    struct stat console;
+    uid_t uid=!stat("/dev/console",&console) ? console.st_uid : 0;
+    NSRecursiveLock *lock=[self catacombLock];
+    [lock lock];
+    // Bindings are the sole catalog. Never adopt unowned Windows templates or
+    // Apple's unrelated catacomb identities.
+    for (BiometricKitIdentity *ident in [[super identities] copy]) [super removeIdentityObject:ident];
+    _catalogError=sensor ? 0 : err;
+    _owner=uid;
+    if (sensor) for (BiometricKitIdentity *ident in [sensor identitiesOfUser:uid]) [super addIdentityObject:ident];
+    [sensor closeSession];
+    [self setTemplatesAtBoot:[super identitiesCount]!=0];
+    [lock unlock];
+    return _catalogError;
+}
+
+- (int)syncTemplateListForUser:(uint32_t)uid {
+    int rc=[self refresh];
+    return rc ?: (uid==_owner || uid==UINT32_MAX ? 0 : EPERM);
+}
+- (int)loadCatacombForUser:(uint32_t)uid { return [self syncTemplateListForUser:uid]; }
+- (int)checkCatacombForUser:(uint32_t)uid { return [self syncTemplateListForUser:uid]; }
+- (int)saveCatacombForComponents:(NSArray *)components { (void)components; return 0; }
+- (int)saveCatacombForIdentity:(BiometricKitIdentity *)ident { (void)ident; return 0; }
+- (int)performGetCatacombGroupStateCommand:(NSMutableData *)buf { [buf setLength:0]; return 0; }
+- (int)performGetCatacombStateCommand:(NSMutableData *)buf {
+    if (!buf) return EINVAL;
+    [buf setLength:0];
+    if (_catalogError) return _catalogError;
+    struct sheng_catacomb_state records[2]={{UINT32_MAX,3},{_owner,3}};
+    [buf appendBytes:records length:sizeof(records)];
+    return 0;
+}
+- (int)performGetCatacombUUIDCommand:(uint32_t)uid outUUID:(NSUUID **)out {
+    if (!out || (uid!=_owner && uid!=UINT32_MAX)) return EINVAL;
+    // This UUID identifies this service instance; no keybag credential uses it.
+    *out=_catalogUUID;
+    return _catalogError;
+}
+- (int)performGetCatacombHashCommand:(uint32_t)uid outHash:(NSData **)out {
+    if (!out) return EINVAL;
+    NSMutableData *data=NSMutableData.data;
+    int rc=[self performGetIdentitiesListCommand:uid outBuffer:data];
+    if (rc) return rc;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes,(CC_LONG)data.length,digest);
+    *out=[NSData dataWithBytes:digest length:sizeof(digest)];
+    return 0;
+}
+- (int)performGetIdentitiesListCommand:(uint32_t)uid outBuffer:(NSMutableData *)buf {
+    if (!buf) return EINVAL;
+    [buf setLength:0];
+    int rc=[self syncTemplateListForUser:uid];
+    if (rc) return rc;
+    for (BiometricKitIdentity *ident in [super identitiesOfUser:_owner]) {
+        struct sheng_sep_ident record={.uid=ident.userID};
+        [ident.uuid getUUIDBytes:record.uuid];
+        [buf appendBytes:&record length:sizeof(record)];
+    }
+    return 0;
+}
+- (int)performGetIdentityRecordsCommand:(NSMutableData *)buf {
+    if (!buf) return EINVAL;
+    [buf setLength:0];
+    int rc=[self refresh];
+    if (rc) return rc;
+    for (BiometricKitIdentity *ident in [super identitiesOfUser:_owner]) {
+        struct sheng_identity_record record={.ident.uid=ident.userID,.flags=1};
+        [ident.uuid getUUIDBytes:record.ident.uuid];
+        [buf appendBytes:&record length:sizeof(record)];
+    }
+    return 0;
+}
+- (int)performRequestMaxIdentityCountCommand:(uint32_t *)count {
+    if (!count) return EINVAL;
+    *count=fingers;
+    return 0;
+}
+- (int)performGetFreeIdentityCountCommand:(uint32_t)uid outCount:(uint32_t *)count {
+    if (!count) return EINVAL;
+    *count=0;
+    if (_sensor) return EBUSY;
+    int err;
+    AcerNativeTouchID *sensor=[AcerNativeTouchID openForConsoleWithError:&err];
+    if (!sensor) return err;
+    int rc=[sensor performGetFreeIdentityCountCommand:uid outCount:count];
+    [sensor closeSession];
+    return rc;
+}
+- (int)performGetFreeIdentityCountCommand:(uint32_t)uid group:(const void *)group outCount:(uint32_t *)count {
+    (void)group; return [self performGetFreeIdentityCountCommand:uid outCount:count];
+}
+- (int)performGetTemplatesValidityCommand:(uint32_t)uid isValid:(BOOL *)valid {
+    if (!valid) return EINVAL;
+    int rc=[self syncTemplateListForUser:uid];
+    *valid=!rc;
+    return rc;
+}
+- (int)performGetDeviceHardwareStateCommand:(uint32_t *)state {
+    if (!state) return EINVAL;
+    int rc=[self refresh];
+    *state=rc ? 0 : 2;
+    return rc;
+}
+- (int)performGetBiometrickitdInfoCommand:(struct sheng_daemon_info *)info {
+    if (!info) return EINVAL;
+    *info=(struct sheng_daemon_info){.version=1,.status=0,.max_templates=fingers,.sensor_id=0x32749003};
+    return 0;
+}
+- (int)performGetBioDeviceListCommand:(NSMutableData *)buf {
+    if (!buf) return EINVAL;
+    // NativeTouchID's built-in 44-byte Mesa accessory record.
+    uint32_t record[11]={1,0,0,0,0,1,0,0,0,0,6};
+    [buf setData:[NSData dataWithBytes:record length:sizeof(record)]];
+    return 0;
+}
+- (int)performIsXARTAvailableCommand:(BOOL *)available { if (available) *available=NO; return 0; }
+- (BOOL)getEnabledForUnlock { return NO; }
+- (int)performGetSKSLockStateCommand:(uint32_t)uid outState:(uint32_t *)state {
+    (void)uid;
+    if (!state) return EINVAL;
+    *state=0; // No secure credential transport.
+    return 0;
+}
+- (int)performGetProtectedConfigCommand:(uint32_t)uid outSetCfg:(UserProtectedConfig **)set
+                       outEffectiveCfg:(UserProtectedConfig **)effective {
+    if (uid!=_owner) return EPERM;
+    UserProtectedConfig *cfg=UserProtectedConfig.new;
+    cfg.unlockEnabled=0; cfg.identificationEnabled=1; cfg.loginEnabled=0; cfg.applePayEnabled=0;
+    if (set) *set=cfg;
+    if (effective) *effective=cfg;
+    return 0;
+}
+- (int)performGetSystemProtectedConfigCommand:(SystemProtectedConfig **)out {
+    if (!out) return EINVAL;
+    SystemProtectedConfig *cfg=SystemProtectedConfig.new;
+    cfg.biometryEnabled=1; cfg.identificationEnabled=1; cfg.unlockEnabled=0; cfg.loginEnabled=0;
+    *out=cfg;
+    return 0;
+}
+- (int)performSetProtectedConfigCommand:(uint32_t)uid cfg:(UserProtectedConfig *)cfg authData:(const void *)auth {
+    (void)uid; (void)cfg; (void)auth; return ENOTSUP;
+}
+- (int)performSetSystemProtectedConfigCommand:(SystemProtectedConfig *)cfg authData:(const void *)auth {
+    (void)cfg; (void)auth; return ENOTSUP;
+}
+- (int)performDropUnlockTokenCommand { return ENOTSUP; }
+- (int)performForceBioLockoutCommand:(uint32_t)uid { (void)uid; return ENOTSUP; }
+- (int)performPresenceDetectCommand:(BiometricPresenceDetectOperation *)op { (void)op; return ENOTSUP; }
+
+- (int)begin:(BiometricOperation *)op sensor:(AcerNativeTouchID **)out {
+    if (!op || !op.client) return EINVAL;
+    if (_operation) return EBUSY;
+    int err;
+    AcerNativeTouchID *sensor=[AcerNativeTouchID openForConsoleWithError:&err];
+    if (!sensor) return err;
+    _sensor=sensor;
+    _operation=op;
+    *out=sensor;
+    return 0;
+}
+- (void)finish:(BiometricOperation *)op sensor:(AcerNativeTouchID *)sensor {
+    [sensor closeSession];
+    if (_operation!=op) return;
+    _sensor=nil;
+    _operation=nil;
+    [self refresh];
+    if (op.status==4) {
+        uint32_t message=op.cancelledMessage;
+        if (message) [self sendStatusMessage:message toClient:op.client];
+    }
+    [self switchToNextBioOperation:YES];
+}
+- (int)performEnrollCommand:(BiometricEnrollOperation *)op {
+    if (!op || (op.userID && op.userID!=_owner)) return EINVAL;
+    AcerNativeTouchID *sensor;
+    int rc=[self begin:op sensor:&sensor];
+    if (rc) return rc;
+    uint64_t gen=atomic_fetch_add(&_generation,1)+1;
+    dispatch_queue_t cmd=[self cmdDispatchQueue];
+    dispatch_async(_hardware, ^{
+        @autoreleasepool {
+            BiometricKitIdentity *identity=nil;
+            int result=[sensor enrollWithFeedback:^(uint32_t status) {
+                dispatch_async(cmd, ^{
+                    if (atomic_load(&self->_generation)==gen) [self sendStatusMessage:status toClient:op.client];
+                });
+            } identity:&identity];
+            dispatch_async(cmd, ^{
+                if (atomic_load(&self->_generation)==gen) {
+                    [op.client enrollResult:result==OK ? identity : nil details:@{@"AcerReaderStatus":@(result)}];
+                    [self updateEnrollmentChangedNotification:result==OK];
+                }
+                [self finish:op sensor:sensor];
+            });
+        }
+    });
+    return 0;
+}
+- (NSData *)pullAlignmentData { return [_sensor pullAlignmentData]; }
+- (int)enrollContinue { return [_sensor enrollContinue]; }
+- (int)performMatchCommand:(BiometricMatchOperation *)op {
+    if (!op || (op.userID && op.userID!=_owner)) return EINVAL;
+    if (op.forUnlock || op.forCredentialSet || op.forPreArm || op.acmContext.length) return ENOTSUP;
+    AcerNativeTouchID *sensor;
+    int rc=[self begin:op sensor:&sensor];
+    if (rc) return rc;
+    uint64_t gen=atomic_fetch_add(&_generation,1)+1;
+    dispatch_queue_t cmd=[self cmdDispatchQueue];
+    dispatch_async(_hardware, ^{
+        @autoreleasepool {
+            BiometricKitIdentity *ident=nil;
+            int result=[sensor identifyWithin:30000 identity:&ident];
+            BOOL allowed=result==OK && sheng_selected_blob_allows(op.selectedIdentitiesBlob,ident.userID,ident.uuid);
+            dispatch_async(cmd, ^{
+                if (atomic_load(&self->_generation)==gen) {
+                    [op.client matchResult:allowed ? ident : nil details:@{
+                        @"BKMatchDetailUnlocked":@NO,@"BKMatchDetailCredentialAdded":@NO,
+                        @"BKMatchDetailLockoutState":@0,@"BKMatchDetailResultIgnored":@(!allowed),
+                        @"AcerReaderStatus":@(result)}];
+                }
+                [self finish:op sensor:sensor];
+            });
+        }
+    });
+    return 0;
+}
+- (int)performCancelCommand {
+    atomic_fetch_add(&_generation,1);
+    [_sensor performCancelCommand];
+    return 0;
+}
+- (int)performRemoveIdentityCommand:(const struct sheng_sep_ident *)ident {
+    if (!ident || ident->uid!=_owner) return EPERM;
+    if (_sensor) return EBUSY;
+    int err;
+    AcerNativeTouchID *sensor=[AcerNativeTouchID openForConsoleWithError:&err];
+    if (!sensor) return err;
+    int result=[sensor removeEnrolledIdentity:[[NSUUID alloc] initWithUUIDBytes:ident->uuid]];
+    [sensor closeSession];
+    [self refresh];
+    return result==OK ? 0 : result==MISSING ? ENOENT : EIO;
+}
+- (int)performRemoveUserDataCommand:(uint32_t)uid {
+    (void)uid;
+    // Bulk deletion must not erase templates belonging to Windows/other users.
+    return ENOTSUP;
+}
+- (int)updateIdentity:(BiometricKitIdentity *)ident {
+    if (ident.userID!=_owner || !ident.uuid) return EPERM;
+    if (_sensor) return EBUSY;
+    int err;
+    AcerNativeTouchID *sensor=[AcerNativeTouchID openForConsoleWithError:&err];
+    if (!sensor) return err;
+    int result=[sensor renameEnrolledIdentity:ident.uuid name:ident.name];
+    [sensor closeSession];
+    [self refresh];
+    return result==OK ? 0 : EIO;
+}
+- (void)shutdownWithCompletion:(dispatch_block_t)completion {
+    dispatch_async([self cmdDispatchQueue], ^{
+        [self performCancelCommand];
+        // Drain the worker and its catalog cleanup before launchd replaces us.
+        dispatch_async(self->_hardware, ^{
+            dispatch_async([self cmdDispatchQueue], completion);
+        });
+    });
+}
+- (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
+    // Preserve Apple's entitlement and audit-token validation.
+    return [super listener:listener shouldAcceptNewConnection:connection];
+}
+@end
+
+static dispatch_source_t shutdownSignals[2];
+
+int main(int argc, char **argv) {
+    (void)argc; (void)argv;
+    @autoreleasepool {
+        if (geteuid()) return EPERM;
+        AcerTouchIDServer *server=AcerTouchIDServer.new;
+        NSXPCListener *listener=[[NSXPCListener alloc] initWithMachServiceName:@"com.apple.biometrickitd"];
+        dispatch_queue_t queue=dispatch_queue_create("org.unixnu.acer.touchid.xpc",DISPATCH_QUEUE_SERIAL);
+        [listener _setQueue:queue];
+        listener.delegate=server;
+        [listener resume];
+        int signals[2]={SIGTERM,SIGINT};
+        for (unsigned i=0;i<2;i++) {
+            signal(signals[i],SIG_IGN);
+            shutdownSignals[i]=dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,signals[i],0,dispatch_get_main_queue());
+            dispatch_source_set_event_handler(shutdownSignals[i], ^{
+                [listener invalidate];
+                [server shutdownWithCompletion:^{ exit(0); }];
+            });
+            dispatch_resume(shutdownSignals[i]);
+        }
+        NSLog(@"Acer NativeTouchID XPC ready (Realtek, identification only)");
+        [[NSRunLoop currentRunLoop] run];
+    }
+    return 0;
+}

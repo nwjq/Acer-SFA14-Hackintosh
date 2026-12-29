@@ -2,7 +2,7 @@
 
 2026-12-21 · [上游能力探索仓库](upstream-capabilities.md) · [宏碁实测](acer-sfa14-11.md) · [产品里程碑](../../MILESTONES.md)
 
-**安装优先参考一加平板 2 Pro，指纹已接入 NativeTouchID 进程内目录，系统解锁未接通。** 下文区分外部项目公开能力和宏碁实测。本次调研不改变本期 65 项范围或验收状态。
+**安装优先参考一加平板 2 Pro，指纹已接入 NativeTouchID 系统目录与识别服务，系统解锁未接通。** 下文区分外部项目公开能力和宏碁实测。本次调研不改变本期 65 项范围或验收状态。
 
 ## 安装与恢复
 
@@ -27,17 +27,21 @@
 
 内置电源键读头的 USB ID 为 `3274:9003`，Windows 匹配 `microarraymocwbdi.inf`，macOS 识别为 Realtek USB2.0 Finger Print Bridge。[libfprint 开发版设备表](https://fprint.freedesktop.org/supported-devices.html)已列出该型号。[宏碁驱动](../../tools/acer-sfa14-11/fingerprint)通过 IOKit 访问内置 USB 接口，通信协议参考 [Realtek MOC 驱动](https://gitlab.freedesktop.org/libfprint/libfprint/-/blob/master/libfprint/drivers/realtek/realtek.c)。
 
-**12 月 29 日，宏碁已装读头驱动及 NativeTouchID 目录组件。** 旧版管理应用、后台服务、授权插件和自定义锁屏规则已移除。桌面登录、解锁和 sudo 仍由系统处理。没有改动系统认证服务或密钥包。
+**12 月 29 日，已部署 NativeTouchID 的 Realtek 目录与 XPC 服务。系统解锁仍未接通。** 系统设置已经通过 Apple 客户端发现内置读头、读取设备状态和空目录，并通过密码验证进入原生指纹采样页；点击取消可释放会话。真人录入、识别、改名和删除按[测试步骤](../../tools/acer-sfa14-11/fingerprint/TESTING.md)验收。
 
 | 模块 | 实现及状态 |
 | --- | --- |
-| `/usr/local/lib/libAcerFingerprintReader.dylib` | [原有 USB 驱动](../../tools/acer-sfa14-11/fingerprint/Reader.h)，新接口可按毫秒超时、取消、报告匹配到的绑定序号和物理占用数。原 C 接口保留 |
-| `/usr/local/lib/libAcerNativeTouchID.dylib` | [上游代码范围](../../tools/acer-sfa14-11/fingerprint/NativeTouchID)和[宏碁适配](../../tools/acer-sfa14-11/fingerprint/AcerNativeTouchID.m)。调用方进程内的 BiometricKit 指纹目录，按需打开读头，关闭会话释放互斥锁 |
-| macOS 触控 ID | 系统仍运行原有 `biometrickitd`。系统设置、锁屏和应用授权尚未接到这份目录。没有独立 App，也没有新增常驻进程 |
+| USB 读头库 | `libAcerFingerprintReader.dylib`：9 次录入、芯片内匹配、按指定标签删除、超时和取消。物理容量 10 槽，不收编未知模板 |
+| 本机目录库 | `libAcerNativeTouchID.dylib`：本地账户与已独立核验的读头标签关联，原子改名，拒绝过期绑定；旧 C 接口保留 |
+| 原生 XPC 服务 | `acer-biometrickitd`：基于上游 `BiometricKitXPCServer`，提供设备、目录、录入反馈和普通识别；Apple 基类检查客户端权限。空闲释放 USB，会话冲突返回忙 |
+| 终端测试 | `sudo acer-fingerprint status/enroll/identify/rename/remove`；无需另装图形应用 |
+| macOS 系统授权 | 尚未实现。解锁、预授权和带 ACM 上下文的请求当前返回不支持 |
 
-**存储。** 模板由 Realtek 芯片保存、比对。主机的 `/var/db/sfa14-fingerprint` 只保留本地账户和读头标签的关联。目录不接收其他账户、未知标签或未验证的绑定。新录入需要在桌面解锁期间完成采样和再次比对，删除仅针对指定绑定。两者尚待真人验证。
+安装包位于宏碁 `/usr/local/libexec/acer-touchid`。安装器检查 26C62、X1E 平台、读头、签名和无触摸检查后才替换服务。由于当前没有上游的 `/usr/libexec` 覆盖挂载，宏碁在 Data 卷注册 `org.unixnu.acer.biometrickitd`，停用 Apple 原任务后使用同一个 Mach 服务名。回退命令见测试文档。未修改系统认证规则、Apple 二进制或密钥包。
 
-**构建和无触摸检查。** 在仓库根目录运行 `bash tools/acer-sfa14-11/fingerprint/build.sh "$out"`。产物包括两个 arm64 动态库、上游许可证和 `check-reader`。检查程序和两个库放在同一个受保护目录下，在宏碁上以管理员权限运行检查程序，以便读取仅 root 可读的绑定。程序不执行录入和删除。安装的上游许可证位于 `/usr/local/share/licenses/AcerNativeTouchID/LICENSE`。私有框架接口按 26C62 核对，系统更新后需要复查。
+**存储。** 模板保存在 Realtek 芯片，主机 `/var/db/sfa14-fingerprint` 只保存 root 可读的账户关联、名称和创建时间。新录入须在桌面解锁期间完成九次采样及再次匹配；取消或核验失败撤回本次新模板。旧失效绑定继续保留为 `.inactive`，不清空传感器。
+
+**构建和证据。** `bash tools/acer-sfa14-11/fingerprint/build.sh "$out"` 输出两个 arm64 动态库、XPC 服务、CLI、两个检查程序、安装器和上游许可证。实机连续目录检查、互斥、取消、无权限 XPC 拒绝与 LocalAuthentication 不可用检查通过。真实手指相关行为仍待验，不能以无触摸检查替代。私有框架接口按 26C62 核对，系统更新后须复查。
 
 ## 其他可追踪的仓库
 

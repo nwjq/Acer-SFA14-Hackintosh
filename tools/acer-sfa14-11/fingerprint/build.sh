@@ -21,8 +21,15 @@ objc=(xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc 
 "${objc[@]}" -dynamiclib -install_name "@rpath/$catalog" AcerNativeTouchID.m \
     -lAcerFingerprintReader -o "$out/$catalog"
 "${objc[@]}" check.m -lAcerNativeTouchID -lAcerFingerprintReader -o "$out/check-reader"
-for f in "$catalog" check-reader; do
+"${objc[@]}" cli.m -lAcerNativeTouchID -o "$out/acer-fingerprint"
+"${objc[@]}" AcerTouchIDServer.m -lAcerNativeTouchID -o "$out/acer-biometrickitd"
+"${objc[@]}" check-native.m -framework LocalAuthentication -o "$out/check-native"
+for f in "$catalog" check-reader acer-fingerprint acer-biometrickitd check-native; do
     codesign --force -s - "$out/$f"
     codesign --verify --strict "$out/$f"
 done
 cp NativeTouchID/LICENSE "$out/NativeTouchID.LICENSE"
+cp install.sh TESTING.md "$out/"
+(cd "$out"; shasum -a 256 libAcerFingerprintReader.dylib libAcerNativeTouchID.dylib \
+    acer-fingerprint acer-biometrickitd check-reader check-native install.sh TESTING.md \
+    NativeTouchID.LICENSE > SHA256SUMS)

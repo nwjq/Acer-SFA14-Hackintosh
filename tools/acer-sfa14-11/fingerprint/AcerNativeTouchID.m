@@ -37,7 +37,10 @@ static bool unlocked(uid_t uid) {
     for (NSDictionary *user in users) {
         if ([user[@"kCGSSessionOnConsoleKey"] boolValue] && [user[@"kCGSessionLoginDoneKey"] boolValue] &&
             [user[@"kCGSSessionUserIDKey"] isEqual:@(uid)])
-            return [user[@"CGSSessionScreenIsLocked"] isEqual:@NO];
+            // WindowServer omits this key on an unlocked desktop (26C62).
+            // It publishes true while locked. A non-boolean value is invalid.
+            return !user[@"CGSSessionScreenIsLocked"] ||
+                   [user[@"CGSSessionScreenIsLocked"] isEqual:@NO];
     }
     return false;
 }
@@ -161,7 +164,13 @@ static NSUUID *identityUUID(const char tag[tagSize]) {
             strspn(tag.UTF8String+3,"0123456789abcdef")!=tagSize-4) return EINVAL;
         for (unsigned j=0;j<i;j++) if (!memcmp(_tags[j],tag.UTF8String,tagSize)) return EEXIST;
         memcpy(_tags[i],tag.UTF8String,tagSize);
-        if (![self addTemplate:i date:[NSDate dateWithTimeIntervalSince1970:st.st_birthtime]]) return EIO;
+        id created=rec[@"created"];
+        if (created && ![created isKindOfClass:NSDate.class]) return EINVAL;
+        BiometricKitIdentity *identity=[self addTemplate:i date:created ?: [NSDate dateWithTimeIntervalSince1970:st.st_birthtime]];
+        if (!identity) return EIO;
+        id name=rec[@"name"];
+        if (name && (![name isKindOfClass:NSString.class] || ![name length] || [name length]>128)) return EINVAL;
+        if (name) identity.name=name;
     }
     return 0;
 }
@@ -210,7 +219,7 @@ static bool stopped(void *opaque) {
     *identity=nil;
     @synchronized(self) {
         if (atomic_load(&_enrolling)) return REJECT;
-        atomic_store(&_cancelled,false);
+        if (atomic_load(&_cancelled)) return CANCELLED;
         if ([self verifyMesaCatalog]) return DEVICE;
         unsigned index;
         void *ctx=(__bridge void *)self;
@@ -256,7 +265,7 @@ static bool feedback(void *opaque, int count, bool retry) {
     if (_catalogStartupError) return _catalogStartupError;
     if ((op.userID && op.userID!=_uid) || !unlocked(_uid)) return EPERM;
     if (atomic_exchange(&_enrolling,true)) return EBUSY;
-    atomic_store(&_cancelled,false);
+    if (atomic_load(&_cancelled)) { atomic_store(&_enrolling,false); return ECANCELED; }
     BiometricKitXPCExportedClientObject *client=op.client;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
@@ -275,7 +284,7 @@ static bool feedback(void *opaque, int count, bool retry) {
     if (!identity) return DEVICE;
     *identity=nil;
     if (!unlocked(_uid) || atomic_exchange(&_enrolling,true)) return REJECT;
-    atomic_store(&_cancelled,false);
+    if (atomic_load(&_cancelled)) { atomic_store(&_enrolling,false); return CANCELLED; }
     @try {
         return [self captureEnrollment:handler identity:identity];
     } @finally {
@@ -307,12 +316,20 @@ static bool feedback(void *opaque, int count, bool retry) {
         void *ctx=(__bridge void *)self;
         int rc=readerEnrollWithContext(pending[i],feedback,enrollmentStopped,ctx);
         _feedback=nil;
-        if (rc!=OK) return rc;
+        if (rc!=OK) {
+            // A failed final USB acknowledgement can leave the freshly
+            // committed slot behind. Only remove this operation's random tag.
+            ReaderInventory inv;
+            if (rc!=DUPLICATE && readerInventory(pending,&inv)==OK && (inv.present & (1u<<i)))
+                if (readerRemove(pending[i])!=OK) return DEVICE;
+            return rc;
+        }
         unsigned matched;
         rc=readerIdentify(pending,30000,enrollmentStopped,ctx,&matched);
         if (rc==OK && (matched!=i || enrollmentStopped(ctx))) rc=CANCELLED;
         if (rc==OK) {
-            NSDictionary *rec=@{@"tag":tag,@"owner":_owner,@"verified":@YES};
+            NSDictionary *rec=@{@"tag":tag,@"owner":_owner,@"verified":@YES,
+                @"name":[self nextDefaultFingerNameForUser:_uid],@"created":NSDate.date};
             NSData *data=[NSPropertyListSerialization dataWithPropertyList:rec
                  format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
             const char *name=binding(i).fileSystemRepresentation;
@@ -354,6 +371,37 @@ static bool feedback(void *opaque, int count, bool retry) {
                 _catalogStartupError=errno;
                 return DEVICE;
             }
+            return OK;
+        }
+        return MISSING;
+    }
+}
+
+- (int)renameEnrolledIdentity:(NSUUID *)uuid name:(NSString *)name {
+    if (![name isKindOfClass:NSString.class] || !name.length || name.length>128) return REJECT;
+    @synchronized(self) {
+        if ([self verifyMesaCatalog]) return DEVICE;
+        if (!unlocked(_uid)) return REJECT;
+        for (BiometricKitIdentity *ident in [self identitiesOfUser:_uid]) {
+            if (![ident.uuid isEqual:uuid]) continue;
+            unsigned i=(unsigned)ident.entity-1;
+            if (i>=fingers) return DEVICE;
+            NSDictionary *rec=@{@"tag":@(_tags[i]),@"owner":_owner,@"verified":@YES,
+                @"name":name,@"created":ident.creationTime};
+            NSData *data=[NSPropertyListSerialization dataWithPropertyList:rec
+                format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+            // Create beside the binding, then atomically replace it. Never
+            // truncate the sole association between an account and a template.
+            NSString *temp=[NSString stringWithFormat:@".rename-%@",NSUUID.UUID.UUIDString];
+            int fd=data ? openat(_directory,temp.UTF8String,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600) : -1;
+            if (fd<0) return DEVICE;
+            BOOL saved=write(fd,data.bytes,data.length)==(ssize_t)data.length && fsync(fd)==0;
+            close(fd);
+            if (saved && unlocked(_uid)) saved=renameat(_directory,temp.UTF8String,
+                _directory,binding(i).fileSystemRepresentation)==0;
+            else saved=NO;
+            if (!saved) { unlinkat(_directory,temp.UTF8String,0); return DEVICE; }
+            ident.name=name;
             return OK;
         }
         return MISSING;

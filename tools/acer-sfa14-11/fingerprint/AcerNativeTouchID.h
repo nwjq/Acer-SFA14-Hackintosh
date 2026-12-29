@@ -6,6 +6,7 @@
 // Local hardware component. No listener, authentication tokens or system
 // policy changes. Each instance holds one console owner's sensor session.
 // Reader methods are synchronous. Cancellation can come from another thread.
+// Cancellation is terminal for a session; close and reopen before another capture.
 @interface AcerNativeTouchID : BiometricKitXPCServer
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
@@ -24,5 +25,6 @@
 - (int)identifyWithin:(uint32_t)milliseconds identity:(BiometricKitIdentity **)identity;
 - (int)enrollWithFeedback:(void (^)(uint32_t status))feedback identity:(BiometricKitIdentity **)identity;
 - (int)removeEnrolledIdentity:(NSUUID *)uuid;
+- (int)renameEnrolledIdentity:(NSUUID *)uuid name:(NSString *)name;
 - (int)performCancelCommand;
 @end

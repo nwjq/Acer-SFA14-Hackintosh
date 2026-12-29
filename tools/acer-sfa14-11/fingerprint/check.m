@@ -36,6 +36,20 @@ static int inspect(AcerNativeTouchID *dev, uid_t uid, NSData **previous) {
     Tags empty={0};
     unsigned index=0;
     if (readerIdentify(empty,400,cancel,NULL,&index)!=CANCELLED || index!=UINT32_MAX) return 8;
+    // Cancellation before a queued worker starts must remain cancelled.
+    [dev performCancelCommand];
+    BiometricKitIdentity *match=nil;
+    if ([dev identifyWithin:400 identity:&match]!=CANCELLED || match) return 9;
+    NSUUID *uuid=NSUUID.UUID;
+    if (!sheng_selected_blob_allows(nil,uid,uuid) ||
+        sheng_selected_blob_allows([NSData dataWithBytes:"x" length:1],uid,uuid)) return 10;
+    struct { uint32_t count; struct sheng_sep_ident ident; } __attribute__((packed)) selected={.count=1,.ident.uid=uid};
+    [uuid getUUIDBytes:selected.ident.uuid];
+    NSData *blob=[NSData dataWithBytes:&selected length:sizeof(selected)];
+    if (!sheng_selected_blob_allows(blob,uid,uuid) || sheng_selected_blob_allows(blob,uid+1,uuid) ||
+        sheng_selected_blob_allows(blob,uid,NSUUID.UUID)) return 11;
+    selected.count=2;
+    if (sheng_selected_blob_allows([NSData dataWithBytes:&selected length:sizeof(selected)],uid,uuid)) return 12;
     printf("native catalog: capacity=%u owner=%lu free=%u valid=%d exclusive=1 cancel=1\n",
            capacity,(unsigned long)all.count,freeCount,valid);
     return 0;
