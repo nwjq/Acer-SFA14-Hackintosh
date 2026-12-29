@@ -108,7 +108,9 @@ void SnapI2CHIDKeyboard::powerKey(uint32_t what)
     if (what == 2u) {
         dispatchKeyboardEvent(now, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardRightShift, 1);
         dispatchKeyboardEvent(now, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardRightShift, 0);
-    } else {
+    } else if ((what & ~1u) == X1EPlatformShared::kLockKey) {
+        dispatchKeyboardEvent(now, kHIDPage_Consumer, kHIDUsage_Csmr_ALTerminalLockOrScreensaver, what & 1u);
+    } else if (what <= 1u) {
         dispatchKeyboardEvent(now, kHIDPage_Consumer, kHIDUsage_Csmr_Power, what);
     }
 }

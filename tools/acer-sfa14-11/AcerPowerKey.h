@@ -1,19 +1,29 @@
 // SPDX-License-Identifier: MIT
-// The power key while the system runs. It is wired to the power chip, which also remembers that it was let go, so that a tap
-// between two looks is not lost. macOS gets it as a HID key and decides what it does: sleep, the dialog when it is held, or
-// whatever its settings say. During a sleep the kernel looks at it, see 0049-x1e-acer-pon-sleep.patch.
+// The PMIC remembers even a tap between polls. Send a short tap as the
+// Mac lock key and leave a held power button to macOS. The sleep patch
+// handles a wake press separately.
 #pragma once
 #include <stdint.h>
 
 namespace acer_power_key {
 
-enum What : uint32_t { kUp, kDown, kLight, kNothing };      // as X1EPlatformShared::powerKeyFn takes them
+enum What : uint32_t { kUp, kDown, kLight, kNothing, kLockUp, kLockDown };
+#ifndef ACER_POWER_KEY_TEST
+static_assert(kLockUp == X1EPlatformShared::kLockKey && kLockDown == (kLockUp | 1u));
+#endif
 
 struct Key {
-    enum { kWaiting, kReady, kHeld, kIgnored } state = kWaiting;
+    enum { kWaiting, kReady, kDeciding, kLock, kHeld, kIgnored } state = kWaiting;
     uint64_t since = 0, lit = 0;
 
-    bool busy() const { return state == kHeld || state == kIgnored; }
+    bool busy() const { return state != kWaiting && state != kReady; }
+
+    What reset()
+    {
+        const What release = state == kLock ? kLockUp : state == kHeld ? kUp : kNothing;
+        *this = Key{};
+        return release;
+    }
 
     // `pressed`: it is down now. `released`: it was let go since the last look. `dark`: every screen is off. `now` in ms, not 0.
     What look(bool pressed, bool released, bool dark, uint64_t now)
@@ -32,10 +42,27 @@ struct Key {
                 state = kIgnored;
                 return dark ? kLight : kNothing;
             }
-            state = kHeld;
-            return kDown;
+            state = kDeciding;
+            [[fallthrough]];
+        case kDeciding:
+            // Do not send Power on first contact. Once sent, it may sleep the
+            // machine even if we immediately follow it with the Lock usage.
+            if (pressed && !released) {
+                if (now - since < 400u) return kNothing;
+                since = now;
+                state = kHeld;
+                return kDown;
+            }
+            state = kLock;
+            since = now;
+            return kLockDown;
+        case kLock:
+            // loginwindow filters short HID pulses. Hold the key logically,
+            // without stalling this work loop or holding the I2C gate.
+            if (now - since < 1000u) return kNothing;
+            state = pressed ? kIgnored : kReady;
+            return kLockUp;
         case kHeld:
-            // macOS takes less than 0.35 s for an accident. The power chip has sorted those out already.
             if (pressed || now - since < 500u) return kNothing;
             state = kReady;
             return kUp;
@@ -107,7 +134,7 @@ static void start()
 // Five times a second with the lid. `up`: the system runs. Whether to look again soon.
 static bool poll(X1EPlatformShared *shared, bool up, bool dark)
 {
-    static bool started;
+    static bool started, deferredReset;
     static uint64_t slept;
     if (!started) {
         started = true;
@@ -117,9 +144,16 @@ static bool poll(X1EPlatformShared *shared, bool up, bool dark)
     const uint64_t now = mach_absolute_time(), away = mach_continuous_time() - now;
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(away > slept ? away - slept : 0u, &ns);
-    if (!up || ns > 100000000u) {
+    // Do not take the keyboard work-loop gate while its bus is going down.
+    if (!up) { deferredReset = true; return false; }
+    if (deferredReset || ns > 100000000u) {
+        deferredReset = false;
         slept = away;
-        gKey = Key{};
+        const What release = gKey.reset();
+        if (release != kNothing && shared) {
+            auto send = __atomic_load_n(&shared->powerKeyFn, __ATOMIC_ACQUIRE);
+            if (send) send(release);
+        }
         return false;
     }
     uint8_t level = 0, latched = 0, clear = 0x80;
@@ -130,7 +164,9 @@ static bool poll(X1EPlatformShared *shared, bool up, bool dark)
     if (what != kNothing) {
         auto send = shared ? __atomic_load_n(&shared->powerKeyFn, __ATOMIC_ACQUIRE) : nullptr;
         if (send) send(what);
-        if (what != kUp) IOLog("AcerPowerKey: %s\n", what == kLight ? "lights the screen" : send ? "pressed" : "no keyboard to send it");
+        if (what == kLight || what == kLockDown || what == kDown)
+            IOLog("AcerPowerKey: %s\n", !send ? "no keyboard" : what == kLight ? "lights the screen" :
+                  what == kLockDown ? "lock" : "power");
     }
     return gKey.busy();
 }
