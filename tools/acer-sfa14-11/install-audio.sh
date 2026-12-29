@@ -17,7 +17,9 @@ codesign --verify --strict "$2"
 test -s "$2/Contents/MacOS/X1EAudio"
 install -d "$fw" "$base/LENOVO" /usr/local/libexec
 test -s "$1/adsp_dtbs.elf" && test -s "$1/qcadsp8380.mbn" || { echo "Incomplete ADSP pair in $1" >&2; exit 1; }
-for f in adsp_dtbs.elf qcadsp8380.mbn; do
+for f in adsp_dtbs.elf qcadsp8380.mbn powered/qcadsp8380.mbn; do
+    [[ -e "$1/$f" ]] || continue # the one in powered/ is optional
+    install -d "$(dirname "$fw/$f")"
     if ! cmp -s "$1/$f" "$fw/$f"; then install -m 644 "$1/$f" "$fw/$f"; fi
 done
 # Existing kernels look here unless adsp-fw is set. Never replace another board's files.

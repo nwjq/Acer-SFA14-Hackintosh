@@ -388,6 +388,15 @@ static void getFwDir(char *dir, size_t cap)
         strlcpy(dir, kDefaultFwDir, cap);
 }
 
+// The main image comes in two builds of its maker, see X1EPortFirmware.h. The one in "powered" is optional.
+static bool gPowered = false;
+static bool (*gWantPowered)() = nullptr;
+
+static void mainImagePath(char *path, size_t cap, const char *dir, bool powered)
+{
+    snprintf(path, cap, "%s/%sqcadsp8380.mbn", dir, powered ? "powered/" : "");
+}
+
 static bool lookupRails(QcomRpmhResource *lcx, QcomRpmhResource *lmx, uint32_t *lcxIdx, uint32_t *lmxIdx)
 {
     Window dbW{};
@@ -656,7 +665,7 @@ static int runSurveyOnly()
     char fwDir[96], dtbPath[160], adspPath[160];
     getFwDir(fwDir, sizeof(fwDir));
     snprintf(dtbPath, sizeof(dtbPath), "%s/adsp_dtbs.elf", fwDir);
-    snprintf(adspPath, sizeof(adspPath), "%s/qcadsp8380.mbn", fwDir);
+    mainImagePath(adspPath, sizeof(adspPath), fwDir, gPowered);
 
     int rcDtb = openAndParseImage(gDtbImg, dtbPath);
     int rcAdsp = openAndParseImage(gAdspImg, adspPath);
@@ -693,7 +702,7 @@ static int runSurveyOnly()
     char fwDir[96], dtbPath[160], adspPath[160];
     getFwDir(fwDir, sizeof(fwDir));
     snprintf(dtbPath, sizeof(dtbPath), "%s/adsp_dtbs.elf", fwDir);
-    snprintf(adspPath, sizeof(adspPath), "%s/qcadsp8380.mbn", fwDir);
+    mainImagePath(adspPath, sizeof(adspPath), fwDir, gPowered);
 
     int rc = openAndParseImage(gDtbImg, dtbPath);
     if (rc != 0) {
@@ -993,6 +1002,42 @@ static inline void registerCallbacks(PauseGlinkFn pauseFn, ResumeGlinkFn resumeF
     gPas.cbCtx = ctx;
 }
 
+// Stops the running full firmware. It is told first and says when it has finished what it was doing, as Linux does it
+// (qcom_q6v5_request_stop). Returns the time that took in ms, or less than 0 without an answer.
+static int stopFull()
+{
+    int waited = -1;
+    QcomSmem smem = { gSmemW.va, kSmemSize };
+    QcomSmemPartition part{};
+    if (qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, kRemotePid, &part) == 0) {
+        QcomSmp2p p2p{}, ours{};
+        p2p.remote_pid = kRemotePid;
+        p2p.out = reinterpret_cast<volatile uint32_t *>(findSmemItem(&smem, &part, kItemOut, nullptr));
+        p2p.in = reinterpret_cast<volatile uint32_t *>(findSmemItem(&smem, &part, kItemIn, nullptr));
+        if (p2p.out) p2p.ssr_acked = (p2p.out[4] & QCOM_SMP2P_FLAG_RESTART_ACK) ? 1u : 0u;
+        ours.in = p2p.out;
+        int entry = p2p.out && p2p.in ? qcom_smp2p_find_in(&ours, "master-kernel") : -1;
+        if (entry < 0 && p2p.out && p2p.in) entry = qcom_smp2p_add_entry(&p2p, "master-kernel");
+        if (entry >= 0) {
+            uint32_t bits = 0, changed = 0;
+            (void)qcom_smp2p_update(&p2p, entry, 1u, 1u);
+            kickSmp2p();
+            for (int ms = 0; waited < 0 && ms < 1000; ++ms) {
+                if (qcom_smp2p_service(&p2p, "slave-kernel", &bits, &changed)) kickSmp2p();
+                if (bits & kBitStopAck) waited = ms;
+                else IOSleep(1);
+            }
+            (void)qcom_smp2p_update(&p2p, entry, 1u, 0u);
+            kickSmp2p();
+        }
+    }
+    if (gPas.pauseCb) gPas.pauseCb(gPas.cbCtx);
+    (void)scmCall(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasAdspFull, 0, 0);
+    (void)scmCall(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasDtbFull, 0, 0);
+    IOLog("[x1e-adsp-pas] stopped, answer after %d ms\n", waited);
+    return waited;
+}
+
 // Isolated single-step probes (10..15) so every EL2-sensitive MMIO/SCM step can be
 // verified individually under hardware GWDT protection before full switchover.
 static int runIsolatedStep(int step)
@@ -1086,7 +1131,7 @@ static int runIsolatedStep(int step)
     }
     if (step == 14) {
         // Step 14: Test Main ADSP (PAS 1 -> 0x87E00000) INIT_IMAGE + MEM_SETUP + loadSegments ONLY
-        snprintf(path, sizeof(path), "%s/qcadsp8380.mbn", fwDir);
+        mainImagePath(path, sizeof(path), fwDir, gPowered);
         int rc = openAndParseImage(gAdspImg, path);
         if (rc != 0) { setFail(StAdspLoad, rc, "FW_MISSING", path); return rc; }
         ScmRet sr{};
@@ -1248,17 +1293,42 @@ static int runIsolatedStep(int step)
         }
         gPas.lastErr = 0;
         strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
-        snprintf(gPas.detail, sizeof(gPas.detail), "step15_full_up readyMs=%u slave=0x%x ssrAcks=%u trans=%u",
-                 gPas.readyMs, slaveVal, gPas.ssrAcks, sawTrans ? 1u : 0u);
+        snprintf(gPas.detail, sizeof(gPas.detail), "step15_full_up powered=%d readyMs=%u slave=0x%x ssrAcks=%u trans=%u",
+                 gPowered ? 1 : 0, gPas.readyMs, slaveVal, gPas.ssrAcks, sawTrans ? 1u : 0u);
         gPas.stage = StGlinkUp;
         return 0;
     }
     return EINVAL;
 }
 
+// The verified order (1 -> 10 -> 11 -> 13 -> 14 -> 15), for the thread that has taken gPas.running. Firmware that is up
+// already is stopped, once it is certain that the files to replace it are there.
+static int startFull(bool powered)
+{
+    const bool restart = gPas.stage == StGlinkUp, before = gPowered;
+    gPowered = powered;
+    int rc = runSurveyOnly();
+    if (!rc && gPas.lastErr && powered) { // the second build is not installed
+        gPowered = false;
+        rc = runSurveyOnly();
+    }
+    if (!rc && gPas.lastErr && restart) rc = gPas.lastErr;
+    if (rc && restart) {
+        gPowered = before;
+        gPas.stage = StGlinkUp;
+    }
+    if (rc) return rc;
+    if (restart) (void)stopFull();
+    static constexpr int order[] = { 10, 11, 13, 14, 15 };
+    for (int step : order)
+        if ((rc = runIsolatedStep(step)) != 0) break;
+    return rc;
+}
+
+// 1 looks at what is there, 2 starts the firmware that fits what is on the ports, 3 the usual one, 4 the one in "powered".
 static inline int triggerMode(int mode)
 {
-    if (mode != 1 && mode != 2 && !(mode >= 10 && mode <= 15))
+    if (!(mode >= 1 && mode <= 4) && !(mode >= 10 && mode <= 15))
         return EINVAL;
     int32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gPas.running, &expected, 1, false,
@@ -1275,18 +1345,13 @@ static inline int triggerMode(int mode)
         __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
         return rc;
     }
-    // mode == 2: run verified golden sequence (1 -> 10 -> 11 -> 13 -> 14 -> 15) asynchronously
     thread_t thr = THREAD_NULL;
-    kern_return_t kr = kernel_thread_start([](void *, wait_result_t) {
+    kern_return_t kr = kernel_thread_start([](void *which, wait_result_t) {
         thread_set_thread_name(current_thread(), "x1e-adsp-pas");
-        (void)runSurveyOnly();
-        const int seq[5] = { 10, 11, 13, 14, 15 };
-        for (unsigned i = 0; i < 5u; ++i) {
-            if (runIsolatedStep(seq[i]) != 0)
-                break;
-        }
+        const intptr_t mode = reinterpret_cast<intptr_t>(which);
+        (void)startFull(mode == 2 ? gWantPowered && gWantPowered() : mode == 4);
         __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
-    }, nullptr, &thr);
+    }, reinterpret_cast<void *>(static_cast<intptr_t>(mode)), &thr);
     if (kr != KERN_SUCCESS) {
         __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
         return ENOMEM;

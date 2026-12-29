@@ -40,6 +40,7 @@ extern "C" {
 
 // Bridge callbacks implemented in X1EGopDisplay.cpp over the shared ADSP GLINK edge ("adsp_apps")
 extern bool x1eAudioGlinkIsUp();
+extern bool x1eAudioProcessorReady(); // it has answered since the channel is up
 extern bool x1eAudioGlinkSend(const uint8_t *data, uint32_t len);
 extern void x1eAudioGlinkPoll();
 
@@ -541,7 +542,7 @@ static inline void onGlinkRx(const uint8_t *data, uint32_t len)
 // system power handler only posts requests and waits for a bounded reply.
 static AudioClocks gClocks;
 static struct {
-    uint32_t request; // 1 = sleep, 2 = wake, 0 = no request
+    uint32_t request; // 1 = sleep, 2 = wake, 3 = leave and 4 = back, see leave(), 0 = no request
     bool parked, idle;
     unsigned entries, exits, busy, errors, late;
     uint32_t released, pending, offMs, onMs;
@@ -1782,18 +1783,90 @@ static bool audioDemand()
            __atomic_load_n(&gEng.stepReq, __ATOMIC_ACQUIRE);
 }
 
+static bool voteClock(unsigned c, uint32_t hz, uint32_t attr)
+{
+    uint8_t pkt[X1E_GPR_MAX_PACKET];
+    const uint32_t len = c < AudioClocks::count
+        ? x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token, kClks[c], hz, attr)
+        : x1e_ar_prm_vote(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
+                          c == AudioClocks::count ? X1E_AR_HW_MACRO : X1E_AR_HW_DCODEC, hz != 0);
+    return sendCmdWait(pkt, len, hz ? X1E_AR_OP_PRM_REQUEST : X1E_AR_OP_PRM_RELEASE, nullptr, 35u, 80u);
+}
+
+// The processor is about to start anew with other firmware. Whatever the old one holds for us ends with it, so stop what
+// plays and give the clocks back while it is there to take them.
+static void leaveProcessor()
+{
+    cancelDout();
+    gEng.probes = {};
+    gEng.toneMode = false;
+    stopOutputPath();
+    stopInputPath();
+    if (!gClocks.pending) {
+        stopSpeakerBuses();
+        (void)gClocks.release(gEng.prmMask, voteClock);
+    }
+    gEng.stage = 20;
+}
+
+// The new one knows nothing yet: the start-up again, without what has stayed, which is the memory both sides share, the
+// rings and the service the plug-in is connected to, and the delays measured at the start-up.
+static bool returnToProcessor()
+{
+    const uint64_t start = nowMs();
+    bool up = false;
+    while (!(up = x1eAudioGlinkIsUp() && x1eAudioProcessorReady()) && nowMs() - start < 5000u) {
+        IOSleep(20);
+        x1eAudioGlinkPoll();
+    }
+    IOLockLock(gEng.lock);
+    gEng.rxTail = gEng.rxHead;
+    IOLockUnlock(gEng.lock);
+    // Normally all stopped by leaveProcessor(). If it took too long, it has been cut off.
+    gEng.stage = 20;
+    gEng.spkRunning = 0u;
+    gEng.micRunning = 0u;
+    gEng.playback = {};
+    gEng.capture = {};
+    gEng.speakersActive = false;
+    if (gEng.ctl) __atomic_and_fetch(&gEng.ctl->state, ~(X1EAudioOutputRunning | X1EAudioInputRunning), __ATOMIC_ACQ_REL);
+    gClocks = {};
+    gEng.swr0.stopped = gEng.swr2.stopped = false;
+    for (unsigned tries = 0; !runStepPrm(); ++tries) {
+        if (!up || tries == 5u) return false;
+        IOSleep(100);
+    }
+    bringUpLpassHardware();
+    gEng.stage = 60;
+    if (!openAudioReachGraphs()) {
+        gEng.stage = -60;
+        return false;
+    }
+    if (gEng.outRing) clearRing(gEng.outRing, 0, kRingFrames); // the plug-in has gone on writing
+    gEng.stage = 70;
+    IOLog("X1EAudio: up again with the new firmware after %llu ms\n", nowMs() - start);
+    return true;
+}
+
 static void handleStandby()
 {
     const uint32_t cmd = __atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE);
     const uint64_t start = nowMs();
-    auto vote = [&](unsigned c, uint32_t hz, uint32_t attr) {
-        uint8_t pkt[X1E_GPR_MAX_PACKET];
-        const uint32_t len = c < AudioClocks::count
-            ? x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token, kClks[c], hz, attr)
-            : x1e_ar_prm_vote(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
-                              c == AudioClocks::count ? X1E_AR_HW_MACRO : X1E_AR_HW_DCODEC, hz != 0);
-        return sendCmdWait(pkt, len, hz ? X1E_AR_OP_PRM_REQUEST : X1E_AR_OP_PRM_RELEASE, nullptr, 35u, 80u);
-    };
+    if (cmd >= 3u) {
+        if (cmd == 3u) leaveProcessor();
+        else if (!returnToProcessor()) IOLog("X1EAudio: no sound with the new firmware (stage=%d)\n", gEng.stage);
+        IOLockLock(gEng.lock);
+        gPm.idle = false;
+        gPm.pending = gClocks.pending;
+        gPm.parked = cmd == 3u;
+        if (__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE) == cmd)
+            __atomic_store_n(&gPm.request, 0u, __ATOMIC_RELEASE);
+        IOLockWakeup(gEng.lock, &gPm.request, false);
+        while (gPm.parked && !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE))
+            IOLockSleep(gEng.lock, &gEng.rxHead, THREAD_UNINT);
+        IOLockUnlock(gEng.lock);
+        return;
+    }
 
     const bool busy = gEng.spkRunning || gEng.micRunning || gEng.speakersActive ||
                       __atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) ||
@@ -1803,10 +1876,10 @@ static void handleStandby()
     bool ok = false;
     if (cmd == 1 && !busy && x1eAudioGlinkIsUp()) {
         if (!gClocks.pending) stopSpeakerBuses();
-        ok = gClocks.release(gEng.prmMask, vote);
+        ok = gClocks.release(gEng.prmMask, voteClock);
     }
     if (cmd == 2 && x1eAudioGlinkIsUp())
-        ok = gClocks.restore(vote);
+        ok = gClocks.restore(voteClock);
     if (!gClocks.pending) startSpeakerBuses(); // also when the release was refused
 
     IOLockLock(gEng.lock);
@@ -1842,6 +1915,41 @@ static void handleStandby()
     IOLockUnlock(gEng.lock);
 }
 
+// With the lock held. Returns false if the worker has not done it in time.
+static bool askWorker(uint32_t cmd, uint32_t limitMs)
+{
+    __atomic_store_n(&gPm.request, cmd, __ATOMIC_RELEASE);
+    IOLockWakeup(gEng.lock, &gEng.rxHead, false);
+    uint64_t limit;
+    clock_interval_to_deadline(limitMs, kMillisecondScale, &limit);
+    while (__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE) == cmd) {
+        if (mach_absolute_time() >= limit) return false;
+        IOLockSleepDeadline(gEng.lock, &gPm.request, limit, THREAD_UNINT);
+    }
+    return true;
+}
+
+// Around new firmware for the processor. leave() returns whether back() has to follow.
+static bool leave()
+{
+    if (!gEng.lock || gEng.stage != 70) return false;
+    IOLockLock(gEng.lock);
+    (void)askWorker(3u, 2500u);
+    IOLockUnlock(gEng.lock);
+    return true;
+}
+
+static void back()
+{
+    IOLockLock(gEng.lock);
+    __atomic_store_n(&gPm.request, 4u, __ATOMIC_RELEASE);
+    IOLockWakeup(gEng.lock, &gEng.rxHead, false);
+    IOLockUnlock(gEng.lock);
+}
+
+// Being set up, by the start-up or by back().
+static bool starting() { return gEng.stage > 1 && gEng.stage < 70; }
+
 static inline bool setAudioStandby(bool sleep, char *out, size_t cap)
 {
     if (!gEng.lock || gEng.stage != 70) return false;
@@ -1849,17 +1957,7 @@ static inline bool setAudioStandby(bool sleep, char *out, size_t cap)
     const uint32_t cmd = sleep ? 1u : 2u;
     gPm.idle = false; // the system decides from here
     if (gPm.parked != sleep || __atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&gPm.request, cmd, __ATOMIC_RELEASE);
-        IOLockWakeup(gEng.lock, &gEng.rxHead, false);
-        uint64_t limit;
-        clock_interval_to_deadline(90u, kMillisecondScale, &limit);
-        while (__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE) == cmd) {
-            if (mach_absolute_time() >= limit) {
-                ++gPm.late;
-                break;
-            }
-            IOLockSleepDeadline(gEng.lock, &gPm.request, limit, THREAD_UNINT);
-        }
+        if (!askWorker(cmd, 90u)) ++gPm.late;
     }
     snprintf(out, cap, "entries=%u exits=%u errors=%u busy=%u late=%u released=0x%x pending=0x%x off_ms=%u on_ms=%u",
              gPm.entries, gPm.exits, gPm.errors, gPm.busy, gPm.late,

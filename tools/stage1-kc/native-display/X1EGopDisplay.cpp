@@ -3079,14 +3079,17 @@ static bool gX1EAudioQuerySent = false;
 static uint32_t gX1EAudioRxCount = 0u;
 static uint32_t gX1EAudioLastOp = 0u;
 static uint32_t gX1EAudioSpfStatus = 0xFFFFFFFFu;
+static bool gX1EAudioAnswered = false;
 static void x1eAudioStateCb(void *, QcomGlinkChannel *, int up)
 {
     gX1EAudioUp = (up != 0);
+    gX1EAudioAnswered = false;
     IOLog("X1EAudio: adsp_apps GLINK channel %s\n", gX1EAudioUp ? "UP" : "DOWN");
 }
 static void x1eAudioRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t len)
 {
     gX1EAudioRxCount++;
+    gX1EAudioAnswered = true;
     if (len >= 24u) {
         uint32_t op = 0;
         memcpy(&op, data + 20u, 4u);
@@ -3106,6 +3109,7 @@ bool x1eAudioGlinkIsUp()
     return (x1e_adsp_pas::gPas.stage >= 12) && gX1EBattRunning && gX1EAudioUp &&
            (gX1EAudioChan != nullptr);
 }
+bool x1eAudioProcessorReady() { return gX1EAudioAnswered; }
 bool x1eAudioGlinkSend(const uint8_t *data, uint32_t len)
 {
     if (!gX1EBattLock || !data || !len) return false;
@@ -3139,7 +3143,7 @@ static x1e_batt::BattSnapshot gX1EBattSnap = {
 };
 static x1e_batt::TypecPanSnap *gX1ETypecPan = nullptr;
 static int32_t gX1ETypecPanEnable = 0;
-static bool gX1EUcsiDeferred = false;
+static bool gX1EUsbPhyDeferred = false; // leave the ports as they are, until the full firmware serves them
 static AppleSmartBattery *gX1ESmartBattery = nullptr;
 static AppleSmartBatteryPack *gX1ESmartBatteryPack = nullptr;
 static AppleSmartBatteryBank *gX1ESmartBatteryBank = nullptr;
@@ -3640,6 +3644,7 @@ static void x1eBattPublishIoreg()
 }
 
 #include "X1EUsbPhyPower.h"
+#include "X1EPortFirmware.h"
 static void x1eUsbPhyStandby(bool enter)
 {
     if (!gX1EBattLock) return;
@@ -3683,6 +3688,83 @@ static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint
             session.reading = true;
         }
     }
+}
+
+// Which build of the ADSP firmware serves the ports, see X1EPortFirmware.h.
+static unsigned gX1EPortDisplay = 0; // the connector the one in "powered" was started for
+static int gX1EPortSwitching = 0;
+static x1e_port_fw::Watch gX1EPortWatch;
+
+// Before the start of the full firmware. What runs since power-on still has the ports then.
+static bool x1ePortFirmwareWanted()
+{
+    for (unsigned waited = 0; gX1EBattLock && waited < 2000u; waited += 50u) {
+        bool read = false, powered = false;
+        IOLockLock(gX1EBattLock);
+        if (const auto *tp = x1eTypecState()) {
+            read = !tp->ucsi.active() && tp->ucsi.step != x1e_batt::UcsiSession::Start && !tp->ucsi.notified;
+            for (unsigned i = 0; read && i < tp->ucsi.numConn && i < 3u; ++i) {
+                if (!x1e_port_fw::powersUs(tp->ucsi.conn[i], tp->ports[i].valid ? tp->ports[i].mux : 0u)) continue;
+                gX1EPortDisplay = i;
+                powered = true;
+            }
+        }
+        IOLockUnlock(gX1EBattLock);
+        if (read) return powered;
+        IOSleep(50);
+    }
+    return false;
+}
+
+// Replaces the running firmware. Sound stops for about a second, the battery and the ports are asked anew.
+static int x1ePortFirmwareSwitch(bool powered)
+{
+    if (__atomic_exchange_n(&gX1EPortSwitching, 1, __ATOMIC_ACQ_REL)) return EBUSY;
+    thread_t thread = THREAD_NULL;
+    const kern_return_t kr = kernel_thread_start([](void *which, wait_result_t) {
+        const bool sound = x1e_audio::leave();
+        int32_t idle = 0;
+        if (__atomic_compare_exchange_n(&x1e_adsp_pas::gPas.running, &idle, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            const int rc = x1e_adsp_pas::startFull(which != nullptr);
+            __atomic_store_n(&x1e_adsp_pas::gPas.running, 0, __ATOMIC_RELEASE);
+            IOLog("[x1e-adsp-pas] changed to the %s firmware (rc=%d)\n", x1e_adsp_pas::gPowered ? "powered" : "usual", rc);
+        }
+        if (sound) x1e_audio::back();
+        __atomic_store_n(&gX1EPortSwitching, 0, __ATOMIC_RELEASE);
+    }, reinterpret_cast<void *>(static_cast<uintptr_t>(powered)), &thread);
+    if (kr != KERN_SUCCESS) {
+        __atomic_store_n(&gX1EPortSwitching, 0, __ATOMIC_RELEASE);
+        return ENOMEM;
+    }
+    thread_deallocate(thread);
+    return 0;
+}
+
+// From the battery poll, with its lock held.
+static void x1ePortFirmwareCheck(const x1e_batt::TypecPanSnap &pan, uint64_t now)
+{
+    static uint64_t settle, trial;
+    if (!settle) {
+        nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &settle);
+        nanoseconds_to_absolutetime(8 * NSEC_PER_SEC, &trial); // a picture has taken 6 s at most
+    }
+    if (!x1e_adsp_pas::gPowered || x1e_adsp_pas::gPas.stage != x1e_adsp_pas::StGlinkUp || x1e_adsp_pas::gPas.running) {
+        gX1EPortWatch = {};
+        return;
+    }
+    const auto &port = pan.ports[gX1EPortDisplay];
+    if (!gX1EPortWatch.done(pan.ucsi, gX1EPortDisplay, port.valid ? port.mux : 0u, now, settle, trial) || x1e_audio::starting()) return;
+    X1EPlatformShared *shared = x1ePlatformShared();
+    if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) return;
+    if (!x1ePortFirmwareSwitch(false))
+        IOLog("[x1e-adsp-pas] the display on USB-C %u %s\n", gX1EPortDisplay, gX1EPortWatch.since ? "is gone" : "has no picture");
+}
+
+// Before a sleep. No switch starts once systemSleeping is set, let one that runs finish, and the sound after it.
+static void x1ePortFirmwareSettle()
+{
+    for (unsigned waited = 0; waited < 5000u && (__atomic_load_n(&gX1EPortSwitching, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&x1e_adsp_pas::gPas.running, __ATOMIC_ACQUIRE) || x1e_audio::starting()); waited += 10u) IOSleep(10);
 }
 
 static void x1eBattPollStepLocked()
@@ -3806,9 +3888,10 @@ static void x1eBattPollStepLocked()
                         }
                     }
                 }
-                if (panMode >= 2 && !gX1EUcsiDeferred && tp->enableSent)
+                if (panMode >= 2 && tp->enableSent)
                     x1eUcsiPollLocked(tp->ucsi, panMode == 3, now);
-                if (panMode == 3 && !gX1EUcsiDeferred) x1e_usb_phy::update(tp->ucsi);
+                if (panMode == 3 && !gX1EUsbPhyDeferred) x1e_usb_phy::update(tp->ucsi);
+                x1ePortFirmwareCheck(*tp, now);
                 gX1EDpConnectors.settle(now);
             }
         }
@@ -4184,7 +4267,7 @@ static int x1eAdspResumeGlinkCb(void *, bool reinit)
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     IOLockLock(gX1EBattLock);
     if (reinit) {
-        gX1EUcsiDeferred = false;
+        gX1EUsbPhyDeferred = false;
         gX1EPmicChan = nullptr;
         gX1EAudioChan = nullptr;
         gX1EQrtrChan = nullptr;
@@ -4240,8 +4323,9 @@ static int x1eAdspPasSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     int val = static_cast<int>(__atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE));
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
-    if (val != 1 && val != 2 && !(val >= 10 && val <= 15)) return EINVAL;
+    if (!(val >= 1 && val <= 4) && !(val >= 10 && val <= 15)) return EINVAL;
     x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
+    if (x1e_adsp_pas::gPas.stage == x1e_adsp_pas::StGlinkUp && (val == 3 || val == 4)) return x1ePortFirmwareSwitch(val == 4);
     int rc = x1e_adsp_pas::triggerMode(val);
     if (gX1EDisplay) {
         char sbuf[1024];
@@ -4252,7 +4336,8 @@ static int x1eAdspPasSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_pas, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAdspPasSysctl, "I",
-            "X1E 5.12: ADSP PAS/SCM loader (read=stage; write 1=read-only survey+PAS probe, 2=load full qcadsp8380.mbn)");
+            "X1E 5.12: ADSP PAS/SCM loader (read=stage; write 1=read-only survey+PAS probe, 2=load the full firmware that "
+            "fits the USB-C ports, 3=the usual one, 4=the one in powered)");
 
 static int x1eAdspPasStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -4611,7 +4696,7 @@ static int x1eTypecPanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
         __atomic_store_n(&gX1ETypecPanEnable, val, __ATOMIC_RELEASE);
         if (val && gX1EBattLock) {
             IOLockLock(gX1EBattLock);
-            gX1EUcsiDeferred = false;
+            gX1EUsbPhyDeferred = false;
             if (auto *pan = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE)) {
                 pan->panRefreshDeadline = 0;
                 if (val >= 2 && (pan->ucsi.step == x1e_batt::UcsiSession::Failed ||
@@ -5002,6 +5087,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         // Only the internal panel is rebuilt after the sleep. An external one that is still taken for connected then has no
         // clocks, and the first look at its registers resets the machine. The service connects it again.
         if (shared) __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE); // from now on it starts nothing
+        x1ePortFirmwareSettle();
         x1e_sleep_usb_wake_lid_closed(gX1EDpConnectors.request() != 0u);
         if (__atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE) && gX1EDisplay) {
             gX1EDisplay->dp0MirrorCtl(14);
@@ -5210,7 +5296,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         uint32_t typecPan = 0;
         PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
         if (typecPan > 3u) typecPan = 2u;
-        gX1EUcsiDeferred = typecPan == 3u;
+        gX1EUsbPhyDeferred = typecPan == 3u;
         __atomic_store_n(&gX1ETypecPanEnable, static_cast<int32_t>(typecPan), __ATOMIC_RELEASE);
     }
     x1e_vtpv::publish();
@@ -5228,6 +5314,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         x1eLidPollTick(nullptr, nullptr);
     {
         x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
+        x1e_adsp_pas::gWantPowered = x1ePortFirmwareWanted;
         x1eStartBootBattery(false);
         uint32_t adspPas = 0;
         PE_parse_boot_argn("x1e-adsp-pas", &adspPas, sizeof(adspPas));
