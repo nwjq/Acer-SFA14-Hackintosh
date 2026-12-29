@@ -1,0 +1,230 @@
+Subject: [PATCH] x1e: let USB keyboards and mice wake the SFA14-11
+
+macOS allows every USB device that can to wake the computer, and suspends the
+ports before a sleep. A key pressed then puts a K on the wires of USB 2, but
+nothing listened: only the power key, the lid and the built-in keyboard and
+trackpad ended a sleep.
+
+The controllers have no clock in a sleep without the core supply. Their PHYs
+still show both wires to the PDC, each at a pin of its own, and Linux wakes
+with these (dwc3-qcom, dp_hs_phy_irq and dm_hs_phy_irq). Arm the wire that
+rises with a K, on the ports that are suspended with a device on them. The
+falling edge of the other one, which Linux takes, also comes when a device is
+pulled out, and that need not wake anything. The enable bits take the detour of
+the X1E PDC erratum, like the power key's.
+
+With the lid down a call only counts while an external display is connected,
+which its driver says before the sleep. x1e-sleep-kbd=0 turns this off together
+with the built-in keyboard.
+---
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -143,6 +143,7 @@
+ 	"keyboard",
+ 	"timer",
+ 	"irq",
++	"usb",
+ };
+ 
+ const char *
+@@ -431,9 +432,134 @@
+ 	}
+ 	acer_pon_irq_restore();
+ 	acer_pon_line = 0;
++}
++
++/*
++ * SFA14-11, USB keyboards and mice. The system has allowed them to wake the
++ * computer, as it does on a Mac, and suspended the port before the sleep. A
++ * device then asks with a K on the wires of USB 2, which every hub in between
++ * passes on. The controllers are off, but their PHYs still show both wires to
++ * the PDC. While the bus rests, DM is low with a full or high speed device and
++ * DP with a low speed one, so a K is a rising edge there. Linux (dwc3-qcom)
++ * takes the falling edge of the other wire, which also comes when somebody
++ * pulls the plug. Pins and interrupts are those of its x1e80100.dtsi. The
++ * controllers have their device's ports 1 and 2 at PORTSC 0x420 and 0x430.
++ */
++static const struct {
++	uint32_t base, portsc;
++	uint16_t dp_pin, dm_pin, dp_irq, dm_irq;
++} acer_usb[] = {
++	{ 0x0a400000u, 0x420u, 52, 51, 559, 558 },      /* the hub inside: one USB-A socket, fingerprint reader */
++	{ 0x0a400000u, 0x430u, 54, 53, 561, 560 },      /* the other USB-A socket */
++	{ 0x0a600000u, 0x420u, 61, 15, 568, 527 },      /* USB-C */
++	{ 0x0a800000u, 0x420u, 60, 11, 567, 523 },
++};
++#define ACER_USB_PORTS (sizeof(acer_usb) / sizeof(acer_usb[0]))
++
++static volatile uint32_t *acer_usb_regs[ACER_USB_PORTS];
++static uint32_t acer_usb_line[ACER_USB_PORTS];  /* the PDC pin above its interrupt, 0: not armed */
++static uint32_t acer_usb_state[ACER_USB_PORTS]; /* PORTSC when the sleep began */
++static uint32_t acer_usb_irqs, acer_usb_ignored;
++static _Atomic uint32_t acer_usb_lid_closed;
++
++/* With the lid down a mouse in the same bag must not wake it. With an external display that is how one works. */
++void
++x1e_sleep_usb_wake_lid_closed(bool allowed)
++{
++	os_atomic_store(&acer_usb_lid_closed, allowed ? 1u : 0u, relaxed);
++}
++
++static void
++acer_gic_settle(void)
++{
++	__builtin_arm_dsb(DSB_SY);
++	for (unsigned i = 0; i < 10000u && (x1e_gicd[0] >> 31); i++) {
++		__asm__ volatile ("yield");
++	}
+ }
+ 
++/* X1E PDC erratum: the enable bits read here, but banks 0 and 1 are written as 3 and 4 of the DRV before. */
+ static void
++acer_pdc_pin(uint32_t pin, bool on)
++{
++	const uint32_t bank = pin / 32u, bit = 1u << (pin % 32u), now = acer_pdc[0x10u / 4u + bank];
++	acer_pdc_prev[0x10u / 4u + bank + 3u] = on ? now | bit : now & ~bit;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++acer_usb_restore(void)
++{
++	for (size_t i = 0; i < ACER_USB_PORTS; i++) {
++		const uint32_t irq = acer_usb_line[i] & 0xffffu;
++		if (irq == 0u) {
++			continue;
++		}
++		x1e_gicd[0x180u / 4u + irq / 32u] = 1u << (irq % 32u);
++		acer_gic_settle();
++		acer_pdc_pin(acer_usb_line[i] >> 16, false);
++		x1e_gicd[0x280u / 4u + irq / 32u] = 1u << (irq % 32u);
++		__builtin_arm_dsb(DSB_SY);
++		acer_usb_line[i] = 0;
++	}
++}
++
++static void
++acer_usb_arm(void)
++{
++	acer_usb_irqs = acer_usb_ignored = 0;
++	for (size_t i = 0; i < ACER_USB_PORTS; i++) {
++		acer_usb_line[i] = acer_usb_state[i] = 0;
++		if (!x1e_sleep_kbd_wake || acer_usb_regs[i] == NULL || !x1e_gicd || !acer_routes || !acer_pdc || !acer_pdc_prev ||
++		    acer_pdc[0x1000u / 4u] != 0x30000u) {
++			continue;
++		}
++		const uint32_t state = acer_usb_state[i] = acer_usb_regs[i][acer_usb[i].portsc / 4u];
++		if ((state & 3u) != 3u || ((state >> 5) & 15u) != 3u) {
++			continue;       /* nothing there, or not suspended */
++		}
++		const bool low_speed = ((state >> 10) & 15u) == 2u;
++		const uint32_t pin = low_speed ? acer_usb[i].dp_pin : acer_usb[i].dm_pin;
++		const uint32_t irq = low_speed ? acer_usb[i].dp_irq : acer_usb[i].dm_irq;
++		const uint32_t word = irq / 32u, bit = 1u << (irq % 32u);
++		if (acer_routes[irq] != (__builtin_arm_rsr64("MPIDR_EL1") & 0xff00ffffffULL) ||
++		    (x1e_gicd[0x100u / 4u + word] & bit) || (acer_pdc[0x10u / 4u + pin / 32u] & (1u << (pin % 32u)))) {
++			continue;       /* in use, or not for this core */
++		}
++		x1e_gicd[0xc00u / 4u + irq / 16u] |= 2u << (2u * (irq % 16u)); /* edge */
++		((volatile uint8_t *)x1e_gicd)[0x400u + irq] = 0x80;
++		acer_pdc[0x110u / 4u + pin] = (acer_pdc[0x110u / 4u + pin] & ~7u) | 6u; /* rising */
++		__builtin_arm_dsb(DSB_SY);
++		acer_usb_line[i] = pin << 16 | irq;
++		acer_pdc_pin(pin, true);
++		x1e_gicd[0x280u / 4u + word] = bit;     /* changing the type can leave a phantom */
++		__builtin_arm_dsb(DSB_SY);
++		x1e_gicd[0x100u / 4u + word] = bit;
++		acer_gic_settle();
++	}
++}
++
++/* Whether the interrupt is a call from a USB port. One that does not count is dropped. */
++static bool
++acer_usb_calls(uint32_t irq, bool lid_closed, bool *ignore)
++{
++	for (size_t i = 0; i < ACER_USB_PORTS; i++) {
++		if ((acer_usb_line[i] & 0xffffu) != irq || irq == 0u) {
++			continue;
++		}
++		acer_usb_irqs++;
++		if (lid_closed && !os_atomic_load(&acer_usb_lid_closed, relaxed)) {
++			acer_usb_ignored++;
++			x1e_gicd[0x280u / 4u + irq / 32u] = 1u << (irq % 32u);
++			__builtin_arm_dsb(DSB_SY);
++			*ignore = true;
++		}
++		return true;
++	}
++	return false;
++}
++
++static void
+ x1e_s2idle_hw_setup(void)
+ {
+ 	if (x1e_hw_mapped) {
+@@ -450,6 +576,10 @@
+ 		acer_pdc = (volatile uint32_t *)ml_io_map(0x0b220000ULL, 0x2000u);
+ 		acer_pdc_prev = (volatile uint32_t *)ml_io_map(0x0b210000ULL, 0x1000u);
+ 		acer_routes = (volatile uint64_t *)ml_io_map(X1E_GICD_PHYS + 0x6000u, 0x2000u);
++		for (size_t i = 0; i < ACER_USB_PORTS; i++) {
++			acer_usb_regs[i] = i && acer_usb[i].base == acer_usb[i - 1u].base ? acer_usb_regs[i - 1u] :
++			    (volatile uint32_t *)ml_io_map(acer_usb[i].base, 0x1000u);
++		}
+ 	}
+ 
+ 	x1e_gpio92 = (volatile uint32_t *)ml_io_map(X1E_TLMM_GPIO92_PHYS, 0x1000u);
+@@ -1160,8 +1290,13 @@
+ 		if (id == X1E_INTID_VTIMER) {
+ 			x1e_sleep_last_polls++;
+ 		} else if (id < 1020u && !x1e_intid_is_ipi(id)) {
++			bool ignore = false;
++			const bool usb = acer_usb_calls(id, x1e_read_tlmm_io(x1e_gpio92) == 0, &ignore);
++			if (ignore) {
++				continue;
++			}
+ 			x1e_sleep_last_irq = id;
+-			return X1E_WAKE_IRQ;
++			return usb ? X1E_WAKE_USB : X1E_WAKE_IRQ;
+ 		}
+ 	}
+ }
+@@ -1401,6 +1536,7 @@
+ 	}
+ 	uint64_t depth0[6], depth1[6];
+ 	x1e_sleep_depth(depth0);
++	acer_usb_arm();
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	if (rpmh_mask != 0u) {
+ 		x1e_rpmh_after();
+@@ -1411,7 +1547,9 @@
+ 		acer_latch_status = 2;
+ 		acer_pon_line = 2;
+ 	}
++	const uint32_t usb_lines[ACER_USB_PORTS] = { acer_usb_line[0], acer_usb_line[1], acer_usb_line[2], acer_usb_line[3] };
+ 	acer_pon_irq_restore();
++	acer_usb_restore();
+ 	x1e_quiet_irqs_release(quiet_irqs);
+ 	const uint64_t cnt1 = x1e_cntvct();
+ 
+@@ -1473,6 +1611,11 @@
+ 	} else {
+ 		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (reason=%s, polls=%llu)\n",
+ 		    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), x1e_sleep_last_polls);
++	}
++	if (acer_pdc != NULL) {
++		printf("[x1e-sleep] suspend %u usb ports %#x %#x %#x %#x, listened to %u %u %u %u, calls %u, ignored %u\n", n,
++		    acer_usb_state[0], acer_usb_state[1], acer_usb_state[2], acer_usb_state[3], usb_lines[0] & 0xffffu, usb_lines[1] & 0xffffu,
++		    usb_lines[2] & 0xffffu, usb_lines[3] & 0xffffu, acer_usb_irqs, acer_usb_ignored);
+ 	}
+ 	if (rpmh_mask != 0u) {
+ 		printf("[x1e-sleep] suspend %u rpmh mask=%#x %s wrote=%d cleared=%d sent=%u/%u\n", n, rpmh_mask,
+--- a/osfmk/arm64/x1e_s2idle.h
++++ b/osfmk/arm64/x1e_s2idle.h
+@@ -49,6 +49,7 @@
+ #define X1E_WAKE_KEYBOARD   4
+ #define X1E_WAKE_TIMER      5
+ #define X1E_WAKE_IRQ        6
++#define X1E_WAKE_USB        7
+ 
+ bool x1e_sleep_enabled(void);
+ int  x1e_sleep_set_enabled(int enable);

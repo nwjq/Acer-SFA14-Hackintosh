@@ -9,6 +9,8 @@
 // Kernel: the next sleep leaves the buses and the core supply on for whoever asks. Bit 0 is the wireless card's.
 enum : uint32_t { kKeepForUsbC = 1u << 1, kKeepForVideo = 1u << 2, kKeepForDisplay = 1u << 3 };
 extern "C" void x1e_sleep_keep_buses(uint32_t who, bool keep);
+// Kernel: whether a USB keyboard or mouse may end a sleep with the lid down too.
+extern "C" void x1e_sleep_usb_wake_lid_closed(bool allowed);
 
 namespace x1e_usb_phy {
 constexpr uint32_t kPcs = 0x1400, kReset = 0x00, kStatus = 0x14, kPower = 0x40, kStart = 0x44; // PCS, layout v6 n4

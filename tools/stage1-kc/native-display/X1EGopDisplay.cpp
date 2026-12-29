@@ -5002,6 +5002,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         // Only the internal panel is rebuilt after the sleep. An external one that is still taken for connected then has no
         // clocks, and the first look at its registers resets the machine. The service connects it again.
         if (shared) __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE); // from now on it starts nothing
+        x1e_sleep_usb_wake_lid_closed(gX1EDpConnectors.request() != 0u);
         if (__atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE) && gX1EDisplay) {
             gX1EDisplay->dp0MirrorCtl(14);
             // Let go of like this, it can do without the core supply.
