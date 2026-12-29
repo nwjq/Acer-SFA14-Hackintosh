@@ -1,0 +1,64 @@
+Subject: [PATCH] x1e: ask during a sleep whether a USB-C port needs the system
+
+On the SFA14-11 the ADSP serves the USB-C ports by itself, also in a sleep.
+Two things it does not manage. After the display that charges the computer has
+been pulled out, the firmware left behind has no picture for the next one. And a
+display that is plugged in is supplied by the computer, although it may have a
+power supply of its own.
+
+Let the display driver say, with every look at the keys, whether one of the
+ports has changed like that, and end the sleep with the reason "port". It does
+what it does awake, and the system goes back to sleep when it is idle.
+---
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -144,6 +144,7 @@
+ 	"timer",
+ 	"irq",
+ 	"usb",
++	"port",
+ };
+ 
+ const char *
+@@ -462,6 +463,19 @@
+ static uint32_t acer_usb_irqs, acer_usb_ignored;
+ static _Atomic uint32_t acer_usb_lid_closed;
+ 
++/*
++ * Whether something in a USB-C port needs the system now: a plug came or went
++ * with which the firmware there cannot deal alone. Asked with every look at the
++ * keys, with interrupts off and the other processors parked, so without locks.
++ */
++static bool (*_Atomic x1e_sleep_port)(void);
++
++void
++x1e_sleep_watch_port(bool (*needs)(void))
++{
++	os_atomic_store(&x1e_sleep_port, needs, release);
++}
++
+ /* With the lid down a mouse in the same bag must not wake it. With an external display that is how one works. */
+ void
+ x1e_sleep_usb_wake_lid_closed(bool allowed)
+@@ -1265,6 +1279,11 @@
+ 			}
+ 		}
+ 
++		bool (*port)(void) = os_atomic_load(&x1e_sleep_port, acquire);
++		if (port != NULL && port()) {
++			return X1E_WAKE_PORT;
++		}
++
+ 		uint64_t now = x1e_cntvct();
+ 		if (limit_ticks != 0ULL && (now - start_cnt) >= limit_ticks) {
+ 			return X1E_WAKE_TIMER;
+--- a/osfmk/arm64/x1e_s2idle.h
++++ b/osfmk/arm64/x1e_s2idle.h
+@@ -50,6 +50,7 @@
+ #define X1E_WAKE_TIMER      5
+ #define X1E_WAKE_IRQ        6
+ #define X1E_WAKE_USB        7
++#define X1E_WAKE_PORT       8
+ 
+ bool x1e_sleep_enabled(void);
+ int  x1e_sleep_set_enabled(int enable);

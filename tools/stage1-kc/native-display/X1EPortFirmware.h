@@ -84,6 +84,23 @@ static inline bool wrongWay(const Session &s, unsigned port, unsigned mux)
     return true;
 }
 
+// A sleep during which a display is plugged in or out, with the ADSP left alone: neither build gets along then. Looked at
+// twice a second. The system is needed if the display that charges the computer goes, and if the computer supplies something
+// new, which may be a display that could charge it. An ordinary charger is no reason to wake up.
+struct Asleep {
+    Wire before = Unknown;
+    unsigned streak = 0;
+
+    void begin(Wire now) { before = now; streak = 0; }
+    bool needs(Wire now, bool powered)
+    {
+        const bool supplies = now == Source || now == Contested;
+        const bool changed = now != Unknown && (powered ? before == Sink && now != Sink : before == Open && supplies);
+        streak = changed ? streak + 1u : 0u;
+        return streak >= 3u; // not a plug on its way in
+    }
+};
+
 // Whether the build in "powered" has served its purpose. Times in the units of now.
 struct Limits { uint64_t settle, contract, picture; }; // out of the port; since the start without a contract, or a picture
 struct Watch {

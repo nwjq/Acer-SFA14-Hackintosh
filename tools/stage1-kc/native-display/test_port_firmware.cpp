@@ -1,5 +1,6 @@
 #include "X1EPortFirmware.h"
 #include <cstdio>
+#include <initializer_list>
 #include <cstdlib>
 using namespace x1e_port_fw;
 using x1e_batt::UcsiSession;
@@ -59,6 +60,26 @@ int main()
             s.conn[0] = c;
             check(!wrongWay(s, 0, 2));
         }
+    }
+
+    // Asleep: the display that charges the computer is pulled out, or a display is plugged in.
+    {
+        Asleep a;
+        a.begin(Sink);
+        check(!a.needs(Sink, true) && !a.needs(Open, true) && !a.needs(Sink, true) && !a.needs(Unknown, true));
+        check(!a.needs(Open, true) && !a.needs(Open, true) && a.needs(Open, true));
+        a.begin(Sink);
+        check(!a.needs(Open, true) && !a.needs(Source, true) && a.needs(Source, true)); // out and in again
+        a.begin(Sink); // an ordinary charger, with the usual build
+        for (int i = 0; i < 5; ++i) check(!a.needs(Open, false));
+        a.begin(Open);
+        for (int i = 0; i < 5; ++i) check(!a.needs(Sink, false));
+        a.begin(Open);
+        check(!a.needs(Contested, false) && !a.needs(Source, false) && a.needs(Contested, false));
+        a.begin(Source); // it was there already
+        for (Wire w : {Source, Open}) for (int i = 0; i < 5; ++i) check(!a.needs(w, false));
+        a.begin(Unknown);
+        for (int i = 0; i < 5; ++i) check(!a.needs(Open, true) && !a.needs(Source, false));
     }
 
     auto done = [](Watch &w, const UcsiSession &s, unsigned mux, uint64_t now) { return w.done(s, 0, mux, now, {300, 4000, 8000}); };

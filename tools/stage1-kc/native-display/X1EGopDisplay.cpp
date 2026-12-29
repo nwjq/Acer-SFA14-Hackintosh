@@ -4032,14 +4032,37 @@ static void x1ePortFirmwareCheck(const x1e_batt::TypecPanSnap &pan, uint64_t now
               gX1EPortWatch.fed ? "runs off the computer now" : "has no picture");
 }
 
+// Asked by the kernel during a sleep, when nothing else runs.
+extern "C" void x1e_sleep_watch_port(bool (*needs)(void));
+static struct {
+    x1e_port_fw::Asleep state;
+    x1e_port_fw::Wire last;
+    volatile uint32_t *channel;
+} gX1EPortAsleep[2];
+static uint32_t gX1EPortLooks = 0;
+static bool gX1EPortWoke = false; // that ended the last sleep
+
+static bool x1ePortNeedsSystem()
+{
+    ++gX1EPortLooks;
+    for (auto &p : gX1EPortAsleep) {
+        uint8_t r[4];
+        p.last = x1e_spmi::readAlone(p.channel, 8, 4, r) ? x1e_port_fw::wire(r) : x1e_port_fw::Unknown;
+        gX1EPortWoke |= p.state.needs(p.last, x1e_adsp_pas::gPowered);
+    }
+    return gX1EPortWoke;
+}
+
 // Before a sleep. What has just happened on a port is seen to first, else it would have to wait for the next time the system
-// is up. No change starts once systemSleeping is set, let one that runs finish, and the sound after it.
+// is up. With the lid down that can be right after a wake for just this. No change starts once systemSleeping is set, let
+// one that runs finish, and the sound after it.
 static void x1ePortFirmwareSettle(X1EPlatformShared *shared)
 {
     using namespace x1e_port_fw;
     auto pending = [](unsigned waited) {
         for (auto &p : gX1EPorts) if (__atomic_load_n(&p.heldUntil, __ATOMIC_ACQUIRE)) return true;
-        if (waited >= 3000u || !x1e_adsp_pas::gPowered) return false;
+        if (waited >= 3000u) return false;
+        if (!x1e_adsp_pas::gPowered) return gX1EPortWoke; // the news may still be on its way
         const Wire now = x1ePortWire(gX1EPortDisplay);
         return now != Sink && now != Unknown; // the display has gone, or its supply
     };
@@ -4047,6 +4070,14 @@ static void x1ePortFirmwareSettle(X1EPlatformShared *shared)
     if (shared) __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE); // from now on it starts nothing
     for (unsigned waited = 0; waited < 12000u && (__atomic_load_n(&gX1EPortSwitching, __ATOMIC_ACQUIRE) ||
          __atomic_load_n(&x1e_adsp_pas::gPas.running, __ATOMIC_ACQUIRE) || x1e_audio::starting()); waited += 10u) IOSleep(10);
+    for (unsigned i = 0; i < 2u; ++i) {
+        auto &p = gX1EPortAsleep[i];
+        p.channel = x1ePortBlock(i, 0);
+        p.state.begin(p.last = x1ePortWire(i));
+    }
+    gX1EPortLooks = 0;
+    gX1EPortWoke = false;
+    x1e_sleep_watch_port(gX1EPortCharge && x1e_adsp_pas::gHavePowered ? x1ePortNeedsSystem : nullptr);
 }
 
 static int x1ePortPowerSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -5421,6 +5452,10 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         if (gX1ECpuFreqReady && gov >= 1)
             (void)x1eCpuFreqSetAllClustersKhz(gov == 2 ? gX1ECpuMaxKhz : 2515200u);
         x1eUsbPhyStandby(false);
+        if (gX1EPortLooks)
+            IOLog("[x1e-adsp-pas] USB-C ports in the sleep: %s to %s, %s to %s, %u looks\n", x1e_port_fw::name(gX1EPortAsleep[0].state.before),
+                  x1e_port_fw::name(gX1EPortAsleep[0].last), x1e_port_fw::name(gX1EPortAsleep[1].state.before),
+                  x1e_port_fw::name(gX1EPortAsleep[1].last), gX1EPortLooks);
         if (shared) {
             if (auto gpuFn = __atomic_load_n(&shared->gpuPostWakeFn, __ATOMIC_ACQUIRE))
                 gpuFn();
