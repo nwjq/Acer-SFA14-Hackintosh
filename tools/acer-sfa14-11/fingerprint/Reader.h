@@ -20,6 +20,12 @@ typedef struct { unsigned capacity, used, present; } ReaderInventory;
 int readerInventory(const Tags tags, ReaderInventory *inventory);
 int readerIdentify(const Tags tags, uint32_t timeoutMs, ReaderStop stop,
                    void *context, unsigned *matchedIndex);
+// The edge UI needs the capture event before the sample is processed.
+// Called synchronously, once at most, and never while merely waiting.
+typedef void (*ReaderCapture)(void *context);
+int readerIdentifyWithCapture(const Tags tags, uint32_t timeoutMs, ReaderStop stop,
+                              void *context, unsigned *matchedIndex,
+                              ReaderCapture captured, void *captureContext);
 int readerEnrollWithContext(const char tag[tagSize], ReaderProgress progress,
                             ReaderStop stop, void *context);
 int readerRemove(const char tag[tagSize]);

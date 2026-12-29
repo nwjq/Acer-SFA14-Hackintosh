@@ -23,6 +23,8 @@
 // Sensor operations return a Reader.h status. An identity is returned
 // only after a physical match and an owner check.
 - (int)identifyWithin:(uint32_t)milliseconds identity:(BiometricKitIdentity **)identity;
+- (int)identifyWithin:(uint32_t)milliseconds identity:(BiometricKitIdentity **)identity
+             captured:(dispatch_block_t)captured;
 - (int)enrollWithFeedback:(void (^)(uint32_t status))feedback identity:(BiometricKitIdentity **)identity;
 - (int)removeEnrolledIdentity:(NSUUID *)uuid;
 - (int)renameEnrolledIdentity:(NSUUID *)uuid name:(NSString *)name;

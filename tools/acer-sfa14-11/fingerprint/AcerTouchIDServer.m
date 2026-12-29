@@ -249,19 +249,33 @@ static char edgeTargetKey;
     while (atomic_load(&_generation)==gen) {
         @autoreleasepool {
             BiometricKitIdentity *ident=nil;
-            int result=[sensor identifyWithin:30000 identity:&ident];
+            // The second page is a series of confirmation touches. Its view
+            // starts animating on contact and advances on the matching result.
+            __block BOOL touched=NO;
+            int result=[sensor identifyWithin:30000 identity:&ident captured:^{
+                touched=YES;
+                dispatch_async(cmd, ^{
+                    if (self->_operation==op && atomic_load(&self->_generation)==gen)
+                        [self sendStatusMessage:SHENG_BK_STATUS_FINGER_ON toClient:op.client];
+                });
+            }];
             BOOL selected=ident && ident.userID==op.userID &&
                 sheng_selected_blob_allows(op.selectedIdentitiesBlob,ident.userID,ident.uuid);
             enum EdgeAction action=edgeAction(result,target,ident.uuid,selected);
             if (action==EdgeCancel) break;
-            if (action==EdgeRetry) { usleep(100000); continue; }
             dispatch_async(cmd, ^{
                 if (self->_operation!=op || atomic_load(&self->_generation)!=gen) return;
-                [op.client matchResult:action==EdgeReport ? ident : nil details:@{
-                    @"BKMatchDetailUnlocked":@NO,@"BKMatchDetailCredentialAdded":@NO,
-                    @"BKMatchDetailLockoutState":@0,@"BKMatchDetailResultIgnored":@(action!=EdgeReport),
-                    @"AcerReaderStatus":@(result)}];
+                if (action==EdgeRetry) {
+                    [self sendStatusMessage:SHENG_BK_STATUS_CAPTURE_PARTIAL toClient:op.client];
+                } else {
+                    [op.client matchResult:action==EdgeReport ? ident : nil details:@{
+                        @"BKMatchDetailUnlocked":@NO,@"BKMatchDetailCredentialAdded":@NO,
+                        @"BKMatchDetailLockoutState":@0,@"BKMatchDetailResultIgnored":@(action!=EdgeReport),
+                        @"AcerReaderStatus":@(result)}];
+                }
+                if (touched) [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:op.client];
             });
+            if (action==EdgeRetry) usleep(100000);
             if (action==EdgeStop) break;
         }
     }

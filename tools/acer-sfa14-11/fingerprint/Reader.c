@@ -139,7 +139,7 @@ static int find(const Reader *r, const char *tag) {
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 
 static int capture(Reader *r, uint8_t purpose, uint64_t deadline,
-                   ReaderStop stop, void *context) {
+                   ReaderStop stop, void *context, ReaderCapture captured, void *captureContext) {
     if (stop && stop(context)) return CANCELLED;
     if (!command(r,5,0,NULL,0)) return DEVICE;
     uint8_t buf[9];
@@ -147,6 +147,7 @@ static int capture(Reader *r, uint8_t purpose, uint64_t deadline,
         if (stop && stop(context)) return CANCELLED;
         if (!command(r,6,0,buf,5)) return DEVICE;
         if (buf[0]==0) {
+            if (captured) captured(captureContext);
             if (!command(r,8,purpose,buf,9)) return DEVICE;
             if (stop && stop(context)) return CANCELLED;
             if (now()>=deadline) return TIMEOUT;
@@ -175,7 +176,7 @@ int readerEnrollWithContext(const char tag[tagSize], ReaderProgress progress,
     // Eight placement samples followed by the sensor's final merge sample.
     while (count<samples) {
         if (progress && !progress(context,count,retry)) { result=CANCELLED; goto cancel; }
-        int rc=capture(&r,4,deadline,stop,context);
+        int rc=capture(&r,4,deadline,stop,context,NULL,NULL);
         retry=rc==REJECT && count<samples-1;
         if (rc==OK) count++;
         else if (!retry) { result=rc; goto cancel; }
@@ -235,6 +236,12 @@ int readerList(const Tags tags, unsigned *mask) {
 
 int readerIdentify(const Tags tags, uint32_t timeoutMs, ReaderStop stop,
                    void *context, unsigned *matchedIndex) {
+    return readerIdentifyWithCapture(tags,timeoutMs,stop,context,matchedIndex,NULL,NULL);
+}
+
+int readerIdentifyWithCapture(const Tags tags, uint32_t timeoutMs, ReaderStop stop,
+                              void *context, unsigned *matchedIndex,
+                              ReaderCapture captured, void *captureContext) {
     if (!matchedIndex) return DEVICE;
     *matchedIndex=UINT32_MAX;
     if (!tags) return DEVICE;
@@ -246,7 +253,7 @@ int readerIdentify(const Tags tags, uint32_t timeoutMs, ReaderStop stop,
     if (!initialize(&r)) goto done;
     unsigned mask=present(&r,tags);
     if (!mask) { result=MISSING; goto done; }
-    result=capture(&r,2,deadline,stop,context);
+    result=capture(&r,2,deadline,stop,context,captured,captureContext);
     if (result==OK) {
         uint8_t answer[42];
         if (!command(&r,0x22,0,answer,sizeof(answer))) result=DEVICE;

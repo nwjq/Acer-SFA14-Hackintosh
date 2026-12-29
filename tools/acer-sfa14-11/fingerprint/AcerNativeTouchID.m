@@ -215,6 +215,16 @@ static bool stopped(void *opaque) {
 }
 
 - (int)identifyWithin:(uint32_t)milliseconds identity:(BiometricKitIdentity **)identity {
+    return [self identifyWithin:milliseconds identity:identity captured:nil];
+}
+
+static void didCapture(void *ctx) {
+    dispatch_block_t block=(__bridge dispatch_block_t)ctx;
+    block();
+}
+
+- (int)identifyWithin:(uint32_t)milliseconds identity:(BiometricKitIdentity **)identity
+             captured:(dispatch_block_t)captured {
     if (!identity) return DEVICE;
     *identity=nil;
     @synchronized(self) {
@@ -223,7 +233,8 @@ static bool stopped(void *opaque) {
         if ([self verifyMesaCatalog]) return DEVICE;
         unsigned index;
         void *ctx=(__bridge void *)self;
-        int rc=readerIdentify(_tags,milliseconds,stopped,ctx,&index);
+        int rc=readerIdentifyWithCapture(_tags,milliseconds,stopped,ctx,&index,
+                                         captured ? didCapture : NULL,(__bridge void *)captured);
         if (rc!=OK) return rc;
         if (index>=fingers || stopped(ctx)) return CANCELLED;
         for (BiometricKitIdentity *obj in [self identitiesOfUser:_uid]) {
