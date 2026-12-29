@@ -2,7 +2,7 @@
 
 2026-12-21 · [上游能力探索仓库](upstream-capabilities.md) · [宏碁实测](acer-sfa14-11.md) · [产品里程碑](../../MILESTONES.md)
 
-**安装优先参考一加平板 2 Pro，指纹仅保留 Realtek 读头驱动。** 下文区分外部项目公开能力和宏碁实测。本次调研不改变本期 65 项范围或验收状态。
+**安装优先参考一加平板 2 Pro，指纹已接入 NativeTouchID 进程内目录，系统解锁未接通。** 下文区分外部项目公开能力和宏碁实测。本次调研不改变本期 65 项范围或验收状态。
 
 ## 安装与恢复
 
@@ -27,9 +27,17 @@
 
 内置电源键读头的 USB ID 为 `3274:9003`，Windows 匹配 `microarraymocwbdi.inf`，macOS 识别为 Realtek USB2.0 Finger Print Bridge。[libfprint 开发版设备表](https://fprint.freedesktop.org/supported-devices.html)已列出该型号。[宏碁驱动](../../tools/acer-sfa14-11/fingerprint)通过 IOKit 访问内置 USB 接口，通信协议参考 [Realtek MOC 驱动](https://gitlab.freedesktop.org/libfprint/libfprint/-/blob/master/libfprint/drivers/realtek/realtek.c)。
 
-12 月 29 日移除指纹管理应用、后台服务和锁屏插件。保留用户态动态库 `/usr/local/lib/libAcerFingerprintReader.dylib`，由调用方按需加载。接口见 [Reader.h](../../tools/acer-sfa14-11/fingerprint/Reader.h)，涵盖设备信息、录入、标签查询、比对和单枚删除。模板存储和比对均在读头内完成。驱动不参与登录、锁屏解锁或 sudo 认证。
+**12 月 29 日，宏碁已装读头驱动及 NativeTouchID 目录组件。** 旧版管理应用、后台服务、授权插件和自定义锁屏规则已移除。桌面登录、解锁和 sudo 仍由系统处理。没有改动系统认证服务或密钥包。
 
-从仓库根目录运行 `tools/acer-sfa14-11/fingerprint/build.sh "$out"`，其中 `out` 为输出目录。构建只生成 arm64 动态库，无需启动服务。清理后使用普通账户加载该库并调用 `readerInfo()`，实机返回 10 个槽位，已用 1 个。
+| 模块 | 实现及状态 |
+| --- | --- |
+| `/usr/local/lib/libAcerFingerprintReader.dylib` | [原有 USB 驱动](../../tools/acer-sfa14-11/fingerprint/Reader.h)，新接口可按毫秒超时、取消、报告匹配到的绑定序号和物理占用数。原 C 接口保留 |
+| `/usr/local/lib/libAcerNativeTouchID.dylib` | [上游代码范围](../../tools/acer-sfa14-11/fingerprint/NativeTouchID)和[宏碁适配](../../tools/acer-sfa14-11/fingerprint/AcerNativeTouchID.m)。调用方进程内的 BiometricKit 指纹目录，按需打开读头，关闭会话释放互斥锁 |
+| macOS 触控 ID | 系统仍运行原有 `biometrickitd`。系统设置、锁屏和应用授权尚未接到这份目录。没有独立 App，也没有新增常驻进程 |
+
+**存储。** 模板由 Realtek 芯片保存、比对。主机的 `/var/db/sfa14-fingerprint` 只保留本地账户和读头标签的关联。目录不接收其他账户、未知标签或未验证的绑定。新录入需要在桌面解锁期间完成采样和再次比对，删除仅针对指定绑定。两者尚待真人验证。
+
+**构建和无触摸检查。** 在仓库根目录运行 `bash tools/acer-sfa14-11/fingerprint/build.sh "$out"`。产物包括两个 arm64 动态库、上游许可证和 `check-reader`。检查程序和两个库放在同一个受保护目录下，在宏碁上以管理员权限运行检查程序，以便读取仅 root 可读的绑定。程序不执行录入和删除。安装的上游许可证位于 `/usr/local/share/licenses/AcerNativeTouchID/LICENSE`。私有框架接口按 26C62 核对，系统更新后需要复查。
 
 ## 其他可追踪的仓库
 

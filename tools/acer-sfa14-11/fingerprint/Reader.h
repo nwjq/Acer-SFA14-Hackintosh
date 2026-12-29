@@ -13,4 +13,13 @@ int readerEnroll(const char tag[tagSize], Progress progress);
 typedef char Tags[fingers][tagSize];
 int readerMatch(const Tags tags, unsigned waitSeconds);
 int readerList(const Tags tags, unsigned *mask);
+// All operations are synchronous. The context belongs to the caller.
+typedef bool (*ReaderStop)(void *context);
+typedef bool (*ReaderProgress)(void *context, int count, bool retry);
+typedef struct { unsigned capacity, used, present; } ReaderInventory;
+int readerInventory(const Tags tags, ReaderInventory *inventory);
+int readerIdentify(const Tags tags, uint32_t timeoutMs, ReaderStop stop,
+                   void *context, unsigned *matchedIndex);
+int readerEnrollWithContext(const char tag[tagSize], ReaderProgress progress,
+                            ReaderStop stop, void *context);
 int readerRemove(const char tag[tagSize]);

@@ -8,7 +8,14 @@
 
 [本轮体验重点](../../MILESTONES.md#12-月-21-日体验顺序)按用户反馈持续更新。下面保留各项实测依据。
 
-### 12 月 29 日保留指纹读头驱动
+### 12 月 29 日下午，NativeTouchID 接入 Realtek 读头
+
+按 [UniXNU/NativeTouchID](https://github.com/UniXNU/NativeTouchID/tree/efd6177d0dc3057c9be8e8e601cdad8f61c10648) 适配进程内指纹目录和传感器接口。实机 macOS 27.3（26C62）可加载 BiometricKit 和 BiometricSupport。原驱动和新驱动都读到 10 个槽位，已用 0 个，与凌晨记录不同。原来标为已验证的绑定和芯片不一致，组件按过期处理。已将这份记录在原机改名为 `binding.plist.inactive`，保留 root 专用权限。未清空传感器，原指纹何时消失未确定。
+
+- 已安装的两个库通过连续打开、重复打开互斥、关闭后重开、空库无匹配、取消和目录格式检查。系统 `bioutil -c` 报 0 枚，LocalAuthentication 返回 Touch ID 类型和 `biometryNotEnrolled`（−7）。本地目录与系统授权分别检查。
+- 真实手指录入和比对待测，macOS 系统指纹解锁未接通。详见[实现范围和检查方法](acer-install-fingerprint.md#指纹)。
+
+### 12 月 29 日凌晨，保留指纹读头驱动
 
 已移除指纹管理应用、后台服务、授权插件及自定义锁屏规则。`system.login.screensaver` 已恢复为仅引用 `use-login-window-ui`。实机以普通账户加载[独立读头驱动](acer-install-fingerprint.md#指纹)，内置 USB `3274:9003` 仍返回 10 个槽位，已用 1 个。保留已录入的模板和本机绑定，未清空传感器。
 

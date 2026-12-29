@@ -6,8 +6,23 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 cd "$(dirname "$0")"
 lib=libAcerFingerprintReader.dylib
-xcrun clang -arch arm64 -mmacosx-version-min=14.0 -std=c11 -Wall -Wextra -Werror \
+xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -std=c11 -Wall -Wextra -Werror \
     -Wno-deprecated-declarations -O2 -dynamiclib -install_name "@rpath/$lib" \
     Reader.c -framework IOKit -framework CoreFoundation -o "$out/$lib"
 codesign --force -s - "$out/$lib"
 codesign --verify --strict "$out/$lib"
+
+# Realtek operations stay in the standalone USB driver. Only the native
+# catalog links against the private Apple frameworks via the upstream stubs.
+catalog=libAcerNativeTouchID.dylib
+objc=(xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -O2
+      -Wall -Wextra -Werror -FNativeTouchID/stubs -framework BiometricKit
+      -framework BiometricSupport -framework Foundation -framework IOKit -L"$out" -Wl,-rpath,@loader_path)
+"${objc[@]}" -dynamiclib -install_name "@rpath/$catalog" AcerNativeTouchID.m \
+    -lAcerFingerprintReader -o "$out/$catalog"
+"${objc[@]}" check.m -lAcerNativeTouchID -lAcerFingerprintReader -o "$out/check-reader"
+for f in "$catalog" check-reader; do
+    codesign --force -s - "$out/$f"
+    codesign --verify --strict "$out/$f"
+done
+cp NativeTouchID/LICENSE "$out/NativeTouchID.LICENSE"

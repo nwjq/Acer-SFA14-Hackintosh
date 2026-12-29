@@ -138,13 +138,17 @@ static int find(const Reader *r, const char *tag) {
 
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 
-static int capture(Reader *r, uint8_t purpose, uint64_t deadline) {
+static int capture(Reader *r, uint8_t purpose, uint64_t deadline,
+                   ReaderStop stop, void *context) {
+    if (stop && stop(context)) return CANCELLED;
     if (!command(r,5,0,NULL,0)) return DEVICE;
     uint8_t buf[9];
     while (now()<deadline) {
+        if (stop && stop(context)) return CANCELLED;
         if (!command(r,6,0,buf,5)) return DEVICE;
         if (buf[0]==0) {
             if (!command(r,8,purpose,buf,9)) return DEVICE;
+            if (stop && stop(context)) return CANCELLED;
             if (now()>=deadline) return TIMEOUT;
             return buf[0]==0 ? OK : buf[0]<=10 ? REJECT : DEVICE;
         }
@@ -153,10 +157,14 @@ static int capture(Reader *r, uint8_t purpose, uint64_t deadline) {
     return TIMEOUT;
 }
 
-int readerEnroll(const char tag[tagSize], Progress progress) {
+int readerEnrollWithContext(const char tag[tagSize], ReaderProgress progress,
+                            ReaderStop stop, void *context) {
+    if (!tag || !tag[0]) return REJECT;
+    if (stop && stop(context)) return CANCELLED;
     Reader r={0};
     int result=DEVICE;
     if (!initialize(&r)) goto done;
+    if (find(&r,tag)>=0) { result=DUPLICATE; goto done; }
     unsigned slot=0;
     while (slot<r.slots && r.entries[slot][0]) ++slot;
     if (slot==r.slots) { result=FULL; goto done; }
@@ -166,17 +174,18 @@ int readerEnroll(const char tag[tagSize], Progress progress) {
     bool retry=false;
     // Eight placement samples followed by the sensor's final merge sample.
     while (count<samples) {
-        if (progress && !progress(count,retry)) { result=CANCELLED; goto cancel; }
-        int rc=capture(&r,4,deadline);
+        if (progress && !progress(context,count,retry)) { result=CANCELLED; goto cancel; }
+        int rc=capture(&r,4,deadline,stop,context);
         retry=rc==REJECT && count<samples-1;
         if (rc==OK) count++;
         else if (!retry) { result=rc; goto cancel; }
     }
-    if (progress && !progress(samples,false)) { result=CANCELLED; goto cancel; }
+    if (progress && !progress(context,samples,false)) { result=CANCELLED; goto cancel; }
     uint8_t check[34], payload[32]={0};
     if (!command(&r,0x10,0,check,sizeof(check))) goto cancel;
     if (!check[0]) { result=DUPLICATE; goto cancel; }
     if (check[0]!=11) goto cancel;
+    if (stop && stop(context)) { result=CANCELLED; goto cancel; }
     memcpy(payload,tag,tagSize);
     if (command(&r,0x21,0xff,payload,sizeof(payload))) result=OK;
 cancel:
@@ -186,6 +195,15 @@ done:
     return result;
 }
 
+static bool report(void *context, int count, bool retry) {
+    Progress callback=*(Progress *)context;
+    return callback(count,retry);
+}
+
+int readerEnroll(const char tag[tagSize], Progress progress) {
+    return readerEnrollWithContext(tag,progress ? report : NULL,NULL,&progress);
+}
+
 static unsigned present(const Reader *r, const Tags tags) {
     unsigned mask=0;
     for (unsigned i=0;i<fingers;i++)
@@ -193,22 +211,42 @@ static unsigned present(const Reader *r, const Tags tags) {
     return mask;
 }
 
-int readerList(const Tags tags, unsigned *mask) {
+int readerInventory(const Tags tags, ReaderInventory *inventory) {
+    if (!tags || !inventory) return DEVICE;
+    *inventory=(ReaderInventory){0};
     Reader r={0};
     bool ok=initialize(&r);
-    if (ok) *mask=present(&r,tags);
+    if (ok) {
+        inventory->capacity=r.slots;
+        for (unsigned i=0;i<r.slots;i++) inventory->used+=r.entries[i][0]!=0;
+        inventory->present=present(&r,tags);
+    }
     disconnect(&r);
     return ok ? OK : DEVICE;
 }
 
-int readerMatch(const Tags tags, unsigned waitSeconds) {
+int readerList(const Tags tags, unsigned *mask) {
+    ReaderInventory inv={0};
+    if (!mask) return DEVICE;
+    int rc=readerInventory(tags,&inv);
+    *mask=inv.present;
+    return rc;
+}
+
+int readerIdentify(const Tags tags, uint32_t timeoutMs, ReaderStop stop,
+                   void *context, unsigned *matchedIndex) {
+    if (!matchedIndex) return DEVICE;
+    *matchedIndex=UINT32_MAX;
+    if (!tags) return DEVICE;
+    if (stop && stop(context)) return CANCELLED;
+    unsigned selected=UINT32_MAX;
     Reader r={0};
     int result=DEVICE;
-    uint64_t deadline=now()+waitSeconds*1000000000ULL;
+    uint64_t deadline=now()+timeoutMs*1000000ULL;
     if (!initialize(&r)) goto done;
     unsigned mask=present(&r,tags);
     if (!mask) { result=MISSING; goto done; }
-    result=capture(&r,2,deadline);
+    result=capture(&r,2,deadline,stop,context);
     if (result==OK) {
         uint8_t answer[42];
         if (!command(&r,0x22,0,answer,sizeof(answer))) result=DEVICE;
@@ -216,14 +254,26 @@ int readerMatch(const Tags tags, unsigned waitSeconds) {
             result=REJECT;
             for (unsigned i=0;i<fingers;i++)
                 if ((mask & (1U<<i)) && !answer[0] && answer[1]==0xff &&
-                    !memcmp(answer+2,tags[i],tagSize)) result=OK;
+                    !memcmp(answer+2,tags[i],tagSize)) {
+                    if (selected!=UINT32_MAX) { result=REJECT; break; }
+                    selected=i;
+                    result=OK;
+                }
         }
     }
     if (!command(&r,7,2,NULL,0)) result=DEVICE;
-    if (now()>=deadline) result=TIMEOUT;
+    if (stop && stop(context)) result=CANCELLED;
+    else if (now()>=deadline && result!=DEVICE) result=TIMEOUT;
+    if (result==OK) *matchedIndex=selected;
 done:
     disconnect(&r);
     return result;
+}
+
+int readerMatch(const Tags tags, unsigned waitSeconds) {
+    unsigned index;
+    uint32_t ms=waitSeconds>UINT32_MAX/1000u ? UINT32_MAX : waitSeconds*1000u;
+    return readerIdentify(tags,ms,NULL,NULL,&index);
 }
 
 int readerRemove(const char tag[tagSize]) {
