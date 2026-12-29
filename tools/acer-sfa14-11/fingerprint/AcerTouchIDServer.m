@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Mesa XPC and operation lifecycle adapted from UniXNU/NativeTouchID efd6177.
 #import "AcerNativeTouchID.h"
+#import "Enrollment.h"
+#import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <stdatomic.h>
 #include <signal.h>
@@ -213,8 +215,67 @@
     }
     [self switchToNextBioOperation:YES];
 }
+// BiometricKitUI sends one operation for all the touches on the edge screen.
+// Attach the target to this operation so a queued request cannot replace it.
+static char edgeTargetKey;
+- (int)initMatchOperation:(BiometricMatchOperation *)op
+                   filter:(NSDictionary *)filter
+                  options:(NSDictionary *)options
+                   client:(id)client {
+    if (!op) return EINVAL;
+    objc_setAssociatedObject(op,&edgeTargetKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (![options[@"BKOptionMatchForExtendEnrollment"] isEqual:@YES])
+        return [super initMatchOperation:op filter:filter options:options client:client];
+
+    BiometricKitIdentity *target=edgeIdentity(filter[@"BKFilterIdentity"],BiometricKitIdentity.class);
+    if (![target.uuid isKindOfClass:NSUUID.class]) return EINVAL;
+    struct stat console;
+    if (stat("/dev/console",&console) ||
+        !edgeOwnerMatches(console.st_uid,target.userID,filter[@"BKFilterUserID"])) return EPERM;
+    NSMutableDictionary *scoped=[filter mutableCopy];
+    scoped[@"BKFilterUserID"]=@(console.st_uid);
+    NSMutableDictionary *opts=[options mutableCopy];
+    if (!opts[@"BKOptionMatchSelectedIdentities"]) opts[@"BKOptionMatchSelectedIdentities"]=@[target];
+    int rc=[super initMatchOperation:op filter:scoped options:opts client:client];
+    if (rc) return rc;
+    if (op.forUnlock || op.forCredentialSet || op.forPreArm || op.acmContext.length) return ENOTSUP;
+    op.stopOnSuccess=NO;
+    objc_setAssociatedObject(op,&edgeTargetKey,target.uuid,OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return 0;
+}
+
+- (void)collectEdges:(BiometricMatchOperation *)op sensor:(AcerNativeTouchID *)sensor
+              target:(NSUUID *)target generation:(uint64_t)gen queue:(dispatch_queue_t)cmd {
+    while (atomic_load(&_generation)==gen) {
+        @autoreleasepool {
+            BiometricKitIdentity *ident=nil;
+            int result=[sensor identifyWithin:30000 identity:&ident];
+            BOOL selected=ident && ident.userID==op.userID &&
+                sheng_selected_blob_allows(op.selectedIdentitiesBlob,ident.userID,ident.uuid);
+            enum EdgeAction action=edgeAction(result,target,ident.uuid,selected);
+            if (action==EdgeCancel) break;
+            if (action==EdgeRetry) { usleep(100000); continue; }
+            dispatch_async(cmd, ^{
+                if (self->_operation!=op || atomic_load(&self->_generation)!=gen) return;
+                [op.client matchResult:action==EdgeReport ? ident : nil details:@{
+                    @"BKMatchDetailUnlocked":@NO,@"BKMatchDetailCredentialAdded":@NO,
+                    @"BKMatchDetailLockoutState":@0,@"BKMatchDetailResultIgnored":@(action!=EdgeReport),
+                    @"AcerReaderStatus":@(result)}];
+            });
+            if (action==EdgeStop) break;
+        }
+    }
+    dispatch_async(cmd, ^{ [self finish:op sensor:sensor]; });
+}
+
 - (int)performEnrollCommand:(BiometricEnrollOperation *)op {
-    if (!op || (op.userID && op.userID!=_owner)) return EINVAL;
+    if (!op || !op.client) return EINVAL;
+    if (_operation) return EBUSY;
+    // The daemon can start at the login window, before anyone owns the console.
+    struct stat console;
+    if (stat("/dev/console",&console) || console.st_uid<501) return EPERM;
+    if ((_catalogError || _owner!=console.st_uid) && [self refresh]) return _catalogError;
+    if (_owner!=console.st_uid || (op.userID && op.userID!=_owner)) return EPERM;
     AcerNativeTouchID *sensor;
     int rc=[self begin:op sensor:&sensor];
     if (rc) return rc;
@@ -229,11 +290,12 @@
                 });
             } identity:&identity];
             dispatch_async(cmd, ^{
-                if (atomic_load(&self->_generation)==gen) {
-                    [op.client enrollResult:result==OK ? identity : nil details:@{@"AcerReaderStatus":@(result)}];
-                    [self updateEnrollmentChangedNotification:result==OK];
-                }
+                BOOL current=atomic_load(&self->_generation)==gen;
+                if (current) [op.client enrollResult:result==OK ? identity : nil details:@{@"AcerReaderStatus":@(result)}];
+                // finish: reloads the owner's catalog. Notify only afterwards:
+                // coreauthd re-reads the identity list on this notification.
                 [self finish:op sensor:sensor];
+                if (current) [self updateEnrollmentChangedNotification:result==OK];
             });
         }
     });
@@ -247,10 +309,15 @@
     AcerNativeTouchID *sensor;
     int rc=[self begin:op sensor:&sensor];
     if (rc) return rc;
+    NSUUID *target=objc_getAssociatedObject(op,&edgeTargetKey);
     uint64_t gen=atomic_fetch_add(&_generation,1)+1;
     dispatch_queue_t cmd=[self cmdDispatchQueue];
     dispatch_async(_hardware, ^{
         @autoreleasepool {
+            if (target) {
+                [self collectEdges:op sensor:sensor target:target generation:gen queue:cmd];
+                return;
+            }
             BiometricKitIdentity *ident=nil;
             int result=[sensor identifyWithin:30000 identity:&ident];
             BOOL allowed=result==OK && sheng_selected_blob_allows(op.selectedIdentitiesBlob,ident.userID,ident.uuid);

@@ -22,7 +22,7 @@ fi
 [[ ${1:-} == '' ]] || { echo 'Usage: install.sh [--uninstall]' >&2; exit 64; }
 [[ $(sw_vers -buildVersion) == 26C62 ]] || { echo 'Supported system build: 26C62.' >&2; exit 1; }
 sysctl -n machdep.x1e_sleep >/dev/null 2>&1 || { echo 'X1E test platform required.' >&2; exit 1; }
-ioreg -p IOUSB -l | /usr/bin/grep -q 'Realtek USB2.0 Finger Print Bridge' || {
+ioreg -p IOUSB -l | /usr/bin/grep 'Realtek USB2.0 Finger Print Bridge' >/dev/null || {
     echo 'Acer fingerprint bridge not found; refusing installation.' >&2; exit 1;
 }
 cd "$(dirname "$0")"
@@ -89,7 +89,7 @@ if ! launchctl bootstrap system "$job"; then
     exit 1
 fi
 sleep 1
-if ! launchctl print "system/$label" | grep -q 'state = running'; then
+if ! launchctl print "system/$label" | grep 'state = running' >/dev/null; then
     echo 'Native service exited during startup; restoring the previous service.' >&2
     restore
     exit 1
