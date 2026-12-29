@@ -135,6 +135,42 @@ static void power(uint32_t port, bool on)
     IOLog("AcerRetimer: %s\n", info);
 }
 
+// After the panel and the external display have let go, then again before
+// restoring either. Read the pins, including on the paths that did no I/O
+// because the driver already thought the supplies were off.
+static void sleepRails(bool entering)
+{
+    if (!gX1EDisplay) return;
+    using Panel = acer_edp::Panel;
+    unsigned control = ~0u, level = ~0u, hpd = ~0u, mic = 0;
+    if (gX1EEdpAuxLock) {
+        IOLockLock(gX1EEdpAuxLock);
+        if (Panel::supply && Panel::hpd) {
+            control = x1e_edp_aux::rd32(Panel::at(Panel::supply), 0) & 0x3ffu;
+            level = x1e_edp_aux::rd32(Panel::at(Panel::supply), 4) & 3u;
+            hpd = x1e_edp_aux::rd32(Panel::at(Panel::hpd), 4) & 1u;
+        }
+        mic = Panel::session.mic;
+        IOLockUnlock(gX1EEdpAuxLock);
+    }
+    unsigned known = 0, high = 0;
+    if (gLock) {
+        IOLockLock(gLock);
+        for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
+            uint16_t value = 0;
+            if (!acer_pwm::get(gApid[i], 0x44, value) || (value && value != 0x80)) continue;
+            known |= 1u << i;
+            if (value) high |= 1u << i;
+        }
+        IOLockUnlock(gLock);
+    }
+    char info[144];
+    snprintf(info, sizeof(info), "panelOff=%u ctrl=%#x io=%#x hpd=%u mic=%u ps8830Off=%u high=%x valid=%x",
+             control == acer_edp::supplyOff && level == 0 && hpd == 0, control, level, hpd, mic,
+             known == 15 && high == 0, high, known);
+    gX1EDisplay->setProperty(entering ? "AcerSleepRails" : "AcerWakeRails", info);
+}
+
 static void install()
 {
     acer_pwm::Region core(0xc400000, 0x3000), owner(0xc42d000, 0x1000);

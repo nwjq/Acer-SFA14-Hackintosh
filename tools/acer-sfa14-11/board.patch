@@ -522,7 +522,7 @@
  static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
                                            void *messageArgument, vm_size_t)
  {
-@@ -4956,6 +5118,11 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+@@ -4956,6 +5118,12 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
              if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
                  gpuFn();
          }
@@ -531,6 +531,7 @@
 +        acerEcStandby(true);
 +        acerAdspStandby(true);
 +        acerDspStandby(true);
++        acer_retimer::sleepRails(true);
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
          x1eUseCores(x1e_power::CoreSpan::all);
          if (gX1ECpuFreqReady)
@@ -539,7 +540,7 @@
      sysctl_register_oid(&sysctl__debug_x1e_dp0_ctrl);
 +    sysctl_register_oid(&sysctl__debug_acer_arc_brightness);
      sysctl_register_oid(&sysctl__debug_x1e_dp0_edid);
-@@ -4663,7 +4819,21 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+@@ -4663,7 +4819,22 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
              acknowledgeSleepWakeNotification(messageArgument);
          return kIOReturnSuccess;
      }
@@ -553,6 +554,7 @@
 +        if (messageType == kIOMessageSystemWillPowerOn && gX1EDpConnectors.request() &&
 +            !__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE))
 +            __atomic_add_fetch(&gX1EDpRecoveries, 1u, __ATOMIC_RELEASE);
++        acer_retimer::sleepRails(false);
 +        acerDspStandby(false);
 +        acerAdspStandby(false);
 +        acerEcStandby(false);
