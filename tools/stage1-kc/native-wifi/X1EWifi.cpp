@@ -41,7 +41,7 @@
 extern "C" {
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
-int nw_acer_wifi_standby(int enter);
+int nw_acer_wifi_standby(int enter, int stop_radio);
 int nw_acer_wifi_power_save(int on);
 extern void (*lx_mmio_trace)(volatile void *address, uint32_t value); // called before each register write
 }
@@ -1332,6 +1332,19 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 // Doze between beacons while the link is quiet, about 0.5 W less at idle. The worker applies a change. Needs the group
 // frame lookup of build-ath12k-objs.py, or the broadcasts that arrive while dozing are dropped. x1e-wifi-ps=0 turns it off.
 volatile uint32_t gPowerSave = 1;
+uint32_t gSleepMode = 1;
+int wifiSleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = static_cast<int>(__atomic_load_n(&gSleepMode, __ATOMIC_ACQUIRE));
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 0 || value > 1) return EINVAL;
+    __atomic_store_n(&gSleepMode, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+                  wifiSleepSysctl, "I", "System sleep: 0 stay associated, 1 stop radio and rejoin on wake");
+
 uint32_t gPowerSaveSet = 0;
 int wifiPowerSaveSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
@@ -1459,6 +1472,7 @@ void bsdServicesStart()
     sysctl_register_oid(&sysctl__debug_x1e_wifi_plist);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_stats);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_ps);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_sleep);
     x1e_wifi_awdl_register_sysctl();
     const uint8_t *d;
     size_t n;
@@ -1567,14 +1581,16 @@ void workerStandby()
     if (!standbyTransition(kRequest, kEntering)) return;
     uint64_t start = pNowMs();
     const uint32_t active = kX1EAwdlCoexActivePeer | kX1EAwdlCoexDataActive;
+    const unsigned mode = __atomic_load_n(&gSleepMode, __ATOMIC_ACQUIRE);
     int rc;
     for (;;) {
-        rc = (x1e_wifi_awdl_coex_flags() & active) ? kAskAgain : nw_acer_wifi_standby(1);
+        rc = (x1e_wifi_awdl_coex_flags() & active) ? kAskAgain : nw_acer_wifi_standby(1, mode);
         if (rc != kAskAgain || standbyState() != kEntering || pNowMs() - start >= kParkMs) break;
         // Let the stack finish what keeps the card busy.
         for (const uint64_t until = pNowMs() + 50; pNowMs() < until;)
             if (!nw_wifi_step()) waitWake(5);
     }
+    xlog("standby radioOff=%u enter=%d\n", mode && !rc, rc);
     x1e_a80211_standby_result(true, rc, static_cast<unsigned>(pNowMs() - start));
     if (!rc) {
         AcerStandbyLink link;
@@ -1589,7 +1605,7 @@ void workerStandby()
         x1e_sleep_keep_buses(kKeepForWifi, true);
         start = pNowMs();
         link.restore();
-        rc = nw_acer_wifi_standby(0);
+        rc = nw_acer_wifi_standby(0, mode);
         x1e_a80211_standby_result(false, rc, static_cast<unsigned>(pNowMs() - start));
     }
     __atomic_store_n(&gStandby, kRunning, __ATOMIC_RELEASE);

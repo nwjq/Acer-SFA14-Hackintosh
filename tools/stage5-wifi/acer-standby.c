@@ -125,7 +125,35 @@ static int acer_card_pm(struct ath12k *ar, int enter)
     return rc;
 }
 
-int nw_acer_wifi_standby(int enter)
+// The Wi-Fi worker owns this across a matched enter/exit. Do not send
+// NW_CONTROL_POWER_REQUEST: that is a UI action and forgets the network.
+// Close the station instead. With no vdev to serve the firmware can sleep
+// through beacons. The shared Bluetooth supply and PCIe device stay intact.
+static bool acer_reopen;
+
+static int acer_restart_wifi(int rc)
+{
+    if (!acer_reopen) return rc;
+    acer_reopen = false;
+    lx_shared_spin_lock(&boundary_lock);
+    bool reopen = radio.enabled && !radio.pending && !stopping;
+    // dev_close may already have delivered the disconnect.
+    bool lost = status.state == NW_STA_UP;
+    if (lost) {
+        clear_connection(NW_STA_IDLE);
+        epoch++;
+        sync_p2p_coex_locked();
+    }
+    lx_shared_spin_unlock(&boundary_lock);
+    if (reopen) {
+        int up = nw_cfg80211_set_power(1);
+        if (up) rc = up;
+    }
+    if (lost && nw_events.link_lost) nw_events.link_lost(WLAN_REASON_UNSPECIFIED);
+    return rc;
+}
+
+int nw_acer_wifi_standby(int enter, int stop_radio)
 {
     struct net_device *dev = nw_cfg80211_primary();
     if (!dev || !dev->ieee80211_ptr) return -ENODEV;
@@ -148,11 +176,24 @@ int nw_acer_wifi_standby(int enter)
         }
         if (busy) return -EAGAIN;
     }
-    wiphy_lock(phy);
     struct ath12k *ar = ath12k_ah_to_ar(hw->priv, 0);
-    int rc = ar ? acer_card_pm(ar, enter) : -ENODEV;
+    if (!ar) return -ENODEV;
+    if (enter && stop_radio && netif_running(dev)) {
+        if (!ar->ab->hw_params->supports_suspend || !acer_firmware_ready(ar)) return -EAGAIN;
+        // Like nw_cfg80211_begin_attempt, close outside the wiphy lock
+        // and drain deferred teardown work before using the card again.
+        int down = nw_cfg80211_set_power(0);
+        if (down) return down;
+        acer_reopen = true;
+        lx_pump();
+        rcu_barrier();
+    }
+    wiphy_lock(phy);
+    int rc = enter && stop_radio && (netif_running(dev) || ar->ah->state != ATH12K_HW_STATE_OFF)
+           ? -EBUSY : acer_card_pm(ar, enter);
     wiphy_unlock(phy);
-    return rc;
+    // Also undo a partial entry or a cancelled sleep.
+    return enter && !rc ? 0 : acer_restart_wifi(rc);
 }
 
 // Let the radio doze between beacons while the link is quiet. Linux distributions build with
