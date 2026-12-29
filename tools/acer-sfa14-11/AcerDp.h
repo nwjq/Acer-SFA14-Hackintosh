@@ -104,6 +104,31 @@ struct Connectors : x1e_typec_dp::DpConnectors {
     }
 };
 
+#ifdef KERNEL
+// Read the four DP2 branch clocks after release. Neither a low HPD nor a
+// stopped link says whether the soldered converter has lost its 5 V supply.
+static inline int hdmiClocks() {
+    using namespace x1e_typec_dp;
+    volatile uint8_t *base = nullptr;
+    IOMemoryMap *map = mapPhys(kGccPhysBase, kGccPhysSize, &base);
+    if (!map) return -1;
+    const bool accessible = !(mmioRd32(base, kGccDispAhbCbcr) & kClkOffBit);
+    map->release();
+    if (!accessible) return -1;
+    map = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &base);
+    if (!map) return -1;
+    int running = 0;
+    if (mmioRd32(base, kDispCcMdssGdscr) & kGdscPwrOnBit) {
+        const DpHardware &hw = kDpPorts[Connectors::hdmi];
+        const uint32_t clocks[] = {hw.auxCbcr, hw.linkCbcr, hw.intfCbcr, hw.pixelCbcr};
+        for (unsigned i = 0; i < 4; ++i)
+            if (!(mmioRd32(base, clocks[i]) & kClkOffBit)) running |= 1 << i;
+    }
+    map->release();
+    return running;
+}
+#endif
+
 // Mirror the active 16:10 viewport, not the full 3600x2250 allocation.
 // Both mixers consume equal halves and paint the margins using the black border.
 constexpr uint32_t fit(uint32_t w, uint32_t h) {

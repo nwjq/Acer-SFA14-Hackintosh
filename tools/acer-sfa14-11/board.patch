@@ -522,7 +522,7 @@
  static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
                                            void *messageArgument, vm_size_t)
  {
-@@ -4956,6 +5118,12 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+@@ -4956,6 +5118,14 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
              if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
                  gpuFn();
          }
@@ -532,6 +532,8 @@
 +        acerAdspStandby(true);
 +        acerDspStandby(true);
 +        acer_retimer::sleepRails(true);
++        IOLog("[x1e-sleep] HDMI HPD=%d DP2 clocks=%d PHY off=%u\n", gX1EDpConnectors.hpd(),
++              acer_dp::hdmiClocks(), x1e_usb_phy::gPorts[acer_dp::Connectors::hdmi].off);
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
          x1eUseCores(x1e_power::CoreSpan::all);
          if (gX1ECpuFreqReady)

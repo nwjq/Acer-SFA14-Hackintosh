@@ -2731,6 +2731,7 @@ static inline void stopDpClocks(volatile uint8_t *dispcc, const DpHardware &hw)
 static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
 {
     if (st->pipeActive) return EBUSY;
+    const bool idleBridge = port.fixed && st->auxReady && st->caps[0] >= 0x11u;
     st->auxReady = st->linkTrained = st->desktopPrepared = st->streamReady = false;
     st->edidLen = 0;
     st->edidSum = {};
@@ -2753,6 +2754,21 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         clocks->release();
         volatile uint8_t *dispcc = nullptr;
         if (IOMemoryMap *map = display ? mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc) : nullptr) {
+            // SFA14-11 DP2 is a soldered CS5263. After detach, ask only
+            // this fixed sink to enter D3 while AUX still has its clock.
+            // Do not restart an unused PHY just to request standby.
+            if (idleBridge && powered && (mmioRd32(dispcc, kDispCcMdssGdscr) & kGdscPwrOnBit) &&
+                !(mmioRd32(dispcc, hw.auxCbcr) & kClkOffBit)) {
+                volatile uint8_t *dp = nullptr;
+                if (IOMemoryMap *aux = mapPhys(hw.dpBase, kDpPhysSize, &dp)) {
+                    KernMmioCtx ctx{dp};
+                    MmioOps io{&ctx, kernRd32, kernWr32, kernDelayUs};
+                    uint8_t d3 = 2;
+                    const int err = dpAuxTransfer(io, kAuxNativeWr, 0x600u, &d3, 1u, false);
+                    IOLog("[x1e-dp] fixed bridge %u D3 rc=%d\n", st->portIndex, err);
+                    aux->release();
+                }
+            }
             stopDpClocks(dispcc, hw);
             map->release();
         }
@@ -2885,6 +2901,12 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     IOSleep(1);
     mmioWr32(dp0, kDpSwReset, reset);
     dpAuxInit(dio);
+    if (p0.fixed) {
+        // D3 may leave DPCD readable but EDID unavailable. Wake before
+        // the first capability/EDID probe, not just at link training.
+        uint8_t d0 = 1;
+        if (dpcdW(dio, 0x600u, &d0, 1u)) IOSleep(2);
+    }
     uint8_t dpcd[16] = {};
     uint32_t dpcdIntr = 0u;
     int dpcdRc = dpAuxTransfer(dio, kAuxNativeRd, 0x0000u, dpcd, 16u, false, &dpcdIntr);
