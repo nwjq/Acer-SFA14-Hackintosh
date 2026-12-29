@@ -18,8 +18,9 @@ struct UcsiConnSnap {
 struct UcsiSession {
     enum Stage : uint8_t {
         Start, Version, Reset, Enable, EnableAck, Capability, StatusAck,
-        Status, ModesAck, Modes, Idle, Failed, Change, ChangeAck, SetHost, PortCommandAck
+        Status, ModesAck, Modes, Idle, Failed, Change, ChangeAck, SetHost, PortCommandAck, Order
     };
+    enum Answer : uint8_t { Pending, Done, Refused };
     static constexpr uint32_t kBusy = 1u << 28;
     static constexpr uint32_t kAck = 1u << 29;
     static constexpr uint32_t kDone = 1u << 31;
@@ -41,6 +42,9 @@ struct UcsiSession {
     bool writing;
     bool notified;
     uint64_t deadline;
+    uint64_t order;     // a command from outside, sent when nothing else goes on
+    Answer answer;      // to it
+    uint32_t word;      // that came with the answer, the first one
 
     bool active() const { return step != Idle && step != Failed && step != Start; }
     uint32_t connector() const { return (cci >> 1) & 127u; }
@@ -106,6 +110,7 @@ struct UcsiSession {
             target = ModesAck;
             return kCommandAck;
         case SetHost:
+        case Order:
             if (!done) return 0;
             target = PortCommandAck;
             return kCommandAck;
@@ -120,6 +125,10 @@ struct UcsiSession {
                     return 0x02800009u | (port << 16); // SET_UOR: DFP, accept swaps
                 }
             }
+            if (order && !notified) {
+                target = Order;
+                return order;
+            }
             return 0;
         default:
             return 0;
@@ -131,6 +140,7 @@ struct UcsiSession {
             const uint32_t port = hostConnector();
             if (port) conn[port - 1u].requestedHost = true;
         }
+        if (target == Order) { order = 0; word = 0; }
         if (target == Change) index = static_cast<uint8_t>(connector() - 1u);
         if (step == Status) index = target == ModesAck ? 0u : index + 1u;
         if (step == Modes) ++index;
@@ -159,9 +169,12 @@ struct UcsiSession {
             if (index >= 2u * numConn) step = Idle;
         }
         if ((step == ChangeAck || step == PortCommandAck) && (cci & kAck)) step = Idle;
+        if (step == Order && (cci & kDone)) answer = (cci & kFailure) ? Refused : Done;
         if (!(cci & kDone) || (cci & kFailure)) return;
         const uint8_t *msg = buf + 16;
         const uint32_t size = (cci >> 8) & 255u;
+        if (step == Order)
+            word = size < 4u ? 0u : uint32_t(msg[0]) | (uint32_t(msg[1]) << 8) | (uint32_t(msg[2]) << 16) | (uint32_t(msg[3]) << 24);
         if (size > 16u || ((step == Status || step == Change) && size < 4u)) {
             step = Failed;
             return;

@@ -50,6 +50,7 @@
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
 #include "X1ESpmi.h"
+#include "X1EPortFirmware.h"
 #include "X1EPowerPolicy.h"
 #include "X1EGateTimer.h"
 #include "X1EIdleRefresh.h"
@@ -3145,6 +3146,35 @@ static x1e_batt::BattSnapshot gX1EBattSnap = {
 static x1e_batt::TypecPanSnap *gX1ETypecPan = nullptr;
 static int32_t gX1ETypecPanEnable = 0;
 static bool gX1EUsbPhyDeferred = false; // leave the ports as they are, until the full firmware serves them
+
+// Who supplies whom on a USB-C connector, see X1EPortFirmware.h. With the battery lock held.
+struct X1EPortPower {
+    x1e_port_fw::Offer offer;   // of the display on it
+    unsigned tries;             // to have it charge the computer, since the last time that worked
+    bool settled;               // for this display
+    uint64_t heldUntil;         // its service is not to see it yet. First the supply, then the picture: it would come and go
+    uint64_t next, gone;        // when to ask it again; since when nothing is connected, says the firmware
+    bool looked;                // whether that is true
+    unsigned turned, failed, ms;
+};
+static X1EPortPower gX1EPorts[2];
+static int gX1EPortCharge = 1;
+
+// A display on a port.
+static void x1ePortSeen(unsigned port)
+{
+    if (port >= 2u || gX1EPorts[port].settled || gX1EPorts[port].heldUntil || !gX1EPortCharge || x1e_adsp_pas::gPowered ||
+        x1e_adsp_pas::gPas.stage != x1e_adsp_pas::StGlinkUp || !x1e_adsp_pas::gHavePowered) return;
+    clock_interval_to_deadline(3, NSEC_PER_SEC, &gX1EPorts[port].heldUntil);
+    gX1EDpConnectors.hold(port);
+}
+
+static void x1ePortRelease(unsigned port)
+{
+    gX1EPorts[port].heldUntil = 0;
+    gX1EDpConnectors.release(port);
+}
+
 static AppleSmartBattery *gX1ESmartBattery = nullptr;
 static AppleSmartBatteryPack *gX1ESmartBatteryPack = nullptr;
 static AppleSmartBatteryBank *gX1ESmartBatteryBank = nullptr;
@@ -3427,6 +3457,7 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                     }
                     ps.vid = pm.vid;
                     ps.events++;
+                    if (ps.mux >= 2u) x1ePortSeen(port);
                     const bool restarting = pm.vid == 0 && mach_absolute_time() < tp->panRestartDeadline;
                     uint64_t until = 0;
                     clock_interval_to_deadline(3, NSEC_PER_SEC, &until);
@@ -3639,13 +3670,11 @@ static void x1eBattPublishIoreg()
     }
     if (__atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE)) {
         char dbuf[512];
-        x1e_typec_dp::getStatus(dbuf, sizeof(dbuf));
-        gX1EDisplay->setProperty("X1EDp0Status", dbuf);
+        if (x1e_typec_dp::getStatus(dbuf, sizeof(dbuf), false)) gX1EDisplay->setProperty("X1EDp0Status", dbuf);
     }
 }
 
 #include "X1EUsbPhyPower.h"
-#include "X1EPortFirmware.h"
 static void x1eUsbPhyStandby(bool enter)
 {
     if (!gX1EBattLock) return;
@@ -3694,45 +3723,225 @@ static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint
 // Which build of the ADSP firmware serves the ports, see X1EPortFirmware.h.
 static unsigned gX1EPortDisplay = 0; // the connector the one in "powered" was started for
 static int gX1EPortSwitching = 0;
+static bool gX1EPortFresh = true; // the firmware has only just started
+static uint64_t gX1EPortSettled = 0;
 static x1e_port_fw::Watch gX1EPortWatch;
 
-// Before the start of the full firmware. What runs since power-on still has the ports then.
+// The power chips behind the connectors, and their blocks for the port and for the messages on it.
+static volatile uint32_t *x1ePortBlock(unsigned port, unsigned block)
+{
+    static constexpr uint16_t chips[2] = { 0x700, 0xa00 }, blocks[2] = { 0x2b, 0x2d };
+    static volatile uint32_t *found[2][2];
+    if (!found[port][block]) found[port][block] = x1e_spmi::channel(chips[port] | blocks[block], true);
+    return found[port][block];
+}
+
+static x1e_port_fw::Wire x1ePortWire(unsigned port)
+{
+    uint8_t r[4];
+    return port < 2u && x1e_spmi::read(x1ePortBlock(port, 0), 8, 4, r) ? x1e_port_fw::wire(r) : x1e_port_fw::Unknown;
+}
+
+template<class F> static bool x1ePortUntil(unsigned ms, F reached)
+{
+    for (unsigned waited = 0; !reached(); waited += 2u) {
+        if (waited >= ms) return false;
+        IOSleep(2);
+    }
+    return true;
+}
+
+static void x1ePortSend(uint64_t command)
+{
+    IOLockLock(gX1EBattLock);
+    if (auto *pan = x1eTypecState()) {
+        pan->ucsi.answer = x1e_batt::UcsiSession::Pending;
+        pan->ucsi.order = command;
+    }
+    IOLockUnlock(gX1EBattLock);
+    if (gX1EBattCall) thread_call_enter(gX1EBattCall); // now, not with the next poll
+}
+
+static bool x1ePortAnswered()
+{
+    IOLockLock(gX1EBattLock);
+    const auto *pan = x1eTypecState();
+    const bool answered = !pan || pan->ucsi.answer != x1e_batt::UcsiSession::Pending;
+    IOLockUnlock(gX1EBattLock);
+    return answered;
+}
+
+// Before the start of the full firmware. What runs since power-on still has the ports then. If a display charges the computer
+// already, the build in "powered" takes over. Except from a contract for less than the most: the small firmware takes less
+// when the battery needs less, and then the build in "powered" and the display reset each other in turn, for 4 s or for
+// good. The usual one, and the way back from there, is quicker.
 static bool x1ePortFirmwareWanted()
 {
-    for (unsigned waited = 0; gX1EBattLock && waited < 2000u; waited += 50u) {
-        bool read = false, powered = false;
+    uint64_t more = 0;
+    for (unsigned waited = 0; gX1EBattLock && waited < 2000u && !more; waited += 50u) {
+        bool read = false;
         IOLockLock(gX1EBattLock);
         if (const auto *tp = x1eTypecState()) {
             read = !tp->ucsi.active() && tp->ucsi.step != x1e_batt::UcsiSession::Start && !tp->ucsi.notified;
             for (unsigned i = 0; read && i < tp->ucsi.numConn && i < 3u; ++i) {
                 if (!x1e_port_fw::powersUs(tp->ucsi.conn[i], tp->ports[i].valid ? tp->ports[i].mux : 0u)) continue;
                 gX1EPortDisplay = i;
-                powered = true;
+                more = x1e_port_fw::askNextOffer(tp->ucsi.conn[i], i);
             }
         }
         IOLockUnlock(gX1EBattLock);
-        if (read) return powered;
+        if (read && !more) return false;
         IOSleep(50);
     }
-    return false;
+    if (!more) return false;
+    if (!gX1EPortCharge) return true;
+    x1ePortSend(more);
+    if (!x1ePortUntil(1000, x1ePortAnswered)) x1ePortSend(0);
+    IOLockLock(gX1EBattLock);
+    const auto *tp = x1eTypecState();
+    const uint32_t next = tp ? tp->ucsi.word : 0u;
+    IOLockUnlock(gX1EBattLock);
+    IOLog("[x1e-adsp-pas] a display charges the computer%s\n", next ? ", with less than it could" : "");
+    return !next;
+}
+
+// What the display could give (UCSI GET_PDOS, its first four as a source). The firmware does not pass such details on, but
+// has it asked, and its answer stays in the receiver of the power chip until the next message.
+static x1e_port_fw::Offer x1ePortAsk(unsigned port)
+{
+    volatile uint32_t *block = x1ePortBlock(port, 1);
+    uint8_t before[8] = {}, message[32];
+    if (!x1e_spmi::read(block, 0x80, 8, before)) return {};
+    x1ePortSend(0x700810010ULL + (static_cast<uint64_t>(port) << 16));
+    for (unsigned waited = 0, after = 0; waited < 3000u && after < 100u; ++waited) {
+        if (x1e_spmi::read(block, 0x80, 8, message) && memcmp(message, before, 8)) {
+            memcpy(before, message, 8);
+            const size_t length = 2u + 4u * (message[1] >> 4 & 7u);
+            bool whole = true;
+            for (unsigned at = 8; at < length; at += 8u) whole = x1e_spmi::read(block, static_cast<uint8_t>(0x80u + at), 8, message + at) && whole;
+            const auto offer = x1e_port_fw::offer(message, whole ? length : 0u);
+            if (offer.mw) return offer;
+        }
+        if (x1ePortAnswered()) ++after;
+        IOSleep(1);
+    }
+    x1ePortSend(0); // not some time later
+    return {};
+}
+
+// Whether a disk is connected through the port, as behind the hub in a display. A change would pull it out.
+static bool x1ePortHasDisk(unsigned port)
+{
+    OSDictionary *matching = IOService::serviceMatching("IOBlockStorageDevice");
+    OSIterator *disks = matching ? IOService::getMatchingServices(matching) : nullptr;
+    if (matching) matching->release();
+    bool found = false;
+    while (auto *disk = disks && !found ? OSDynamicCast(IOService, disks->getNextObject()) : nullptr)
+        for (IOService *up = disk; up; up = up->getProvider()) {
+            auto *location = OSDynamicCast(OSNumber, up->getProperty("locationID"));
+            if (!location) continue;
+            found = location->unsigned32BitValue() >> 24 == x1e_typec_dp::displayUsbBus(port);
+            break;
+        }
+    if (disks) disks->release();
+    return found;
+}
+
+// Has the display supply the computer instead of the other way round. The firmware has lost the port then.
+static bool x1ePortTurnRound(unsigned port)
+{
+    using namespace x1e_port_fw;
+    const uint64_t reset = 3u | (port + 1u) << 16; // UCSI CONNECTOR_RESET, a hard one, and with bit 23 a data reset
+    auto is = [port](Wire wanted) { return [=] { return x1ePortWire(port) == wanted; }; };
+    for (unsigned round = 0; round < 6u; ++round) {
+        switch (x1ePortWire(port)) {
+        case Sink:
+            return true;
+        case Contested:
+            if (x1ePortUntil(250, is(Sink))) break; // the question alone may have done it
+            x1ePortSend(reset);
+            (void)x1ePortUntil(1500, is(Sink));
+            break;
+        case Source:
+            x1ePortSend(reset | 1u << 23);
+            if (x1ePortUntil(1500, [&] { return x1ePortWire(port) != Source; }))
+                (void)x1ePortUntil(2500, [&] { const Wire now = x1ePortWire(port); return now == Contested || now == Sink; });
+            IOSleep(300); // it takes a contract to be reset
+            break;
+        default:
+            IOSleep(200);
+        }
+    }
+    return x1ePortWire(port) == Sink;
 }
 
 // Replaces the running firmware. Sound stops for about a second, the battery and the ports are asked anew.
-static int x1ePortFirmwareSwitch(bool powered)
+static void x1ePortChange(bool powered)
+{
+    const bool sound = x1e_audio::leave();
+    x1e_typec_dp::pauseDisplay(true);
+    IOLockLock(gX1EBattLock);
+    gX1EDpConnectors.forget();
+    IOLockUnlock(gX1EBattLock);
+    int32_t idle = 0;
+    if (__atomic_compare_exchange_n(&x1e_adsp_pas::gPas.running, &idle, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        const int rc = x1e_adsp_pas::startFull(powered);
+        __atomic_store_n(&x1e_adsp_pas::gPas.running, 0, __ATOMIC_RELEASE);
+        IOLog("[x1e-adsp-pas] changed to the %s firmware (rc=%d)\n", x1e_adsp_pas::gPowered ? "powered" : "usual", rc);
+    }
+    x1e_typec_dp::pauseDisplay(false);
+    if (sound) x1e_audio::back();
+}
+
+// The computer supplies a display, or the usual firmware has lost a port on which it could be charged.
+static void x1ePortTurn(unsigned port)
+{
+    using namespace x1e_port_fw;
+    auto &p = gX1EPorts[port];
+    const uint64_t begun = mach_absolute_time();
+    const bool lost = x1ePortWire(port) == Sink;
+    const Offer offer = lost ? Offer{} : x1ePortAsk(port);
+    const bool disk = p.settled && charges(offer) && x1ePortHasDisk(port); // its power supply has been plugged in later
+    IOLockLock(gX1EBattLock);
+    if (!lost) p.offer = offer;
+    const bool turn = lost || (charges(offer) && !disk);
+    if (turn) {
+        ++p.tries;
+        p.heldUntil = UINT64_MAX;
+        gX1EDpConnectors.hold(port);
+    } else {
+        p.settled = true;
+        clock_interval_to_deadline(15, NSEC_PER_SEC, &p.next); // that may change
+        x1ePortRelease(port);
+    }
+    IOLockUnlock(gX1EBattLock);
+    if (!turn) return;
+    const bool turned = x1ePortTurnRound(port);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - begun, &ns);
+    p.ms = static_cast<unsigned>(ns / 1000000u);
+    ++(turned ? p.turned : p.failed);
+    IOLog("[x1e-adsp-pas] USB-C %u: %s, %s after %u ms\n", port, lost ? "a supply the firmware does not see" : "a display with its own supply",
+          turned ? "it charges the computer" : "the computer keeps supplying it", p.ms);
+    if (turned) gX1EPortDisplay = port;
+    x1ePortChange(turned);
+    IOLockLock(gX1EBattLock);
+    x1ePortRelease(port);
+    IOLockUnlock(gX1EBattLock);
+}
+
+enum : unsigned { kX1EPortUsual, kX1EPortPowered, kX1EPortTurn };
+
+static int x1ePortStart(unsigned what, unsigned port = 0)
 {
     if (__atomic_exchange_n(&gX1EPortSwitching, 1, __ATOMIC_ACQ_REL)) return EBUSY;
     thread_t thread = THREAD_NULL;
-    const kern_return_t kr = kernel_thread_start([](void *which, wait_result_t) {
-        const bool sound = x1e_audio::leave();
-        int32_t idle = 0;
-        if (__atomic_compare_exchange_n(&x1e_adsp_pas::gPas.running, &idle, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            const int rc = x1e_adsp_pas::startFull(which != nullptr);
-            __atomic_store_n(&x1e_adsp_pas::gPas.running, 0, __ATOMIC_RELEASE);
-            IOLog("[x1e-adsp-pas] changed to the %s firmware (rc=%d)\n", x1e_adsp_pas::gPowered ? "powered" : "usual", rc);
-        }
-        if (sound) x1e_audio::back();
+    const kern_return_t kr = kernel_thread_start([](void *arg, wait_result_t) {
+        const uintptr_t what = reinterpret_cast<uintptr_t>(arg);
+        if ((what & 15u) == kX1EPortTurn) x1ePortTurn(static_cast<unsigned>(what >> 4));
+        else x1ePortChange((what & 15u) == kX1EPortPowered);
         __atomic_store_n(&gX1EPortSwitching, 0, __ATOMIC_RELEASE);
-    }, reinterpret_cast<void *>(static_cast<uintptr_t>(powered)), &thread);
+    }, reinterpret_cast<void *>(static_cast<uintptr_t>(what | port << 4)), &thread);
     if (kr != KERN_SUCCESS) {
         __atomic_store_n(&gX1EPortSwitching, 0, __ATOMIC_RELEASE);
         return ENOMEM;
@@ -3741,32 +3950,126 @@ static int x1ePortFirmwareSwitch(bool powered)
     return 0;
 }
 
+// With the usual firmware: whether there is a display that should charge the computer.
+static void x1ePortPowerCheck(const x1e_batt::TypecPanSnap &pan, uint64_t now, uint64_t settle, bool ready)
+{
+    const bool quiet = x1e_port_fw::quiet(pan.ucsi);
+    const auto *shared = x1ePlatformShared();
+    const bool dark = shared && __atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < 2u; ++i) {
+        auto &p = gX1EPorts[i];
+        if (p.heldUntil && now >= p.heldUntil) {
+            p.settled = true;
+            x1ePortRelease(i);
+        }
+        if (!quiet || i >= pan.ucsi.numConn) continue;
+        const bool connected = pan.ucsi.conn[i].connected, contract = connected && (pan.ucsi.conn[i].power & 7u) == 3u;
+        const bool wrong = x1e_port_fw::wrongWay(pan.ucsi, i, pan.ports[i].valid ? pan.ports[i].mux : 0u);
+        bool lost = false;
+        if (p.heldUntil && contract && !wrong) { // nothing to change, it may have its picture
+            p.settled = true;
+            x1ePortRelease(i);
+        }
+        if (connected) {
+            p.gone = 0;
+        } else {
+            if (!p.gone) {
+                p.gone = now;
+                p.looked = false;
+            }
+            if (!p.looked && now - p.gone >= settle * 10u) {
+                p.looked = true;
+                lost = x1ePortWire(i) == x1e_port_fw::Sink;
+            }
+            if (now - p.gone >= settle && now >= gX1EPortSettled) { // unplugged
+                x1ePortRelease(i);
+                p.offer = {};
+                p.tries = 0;
+                p.next = 0;
+                p.settled = false;
+            }
+        }
+        if (!ready || p.tries >= 2u || now < p.next || (p.settled && dark)) continue;
+        if (lost || wrong) {
+            (void)x1ePortStart(kX1EPortTurn, i);
+            return;
+        }
+    }
+}
+
 // From the battery poll, with its lock held.
 static void x1ePortFirmwareCheck(const x1e_batt::TypecPanSnap &pan, uint64_t now)
 {
-    static uint64_t settle, trial;
-    if (!settle) {
-        nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &settle);
-        nanoseconds_to_absolutetime(8 * NSEC_PER_SEC, &trial); // a picture has taken 6 s at most
+    static x1e_port_fw::Limits limits;
+    if (!limits.settle) {
+        nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &limits.settle);
+        nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &limits.contract); // 1.5 s, or 4 if both keep resetting each other
+        nanoseconds_to_absolutetime(8 * NSEC_PER_SEC, &limits.picture); // 6 s
     }
-    if (!x1e_adsp_pas::gPowered || x1e_adsp_pas::gPas.stage != x1e_adsp_pas::StGlinkUp || x1e_adsp_pas::gPas.running) {
+    if (__atomic_load_n(&gX1EPortSwitching, __ATOMIC_ACQUIRE) || x1e_adsp_pas::gPas.stage != x1e_adsp_pas::StGlinkUp ||
+        x1e_adsp_pas::gPas.running) {
         gX1EPortWatch = {};
+        gX1EPortFresh = true;
+        return;
+    }
+    if (gX1EPortFresh) {
+        gX1EPortFresh = false;
+        clock_interval_to_deadline(6, NSEC_PER_SEC, &gX1EPortSettled);
+        for (auto &p : gX1EPorts) p.gone = 0;
+    }
+    const auto *shared = x1ePlatformShared();
+    const bool ready = !x1e_audio::starting() && !(shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE));
+    if (!x1e_adsp_pas::gPowered) {
+        x1ePortPowerCheck(pan, now, limits.settle, ready && gX1EPortCharge && x1e_adsp_pas::gHavePowered);
         return;
     }
     const auto &port = pan.ports[gX1EPortDisplay];
-    if (!gX1EPortWatch.done(pan.ucsi, gX1EPortDisplay, port.valid ? port.mux : 0u, now, settle, trial) || x1e_audio::starting()) return;
-    X1EPlatformShared *shared = x1ePlatformShared();
-    if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) return;
-    if (!x1ePortFirmwareSwitch(false))
-        IOLog("[x1e-adsp-pas] the display on USB-C %u %s\n", gX1EPortDisplay, gX1EPortWatch.since ? "is gone" : "has no picture");
+    const bool done = gX1EPortWatch.done(pan.ucsi, gX1EPortDisplay, port.valid ? port.mux : 0u, now, limits);
+    if (gX1EPortWatch.shown && gX1EPortDisplay < 2u && pan.ucsi.conn[gX1EPortDisplay].power == 3u) gX1EPorts[gX1EPortDisplay].tries = 0;
+    if (!done || !ready) return;
+    if (!x1ePortStart(kX1EPortUsual))
+        IOLog("[x1e-adsp-pas] the display on USB-C %u %s\n", gX1EPortDisplay, gX1EPortWatch.since ? "is gone" :
+              gX1EPortWatch.fed ? "runs off the computer now" : "has no picture");
 }
 
-// Before a sleep. No switch starts once systemSleeping is set, let one that runs finish, and the sound after it.
-static void x1ePortFirmwareSettle()
+// Before a sleep. What has just happened on a port is seen to first, else it would have to wait for the next time the system
+// is up. No change starts once systemSleeping is set, let one that runs finish, and the sound after it.
+static void x1ePortFirmwareSettle(X1EPlatformShared *shared)
 {
-    for (unsigned waited = 0; waited < 5000u && (__atomic_load_n(&gX1EPortSwitching, __ATOMIC_ACQUIRE) ||
+    using namespace x1e_port_fw;
+    auto pending = [](unsigned waited) {
+        for (auto &p : gX1EPorts) if (__atomic_load_n(&p.heldUntil, __ATOMIC_ACQUIRE)) return true;
+        if (waited >= 3000u || !x1e_adsp_pas::gPowered) return false;
+        const Wire now = x1ePortWire(gX1EPortDisplay);
+        return now != Sink && now != Unknown; // the display has gone, or its supply
+    };
+    for (unsigned waited = 0; waited < 12000u && pending(waited); waited += 10u) IOSleep(10);
+    if (shared) __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE); // from now on it starts nothing
+    for (unsigned waited = 0; waited < 12000u && (__atomic_load_n(&gX1EPortSwitching, __ATOMIC_ACQUIRE) ||
          __atomic_load_n(&x1e_adsp_pas::gPas.running, __ATOMIC_ACQUIRE) || x1e_audio::starting()); waited += 10u) IOSleep(10);
 }
+
+static int x1ePortPowerSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char out[400];
+    size_t used = static_cast<size_t>(snprintf(out, sizeof(out), "%s firmware%s", x1e_adsp_pas::gPowered ? "powered" : "usual",
+                                               __atomic_load_n(&gX1EPortSwitching, __ATOMIC_ACQUIRE) ? ", changing" : ""));
+    for (unsigned i = 0; i < 2u && used < sizeof(out); ++i) {
+        const auto &p = gX1EPorts[i];
+        used += static_cast<size_t>(snprintf(out + used, sizeof(out) - used, "; %u: %s, offered %u mW at %u mV, turned %u failed %u in %u ms, tries %u%s",
+            i, x1e_port_fw::name(x1ePortWire(i)), p.offer.mw, p.offer.mv, p.turned, p.failed, p.ms, p.tries, p.heldUntil ? ", held" : ""));
+    }
+    return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_port_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1ePortPowerSysctl, "A", "Who supplies whom on the USB-C ports");
+
+static int x1ePortChargeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    return sysctl_handle_int(oidp, &gX1EPortCharge, 0, req);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_port_charge, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1ePortChargeSysctl, "I", "Have a display with a power supply of its own charge the computer (1=yes)");
 
 static void x1eBattPollStepLocked()
 {
@@ -4326,7 +4629,7 @@ static int x1eAdspPasSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     if (err || !req->newptr) return err;
     if (!(val >= 1 && val <= 4) && !(val >= 10 && val <= 15)) return EINVAL;
     x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
-    if (x1e_adsp_pas::gPas.stage == x1e_adsp_pas::StGlinkUp && (val == 3 || val == 4)) return x1ePortFirmwareSwitch(val == 4);
+    if (x1e_adsp_pas::gPas.stage == x1e_adsp_pas::StGlinkUp && (val == 3 || val == 4)) return x1ePortStart(val == 4 ? kX1EPortPowered : kX1EPortUsual);
     int rc = x1e_adsp_pas::triggerMode(val);
     if (gX1EDisplay) {
         char sbuf[1024];
@@ -5087,9 +5390,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         x1e_adsp_pas::keepReferenceClock();
         // Only the internal panel is rebuilt after the sleep. An external one that is still taken for connected then has no
         // clocks, and the first look at its registers resets the machine. The service connects it again.
-        if (shared) __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE); // from now on it starts nothing
-        x1ePortFirmwareSettle();
-        x1e_sleep_usb_wake_lid_closed(gX1EDpConnectors.request() != 0u);
+        x1ePortFirmwareSettle(shared);
+        x1e_sleep_usb_wake_lid_closed(gX1EDpConnectors.request() != 0u || x1e_adsp_pas::gPowered);
         if (__atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE) && gX1EDisplay) {
             gX1EDisplay->dp0MirrorCtl(14);
             // Let go of like this, it can do without the core supply.
@@ -5259,6 +5561,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_qrtr_servloc);
     sysctl_register_oid(&sysctl__debug_x1e_adsp_pas);
     sysctl_register_oid(&sysctl__debug_x1e_adsp_pas_status);
+    sysctl_register_oid(&sysctl__debug_x1e_port_power);
+    sysctl_register_oid(&sysctl__debug_x1e_port_charge);
     sysctl_register_oid(&sysctl__debug_x1e_sns_probe);
     sysctl_register_oid(&sysctl__debug_x1e_sns_status);
     sysctl_register_oid(&sysctl__debug_x1e_als_status);
@@ -10396,7 +10700,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         snprintf(st->status, sizeof(st->status), "mirror err=no_dpu_map");
         return ENODEV;
     }
-    if (st->lock) IOLockLock(st->lock);
+    lockDisplay(st);
     auto *shared = x1ePlatformShared();
     if (cmd == 13 && shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(st->lock);

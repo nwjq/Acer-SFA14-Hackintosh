@@ -16,6 +16,27 @@ static IOLock *lock()
     return now;
 }
 
+static volatile uint32_t *map(uint64_t address, size_t size)
+{
+    auto *mem = IODeviceMemory::withRange(address, size);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr; // for good
+    if (mem) mem->release();
+    return map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+}
+
+// The channel of one peripheral, slave << 8 | base >> 8. The chargers behind the USB-C ports are on the second bus, whose
+// channels follow those of the first one.
+static volatile uint32_t *channel(uint16_t peripheral, bool second)
+{
+    static volatile uint32_t *core;
+    if (!core) core = map(0xc400000, 0x3000);
+    if (!core || core[0] >> 28 != 7u) return nullptr;
+    const unsigned count = core[1] & 0x7ffu;
+    for (unsigned i = second ? count : 0u; i < (second ? 1024u : count); ++i)
+        if ((core[0x2000 / 4 + i] >> 8 & 0xfffu) == peripheral) return map(0xc440000u + i * 32u, 32);
+    return nullptr;
+}
+
 // One to eight consecutive registers. This one is for when nothing else runs, as in a sleep.
 static bool readAlone(volatile uint32_t *channel, uint8_t reg, unsigned bytes, void *out)
 {

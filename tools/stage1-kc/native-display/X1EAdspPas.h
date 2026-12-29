@@ -391,6 +391,7 @@ static void getFwDir(char *dir, size_t cap)
 // The main image comes in two builds of its maker, see X1EPortFirmware.h. The one in "powered" is optional.
 static bool gPowered = false;
 static bool (*gWantPowered)() = nullptr;
+static bool gHavePowered = false; // it is there and can be read
 
 static void mainImagePath(char *path, size_t cap, const char *dir, bool powered)
 {
@@ -675,6 +676,13 @@ static int runSurveyOnly()
     gPas.adspSegs = rcAdsp == 0 ? gAdspImg.mdt.count : 0u;
     releaseImage(gDtbImg);
     releaseImage(gAdspImg);
+    if (gPowered) {
+        __atomic_store_n(&gHavePowered, rcAdsp == 0, __ATOMIC_RELEASE);
+    } else if (!gHavePowered) {
+        mainImagePath(adspPath, sizeof(adspPath), fwDir, true);
+        __atomic_store_n(&gHavePowered, openAndParseImage(gAdspImg, adspPath) == 0, __ATOMIC_RELEASE);
+        releaseImage(gAdspImg);
+    }
 
     if (rcDtb != 0 || rcAdsp != 0) {
         snprintf(gPas.detail, sizeof(gPas.detail), "fw_check dtb_rc=%d adsp_rc=%d dir=%s", rcDtb, rcAdsp, fwDir);

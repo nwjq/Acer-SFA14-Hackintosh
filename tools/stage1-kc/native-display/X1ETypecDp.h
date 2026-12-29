@@ -240,6 +240,25 @@ struct DpConnectors {
     uint32_t low = 0, lowPort = 0;  // what the port says since then, 0: HPD is up
     uint64_t lowUntil = 0;
     uint32_t pulses = 0;            // how often it came back in time
+    // A port whose supply has to be settled first looks empty meanwhile. What it says is kept for later.
+    uint32_t held = 0, kept[kPortCount] = {};
+
+    void hold(uint32_t index) {
+        if (index >= kPortCount || (held & (1u << index))) return;
+        const uint32_t word = words[index];
+        update(index, packPort(2u, 0u, 0u, 0xff00u, false));
+        kept[index] = word;
+        held |= 1u << index;
+    }
+    void release(uint32_t index) {
+        if (index >= kPortCount || !(held & (1u << index))) return;
+        held &= ~(1u << index);
+        update(index, kept[index]);
+    }
+    // Everything the ports have said is of the past.
+    void forget() {
+        for (uint32_t i = 0; i < kPortCount; ++i) if (held & (1u << i)) kept[i] = packPort(2u, 0u, 0u, 0xff00u, false);
+    }
 
     PanPortInfo info(uint32_t index) const {
         return unpackPort(__atomic_load_n(&words[index], __ATOMIC_ACQUIRE));
@@ -253,6 +272,7 @@ struct DpConnectors {
     // HPD that goes down counts at the time "until", 0 is now.
     void update(uint32_t index, uint32_t word, bool restarting = false, uint64_t until = 0) {
         if (index >= kPortCount) return;
+        if (held & (1u << index)) { kept[index] = word; return; }
         const auto incoming = unpackPort(word);
         const auto active = info(index);
         if (restarting && index == candidate() && desktopPort(active) && incoming.valid &&
@@ -3383,11 +3403,34 @@ static inline void getEdidHex(char *out, size_t cap)
     if (st->lock) IOLockUnlock(st->lock);
 }
 
+// While the firmware behind the ports changes nobody starts or ends a display. Not the lock itself for all that time: the
+// battery poll asks for the status, and the change waits for the poll.
+static int gPaused = 0;
+
+static inline void lockDisplay(Dp0State *st)
+{
+    for (;;) {
+        IOLockLock(st->lock);
+        if (!__atomic_load_n(&gPaused, __ATOMIC_ACQUIRE)) return;
+        IOLockUnlock(st->lock);
+        IOSleep(5);
+    }
+}
+
+static inline void pauseDisplay(bool pause)
+{
+    __atomic_store_n(&gPaused, pause, __ATOMIC_RELEASE);
+    Dp0State *st = pause ? __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE) : nullptr;
+    if (!st) return;
+    IOLockLock(st->lock); // whoever was at it has finished then
+    IOLockUnlock(st->lock);
+}
+
 static inline int runCtrl(int cmd, const DpConnectors &connectors, bool desktopFallback = false)
 {
     Dp0State *st = dp0State();
     if (!st) return ENOMEM;
-    if (st->lock) IOLockLock(st->lock);
+    lockDisplay(st);
 
     int rc = 0;
     if (cmd >= 3 && cmd <= 6 && !st->pipeActive) st->pulses = __atomic_load_n(&connectors.pulses, __ATOMIC_ACQUIRE);
@@ -3437,17 +3480,20 @@ static inline int runCtrl(int cmd, const DpConnectors &connectors, bool desktopF
     return rc;
 }
 
-static inline void getStatus(char *out, size_t cap)
+// Without waiting it may be that there is none now, while a display is being started.
+static inline bool getStatus(char *out, size_t cap, bool wait = true)
 {
-    if (!out || cap == 0u) return;
+    if (!out || cap == 0u) return false;
     Dp0State *st = __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE);
     if (!st) {
         snprintf(out, cap, "unprobed");
-        return;
+        return true;
     }
-    if (st->lock) IOLockLock(st->lock);
+    if (wait) IOLockLock(st->lock);
+    else if (!IOLockTryLock(st->lock)) return false;
     snprintf(out, cap, "%s", st->status);
-    if (st->lock) IOLockUnlock(st->lock);
+    IOLockUnlock(st->lock);
+    return true;
 }
 #endif // KERNEL
 

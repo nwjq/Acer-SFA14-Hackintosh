@@ -707,6 +707,22 @@ void testUcsi()
         assert(session.step == Session::Idle);
     }
     assert(session.changes == 6 && !session.conn[1].altSvid[1]);
+    const struct { uint32_t cci; Session::Answer answer; } ends[] = {{Session::kDone, Session::Done}, {Session::kDone | (1u << 30), Session::Refused}};
+    for (const auto &end : ends) {
+        session.order = 0x700810010ULL;
+        session.answer = Session::Pending;
+        session.notified = true;
+        assert(!session.next(true, target));
+        session.notified = false;
+        send(0x700810010ULL);
+        assert(!session.order && session.answer == Session::Pending);
+        memcpy(packet + 16, "\xe1\x40\x06\x00", 4);
+        receive(end.cci | 0x400u);
+        assert(session.answer == end.answer && session.word == (end.answer == Session::Done ? 0x640e1u : 0u));
+        send(Session::kCommandAck);
+        receive(Session::kAck);
+        assert(session.step == Session::Idle && !session.next(true, target));
+    }
     receive(Session::kBusy);
     assert(session.notified && !session.next(true, target));
     receive(Session::kAck | 8u);
@@ -861,6 +877,49 @@ void testConnectorSelection()
     connectors.update(1, dp);
     connectors.update(1, packPort(0, 2, 3, 0xff01, false), true);
     assert(!connectors.request());
+}
+
+// A display is kept from its service until it is clear who supplies whom.
+void testConnectorHold()
+{
+    using namespace x1e_typec_dp;
+    DpConnectors connectors{};
+    const uint32_t up = packPort(0, 2, 3, 0xff01, true), down = packPort(0, 2, 3, 0xff01, false), usb = packPort(0, 1, 0, 0xff00, false);
+    connectors.hold(0);
+    connectors.update(0, down);
+    connectors.update(0, up, false, 100);
+    connectors.settle(1000);
+    assert(!connectors.request() && !connectors.changes() && !desktopPort(connectors.info(0)));
+    connectors.release(0);
+    assert(connectors.request() == 1 && connectors.changes() == 1);
+    connectors.release(0);
+    assert(connectors.changes() == 1);
+    // One that has its picture already, or whose HPD is down for a moment, goes at once and comes back as it was.
+    connectors.update(0, down, false, 200);
+    connectors.hold(0);
+    connectors.settle(1000);
+    assert(!connectors.request() && connectors.changes() == 2);
+    connectors.hold(0);
+    connectors.release(0);
+    assert(connectors.request() == 1 && connectors.changes() == 3);
+    // New firmware: what the old one has said does not count.
+    connectors.hold(0);
+    connectors.forget();
+    connectors.release(0);
+    assert(!connectors.request() && connectors.changes() == 4);
+    connectors.hold(0);
+    connectors.forget();
+    connectors.update(0, usb);
+    connectors.update(0, up);
+    connectors.release(0);
+    assert(connectors.request() == 1 && connectors.changes() == 5);
+    // The other ports are not affected.
+    connectors.hold(1);
+    connectors.update(2, up);
+    connectors.update(0, usb);
+    assert(connectors.request() == 5);
+    connectors.hold(3);
+    connectors.release(3);
 }
 
 void testConnectorPulse()
@@ -1259,6 +1318,7 @@ int main()
     testDpuMirror();
     testFastMirror();
     testConnectorSelection();
+    testConnectorHold();
     testConnectorPulse();
     testUsbHalf();
     testGeniI2cMock();
