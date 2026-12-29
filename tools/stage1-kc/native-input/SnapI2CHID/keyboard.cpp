@@ -2,6 +2,8 @@
 /* SnapI2CHIDKeyboard, the keyboard's IOHIDEventService. Part of SnapI2CHID.cpp's translation unit, included there
  * in order; not compiled on its own. */
 
+#include <IOKit/hid/IOHIDEventServiceTypes.h>
+
 /* ---------------------------------------------------------- keyboard ---- */
 
 bool SnapI2CHIDKeyboard::initWithBus(SnapI2CHIDBus *bus)
@@ -109,7 +111,9 @@ void SnapI2CHIDKeyboard::powerKey(uint32_t what)
         dispatchKeyboardEvent(now, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardRightShift, 1);
         dispatchKeyboardEvent(now, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardRightShift, 0);
     } else if ((what & ~1u) == X1EPlatformShared::kLockKey) {
-        dispatchKeyboardEvent(now, kHIDPage_Consumer, kHIDUsage_Csmr_ALTerminalLockOrScreensaver, what & 1u);
+        // Unlike Power, this consumer usage can auto-repeat while held.
+        dispatchKeyboardEvent(now, kHIDPage_Consumer, kHIDUsage_Csmr_ALTerminalLockOrScreensaver,
+                              what & 1u, kIOHIDKeyboardEventOptionsNoKeyRepeat);
     } else if (what <= 1u) {
         dispatchKeyboardEvent(now, kHIDPage_Consumer, kHIDUsage_Csmr_Power, what);
     }

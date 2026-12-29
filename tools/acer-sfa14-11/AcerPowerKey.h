@@ -45,8 +45,9 @@ struct Key {
             state = kDeciding;
             [[fallthrough]];
         case kDeciding:
-            // Do not send Power on first contact. Once sent, it may sleep the
-            // machine even if we immediately follow it with the Lock usage.
+            // macOS treats Lock as a Touch ID press before key-up. Sending
+            // it on first contact would also lock on the way to a long Power
+            // press. Select just one usage, then leave its action to macOS.
             if (pressed && !released) {
                 if (now - since < 400u) return kNothing;
                 since = now;
@@ -57,9 +58,10 @@ struct Key {
             since = now;
             return kLockDown;
         case kLock:
-            // loginwindow filters short HID pulses. Hold the key logically,
-            // without stalling this work loop or holding the I2C gate.
-            if (now - since < 1000u) return kNothing;
+            // IOHIDKeyboardFilter drops a tap released within LockKeyDelay
+            // (150 ms on 26C62). A 240 ms press produced one Touch ID event
+            // on the Acer. Release at the next 50 ms poll, without blocking.
+            if (now - since < 250u) return kNothing;
             state = pressed ? kIgnored : kReady;
             return kLockUp;
         case kHeld:

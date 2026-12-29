@@ -27,7 +27,10 @@ static std::string run(const std::vector<Press> &presses, unsigned darkFrom = ~0
         latched = false;
         if (what == kDown) { log += 'D'; downAt = t; }
         if (what == kLockDown) { log += 'K'; downAt = t; }
-        if (what == kLockUp) { assert(t - downAt >= 1000); log += 'k'; }
+        if (what == kLockUp) {
+            assert(t - downAt > 150 && t - downAt <= 250);
+            log += 'k';
+        }
         if (what == kLight) log += 'L';
         if (what == kUp) {
             assert(t - downAt >= 500);     // long enough for macOS
@@ -53,6 +56,8 @@ int main()
     assert(run({{6000, 100}}, 4000, 6400) == "L" && run({{6000, 900}}, 4000, 6400) == "L");
     assert(run({{6000, 100}, {7500, 100}}, 4000, 6400) == "L");
     assert(run({{6000, 100}, {8800, 100}}, 4000, 6400) == "LKk");
+    // A complete new press after the HID release is no longer swallowed for a second.
+    assert(run({{5000, 100}, {5500, 100}}) == "KkKk");
     // A second tap while Lock is down must not queue another lock or send Power.
     assert(run({{5000, 100}, {5350, 100}}) == "Kk");
     assert(run({{5000, 100}}, 5400, 7100) == "Kk");
