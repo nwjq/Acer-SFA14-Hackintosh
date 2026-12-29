@@ -1,0 +1,195 @@
+Subject: [PATCH] x1e: let the PDC watch the lid and the two internal HID lines
+
+Use the X1E80100 TLMM wake map and the board's PDC interrupt ranges.
+The enable writes for banks 2 through 4 need the second part of the X1E
+workaround. Borrow only idle routes and return the saved configuration
+on every exit. Keep the existing polling if any needed line cannot be
+armed, and retain the port checks, power button and lid debounce.
+---
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -492,13 +492,99 @@
+ 	}
+ }
+ 
+-/* X1E PDC erratum: the enable bits read here, but banks 0 and 1 are written as 3 and 4 of the DRV before. */
++/* X1E PDC write erratum. Banks 0..1 use the preceding DRV, 2..4 alias 0..2, 5 is direct. */
+ static void
+ acer_pdc_pin(uint32_t pin, bool on)
+ {
+ 	const uint32_t bank = pin / 32u, bit = 1u << (pin % 32u), now = acer_pdc[0x10u / 4u + bank];
+-	acer_pdc_prev[0x10u / 4u + bank + 3u] = on ? now | bit : now & ~bit;
++	volatile uint32_t *base = bank < 2u ? acer_pdc_prev : acer_pdc;
++	const uint32_t index = bank < 2u ? bank + 3u : bank < 5u ? bank - 2u : bank;
++	base[0x10u / 4u + index] = on ? now | bit : now & ~bit;
+ 	__builtin_arm_dsb(DSB_SY);
++}
++
++/* SFA14-11 TLMM GPIO -> PDC -> GIC INTID, from the X1E wake map and
++ * pdc-ranges. HID attention is active low. Opening the lid raises GPIO92.
++ * Only borrow unused interrupts while the other cores are stopped. */
++struct acer_input_line {
++	uint32_t pin, irq, sense;
++	uint32_t config, edge;
++	uint8_t priority;
++};
++static struct acer_input_line acer_input[] = {
++	{ .pin = 88, .irq = 595, .sense = 2 },  /* GPIO67 keyboard */
++	{ .pin = 71, .irq = 578, .sense = 2 },  /* GPIO3 trackpad */
++	{ .pin = 138, .irq = 756, .sense = 6 }, /* GPIO92 lid */
++};
++static uint32_t acer_input_want, acer_input_armed;
++
++static void
++acer_input_restore(uint32_t lines)
++{
++	for (unsigned i = 0; i < 3; ++i) {
++		if (!(lines & (1u << i))) {
++			continue;
++		}
++		struct acer_input_line *line = &acer_input[i];
++		const uint32_t irq = line->irq, word = irq / 32u, bit = 1u << (irq % 32u);
++		const uint32_t edge = 2u << (2u * (irq % 16u));
++		volatile uint32_t *cfg = x1e_gicd + 0xc00u / 4u + irq / 16u;
++		x1e_gicd[0x180u / 4u + word] = bit;
++		acer_gic_settle();
++		acer_pdc_pin(line->pin, false);
++		acer_pdc[0x110u / 4u + line->pin] = line->config;
++		*cfg = (*cfg & ~edge) | line->edge;
++		((volatile uint8_t *)x1e_gicd)[0x400u + irq] = line->priority;
++		acer_gic_settle();
++		x1e_gicd[0x280u / 4u + word] = bit;
++		__builtin_arm_dsb(DSB_SY);
++	}
++}
++
++static void
++acer_input_arm(int lid, int kbd, int tpad)
++{
++	acer_input_armed = 0;
++	acer_input_want = lid == 0 ? 4u : x1e_sleep_kbd_wake ? 3u : 0u;
++	if (!x1e_gicd || !acer_routes || !acer_pdc || !acer_pdc_prev ||
++	    acer_pdc[0x1000u / 4u] != 0x30000u || lid < 0) {
++		return;
++	}
++	for (unsigned i = 0; i < 3; ++i) {
++		if (!(acer_input_want & (1u << i)) || (i == 0 && kbd != 1) || (i == 1 && tpad != 1)) {
++			continue;
++		}
++		struct acer_input_line *line = &acer_input[i];
++		const uint32_t irq = line->irq, word = irq / 32u, bit = 1u << (irq % 32u);
++		const uint32_t pin = line->pin, mask = 1u << (pin % 32u);
++		volatile uint32_t *bank = acer_pdc + 0x10u / 4u + pin / 32u;
++		if (acer_routes[irq] != (__builtin_arm_rsr64("MPIDR_EL1") & 0xff00ffffffULL) ||
++		    ((x1e_gicd[0x100u / 4u + word] | x1e_gicd[0x200u / 4u + word]) & bit) || (*bank & mask)) {
++			continue;
++		}
++		volatile uint32_t *sense = acer_pdc + 0x110u / 4u + pin;
++		volatile uint32_t *cfg = x1e_gicd + 0xc00u / 4u + irq / 16u;
++		volatile uint8_t *priority = (volatile uint8_t *)x1e_gicd + 0x400u + irq;
++		const uint32_t edge = 2u << (2u * (irq % 16u));
++		line->config = *sense;
++		line->edge = *cfg & edge;
++		line->priority = *priority;
++		*cfg |= edge;
++		*priority = 0x80;
++		*sense = (line->config & ~7u) | line->sense;
++		acer_gic_settle();
++		acer_pdc_pin(pin, true);
++		x1e_gicd[0x280u / 4u + word] = bit; /* discard a polarity-change edge */
++		__builtin_arm_dsb(DSB_SY);
++		x1e_gicd[0x100u / 4u + word] = bit;
++		acer_gic_settle();
++		if ((*bank & mask) && (*sense & 7u) == line->sense && (*cfg & edge) &&
++		    (x1e_gicd[0x100u / 4u + word] & bit)) {
++			acer_input_armed |= 1u << i;
++		} else {
++			acer_input_restore(1u << i);
++		}
++	}
+ }
+ 
+ static void
+@@ -1294,11 +1380,19 @@
+ 		}
+ 
+ 		uint64_t next = poll_ticks;
+-		if (latch && !acer_poll_explicit && (now - start_cnt) >= 2u * frq && !lid_open_debounce) {
+-			/* Retain input polling for the internal keyboard and lid. */
+-			next = (acer_pon_line && !x1e_sleep_kbd_wake && lid_at_entry) ? frq * 2u : frq / 2u;
++		if (latch && !acer_poll_explicit && !lid_open_debounce) {
++			/* Share the watchdog tick when all inputs can signal. Keep
++			 * checking for a USB-C role change at least every two seconds. */
++			if (acer_pon_line && acer_input_armed == acer_input_want && lid_at_entry >= 0) {
++				next = 5u * frq - (now - last_ping);
++				if (port && next > 2u * frq) {
++					next = 2u * frq;
++				}
++			} else if ((now - start_cnt) >= 2u * frq) {
++				next = frq / 2u;
++			}
+ 		}
+-		if (acer_pon_write && limit_ticks && next > limit_ticks - (now - start_cnt)) {
++		if (limit_ticks && next > limit_ticks - (now - start_cnt)) {
+ 			next = limit_ticks - (now - start_cnt);
+ 		}
+ 		x1e_timer_in(next);
+@@ -1309,6 +1403,23 @@
+ 		if (id == X1E_INTID_VTIMER) {
+ 			x1e_sleep_last_polls++;
+ 		} else if (id < 1020u && !x1e_intid_is_ipi(id)) {
++			if ((acer_input_armed & 4u) && id == acer_input[2].irq) {
++				/* The normal two-sample lid debounce still applies. */
++				x1e_gicd[0x280u / 4u + id / 32u] = 1u << (id % 32u);
++				__builtin_arm_dsb(DSB_SY);
++				x1e_sleep_last_irq = id;
++				continue;
++			}
++			if (((acer_input_armed & 1u) && id == acer_input[0].irq) ||
++			    ((acer_input_armed & 2u) && id == acer_input[1].irq)) {
++				if (x1e_read_tlmm_io(x1e_gpio92) != 0) {
++					x1e_sleep_last_irq = id;
++					return X1E_WAKE_KEYBOARD;
++				}
++				x1e_gicd[0x280u / 4u + id / 32u] = 1u << (id % 32u);
++				__builtin_arm_dsb(DSB_SY);
++				continue;
++			}
+ 			bool ignore = false;
+ 			const bool usb = acer_usb_calls(id, x1e_read_tlmm_io(x1e_gpio92) == 0, &ignore);
+ 			if (ignore) {
+@@ -1556,6 +1667,7 @@
+ 	uint64_t depth0[6], depth1[6];
+ 	x1e_sleep_depth(depth0);
+ 	acer_usb_arm();
++	acer_input_arm(lid_base, kbd_base, tpad_base);
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	if (rpmh_mask != 0u) {
+ 		x1e_rpmh_after();
+@@ -1568,6 +1680,7 @@
+ 	}
+ 	const uint32_t usb_lines[ACER_USB_PORTS] = { acer_usb_line[0], acer_usb_line[1], acer_usb_line[2], acer_usb_line[3] };
+ 	acer_pon_irq_restore();
++	acer_input_restore(acer_input_armed);
+ 	acer_usb_restore();
+ 	x1e_quiet_irqs_release(quiet_irqs);
+ 	const uint64_t cnt1 = x1e_cntvct();
+@@ -1689,7 +1802,7 @@
+ 	}
+ 	int n = snprintf(buf, len,
+ 	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d"
+-	    " polls=%llu ret=%#x failed=%#x rc=%d primary_ms=%llu latch=%u cl=%u groups=%#x denied=%#x clrc=%d pon_irq=%u pon_diag=%x off=%x/%u/%u/%d",
++	    " polls=%llu ret=%#x failed=%#x rc=%d primary_ms=%llu latch=%u cl=%u groups=%#x denied=%#x clrc=%d pon_irq=%u pon_diag=%x off=%x/%u/%u/%d input=%x/%x",
+ 	    x1e_sleep_enabled() ? 1 : 0,
+ 	    x1e_sleep_count, x1e_sleep_aborts,
+ 	    x1e_s2idle_reason_name(x1e_sleep_last_reason_val), x1e_sleep_last_reason_val,
+@@ -1701,7 +1814,8 @@
+ 	    os_atomic_load(&x1e_retention_failed, relaxed), os_atomic_load(&x1e_retention_rc, relaxed),
+ 	    (x1e_retention_ticks * 1000ULL) / __builtin_arm_rsr64("CNTFRQ_EL0"),
+ 	    acer_latch_status, acer_cluster_level, os_atomic_load(&acer_cluster_ok, relaxed),
+-	    os_atomic_load(&acer_cluster_failed, relaxed), os_atomic_load(&acer_cluster_rc, relaxed), acer_pon_line, acer_irq_diag, acer_off_mask, acer_off_ms, acer_on_ms, acer_system_rc);
++	    os_atomic_load(&acer_cluster_failed, relaxed), os_atomic_load(&acer_cluster_rc, relaxed), acer_pon_line, acer_irq_diag, acer_off_mask, acer_off_ms, acer_on_ms, acer_system_rc,
++	    acer_input_armed, acer_input_want);
+ 	if (n < 0) {
+ 		return 0u;
+ 	}
