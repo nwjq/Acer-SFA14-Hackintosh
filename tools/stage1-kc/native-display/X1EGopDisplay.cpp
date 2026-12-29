@@ -4539,7 +4539,7 @@ static int x1eVideoIdleSysctl(struct sysctl_oid *oidp, void *, int, struct sysct
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_video_idle_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eVideoIdleSysctl, "I",
-            "VPU33 power-off delay after the last session, on boards that support it (0=never)");
+            "VPU33 power-off delay without work, on boards that support it (0=never)");
 
 static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {

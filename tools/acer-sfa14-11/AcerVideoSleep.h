@@ -7,27 +7,36 @@ namespace acer_video {
 using namespace x1e_vpu33;
 
 constexpr unsigned kMaxErrors = 3; // then the block stays on
-constexpr unsigned kSettleMs = 1000;
+constexpr unsigned kSettleMs = 1000, kRestSettleMs = 20;
+constexpr uint32_t kRestMs = 3000; // so long an open decoder has nothing to do, as with a paused video, before the block goes off
 struct Stats {
     unsigned entries, exits, busy, errors, reloads;
     uint32_t ctrl, wfi, codec, controller;
-    // Only the system power callback changes phase. The general engine
-    // checks systemSuspended under its own lock on every new session.
+    // Changes under the engine's lock only, together with systemSuspended,
+    // which the general engine checks before it asks for anything.
     enum Phase { Running, RemoteStopped, Off, Restarting } phase;
     const char *skip;
     int result;
 };
 static Stats stats;
 
-static bool closed(EngineState &engine, bool open)
+// Decoders may stay open, an encoder only through a system sleep.
+static bool closed(EngineState &engine, bool system)
 {
     for (unsigned i = 0; i < kMaxSessions; ++i) {
         auto &s = engine.sess[i];
-        if ((s.active && !open) || s.inFlight || s.quarantined) return false;
+        if ((s.active && !system) || s.inFlight || s.quarantined) return false;
     }
     for (unsigned i = 0; i < kMaxDecSessions; ++i)
-        if (gDecSess[i] && ((gDecSess[i]->active && !open) || gDecSess[i]->quarantined)) return false;
+        if (gDecSess[i] && gDecSess[i]->quarantined) return false;
     return true;
+}
+
+static bool decoding()
+{
+    for (unsigned i = 0; i < kMaxDecSessions; ++i)
+        if (gDecSess[i] && gDecSess[i]->active) return true;
+    return false;
 }
 
 static bool drained(EngineState &engine)
@@ -66,10 +75,10 @@ static bool prepare(EngineState &engine)
 }
 
 // The firmware keeps its sessions in memory. Take what it still finishes until it has nothing left to do. Nobody can give
-// it more while the lock is held, and prepare() then has it store the rest.
-static bool settle(EngineState &engine)
+// it more while the lock is held, and prepare() then has it store the rest. The pictures wait for the next poll.
+static bool settle(EngineState &engine, unsigned limit)
 {
-    for (unsigned ms = 0, refused = 0; ms < kSettleMs && refused < 3; ++ms) {
+    for (unsigned ms = 0, refused = 0; ms < limit && refused < 3; ++ms) {
         (void)drainHfiMsgToMailboxesLocked();
         for (unsigned i = 0; i < kMaxDecSessions; ++i)
             if (gDecSess[i] && gDecSess[i]->active) (void)decPumpOnceLocked(*gDecSess[i], 0u);
@@ -131,7 +140,7 @@ static void failed(const char *what, int rc)
               stats.errors == kMaxErrors ? ", the block stays on from now on" : "");
 }
 
-// Between sessions the block just goes off. Before a system sleep it has to, with whatever is open.
+// Without work the block just goes off. Before a system sleep it has to, with whatever is open.
 static int suspend(EngineState &engine, bool system)
 {
     if (stats.errors >= kMaxErrors || !engine.sysReady || !engine.fwAuthed || !engine.fwBooted ||
@@ -144,7 +153,7 @@ static int suspend(EngineState &engine, bool system)
         stats.skip = "session";
         return 0;
     }
-    if (!(system ? settle(engine) : drained(engine) && prepare(engine))) {
+    if (!settle(engine, system ? kSettleMs : kRestSettleMs)) {
         stats.skip = "firmware";
         return 0;
     }
@@ -165,7 +174,7 @@ static int suspend(EngineState &engine, bool system)
     return 0;
 }
 
-// Between sessions the block uses the same path. The next open pays for the restore.
+// Without work the block uses the same path. The next request pays for the restore.
 static thread_call_t idleCall;
 static unsigned resumeMs;
 
@@ -175,9 +184,10 @@ static bool systemSleeping()
     return shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE);
 }
 
-static void idleArm()
+static uint32_t idleMs() { return __atomic_load_n(&gVideoIdleMs, __ATOMIC_RELAXED); }
+
+static void idleArm(uint32_t ms)
 {
-    const uint32_t ms = __atomic_load_n(&gVideoIdleMs, __ATOMIC_RELAXED);
     if (!idleCall || !ms) return;
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
@@ -188,18 +198,25 @@ static void idleOff(thread_call_param_t, thread_call_param_t)
 {
     auto *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
     if (!p || !p->lock || systemSleeping()) return;
+    const uint32_t ms = idleMs();
     if (!IOLockTryLock(p->lock)) {
-        idleArm();
+        idleArm(ms);
         return;
     }
-    // An open session arms this again when it closes.
-    if (stats.phase == Stats::Running && __atomic_load_n(&gVideoIdleMs, __ATOMIC_RELAXED)) {
-        stats.skip = nullptr;
-        stats.result = suspend(*p, false);
-        if (stats.result) failed("power off", stats.result);
-        if (stats.phase == Stats::Off) {
-            strlcpy(p->detail, "OFF until the next session", sizeof(p->detail));
+    if (stats.phase == Stats::Running && ms) {
+        const bool open = decoding();
+        const uint32_t rest = open && ms < kRestMs ? kRestMs : ms;
+        const uint64_t used = (nowUs() - p->usedUs) / 1000u;
+        if (used >= rest) {
+            stats.skip = nullptr;
+            stats.result = suspend(*p, false);
+            if (stats.result) failed("power off", stats.result);
+        }
+        if (stats.phase != Stats::Running) {
+            strlcpy(p->detail, "OFF until there is work", sizeof(p->detail));
             p->idleOff = true;
+        } else if (open || used < rest) { // otherwise the next close arms this again
+            idleArm(used < rest ? static_cast<uint32_t>(rest - used) : rest);
         }
     }
     IOLockUnlock(p->lock);
@@ -210,12 +227,11 @@ static void idleNote()
 {
     if (!idleCall && gX1EDisplay && gX1EDisplay->getProperty("AcerPanel"))
         idleCall = thread_call_allocate(idleOff, nullptr);
-    idleArm();
+    idleArm(idleMs());
 }
 
 static int idleResume(EngineState &engine)
 {
-    if (systemSleeping()) return -16;
     uint64_t start = 0, end = 0, ns = 0;
     clock_get_uptime(&start);
     const int rc = restore(engine);
@@ -223,6 +239,8 @@ static int idleResume(EngineState &engine)
     absolutetime_to_nanoseconds(end - start, &ns);
     resumeMs = static_cast<unsigned>(ns / 1000000u);
     if (rc) failed("power on", rc);
+    if (engine.systemSuspended) dropSessionsLocked(); // no clocks, the next session tries again
+    idleArm(idleMs());
     return rc;
 }
 
@@ -247,30 +265,28 @@ static void acerVideoStandby(bool enter)
     if (enter && acer_video::idleCall) thread_call_cancel_wait(acer_video::idleCall);
     if (!enter && s.phase == Stats::Running && acer_video::systemSleeping()) acer_video::voteAgain();
     if (enter) x1e_sleep_keep_buses(kKeepForVideo, false);
-    if (enter != (s.phase == Stats::Running)) return;
     if (enter && (!gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel") || !x1e_sleep_enabled())) return;
     auto *p = __atomic_load_n(&x1e_vpu33::gVpuPtr, __ATOMIC_ACQUIRE);
     if (!p || !p->lock) return;
-    if (!enter && p->idleOff) return; // still nobody to decode for
-    s.skip = nullptr;
-    if (enter) {
-        s.ctrl = s.wfi = s.codec = s.controller = 0;
-        s.result = 0;
-        IOLockLock(p->lock);
-        s.result = acer_video::suspend(*p, true);
-        x1e_sleep_keep_buses(kKeepForVideo, p->clocksUp); // without the core supply it would forget everything
-        IOLockUnlock(p->lock);
-    } else {
-        IOLockLock(p->lock);
-        s.result = acer_video::restore(*p);
-        if (p->systemSuspended) { // no clocks. The open sessions are lost, the next one tries again.
+    IOLockLock(p->lock);
+    p->systemAsleep = enter; // from here on whoever finds the block off waits for the wake-up
+    const bool on = s.phase == Stats::Running, change = enter ? on : !on && !p->idleOff; // without work it stays off
+    if (change) {
+        s.skip = nullptr;
+        if (enter) s.ctrl = s.wfi = s.codec = s.controller = 0;
+        s.result = enter ? acer_video::suspend(*p, true) : acer_video::restore(*p);
+        if (enter) x1e_sleep_keep_buses(kKeepForVideo, p->clocksUp); // without the core supply it would forget everything
+        if (!enter && p->systemSuspended) { // no clocks. The open sessions are lost, the next one tries again.
             x1e_vpu33::dropSessionsLocked();
             p->idleOff = true;
         }
-        IOLockWakeup(p->lock, &p->systemSuspended, false);
-        IOLockUnlock(p->lock);
     }
-    if (!enter) acer_video::idleArm();
+    if (!enter) {
+        IOLockWakeup(p->lock, &p->systemSuspended, false);
+        if (s.phase == Stats::Running) acer_video::idleArm(acer_video::idleMs());
+    }
+    IOLockUnlock(p->lock);
+    if (!change) return;
     if (s.skip) ++s.busy;
     if (s.result) acer_video::failed(enter ? "system sleep" : "system wake", s.result);
     if (!gX1EDisplay) return;

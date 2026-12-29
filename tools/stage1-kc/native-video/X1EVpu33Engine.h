@@ -248,7 +248,9 @@ struct EngineState {
     bool     fwBooted  = false;
     bool     sysReady  = false;
     bool     systemSuspended = false;
-    bool     idleOff = false; /* suspended for lack of sessions, the next open powers it up again */
+    bool     idleOff = false; /* suspended for lack of work, the next request powers it up again */
+    bool     systemAsleep = false; /* such a request waits for the wake-up */
+    uint64_t usedUs    = 0u;  /* when a session last gave it work or took a picture, was opened or closed */
     uint32_t hdrId     = 1u;
     uint32_t pktId     = 1u;
     uint32_t nextSid   = 0x100u;
@@ -1730,11 +1732,11 @@ static bool messageIrqLocked()
     return gVpuIrqOn;
 }
 
-/* A system sleep switches the block off with its sessions open. Whoever needs it meanwhile waits for the wake-up. */
+/* The block may be off with sessions open. Whoever needs it during a system sleep waits for the wake-up. */
 static void lockEngine()
 {
     IOLockLock(gVpu.lock);
-    while (gVpu.systemSuspended && !gVpu.idleOff) IOLockSleep(gVpu.lock, &gVpu.systemSuspended, THREAD_UNINT);
+    while (gVpu.systemSuspended && gVpu.systemAsleep) IOLockSleep(gVpu.lock, &gVpu.systemSuspended, THREAD_UNINT);
 }
 
 /* Gives up the lock until a message may have come, or until the deadline. The wait is armed before the line is, so an
@@ -1742,7 +1744,7 @@ static void lockEngine()
 static void waitMessageLocked(uint64_t until)
 {
     assert_wait_deadline(reinterpret_cast<event_t>(&gVpuEvent), THREAD_UNINT, until);
-    if (gVpuIrqOn) (void)armcpu_spi_set_enabled(kVpuIntid, true);
+    if (gVpuIrqOn && !gVpu.systemSuspended) (void)armcpu_spi_set_enabled(kVpuIntid, true);
     IOLockUnlock(gVpu.lock);
     thread_block(THREAD_CONTINUE_NULL);
     lockEngine();
@@ -1981,14 +1983,15 @@ static int enableSwOnAndSysInitLocked()
     return rc;
 }
 
-/* A board that can switch the block off between sessions installs both, they run under gVpu.lock.
- * gIdleResume returns 0 once the block is up again. */
+/* A board that can switch an idle block off installs both, they run under gVpu.lock.
+ * gIdleResume returns 0 once the block is up again. If it cannot, the open sessions are gone. */
 static int (*gIdleResume)(EngineState &) = nullptr;
 static void (*gIdleNote)() = nullptr;
-static volatile uint32_t gVideoIdleMs = 3000u; /* 0 keeps the block on after the last session */
+static volatile uint32_t gVideoIdleMs = 3000u; /* 0 keeps the block on */
 
 static inline void noteIdleLocked()
 {
+    gVpu.usedUs = nowUs();
     if (gIdleNote) gIdleNote();
 }
 
@@ -2731,7 +2734,6 @@ static inline void initLock()
 
 namespace x1e_vpu33 {
 
-
 /* Forgets every session. Their owners get an error with the next call. */
 static void dropSessionsLocked()
 {
@@ -2833,9 +2835,9 @@ static int resetVpuHardwareLocked(bool force)
 static inline int handleSysctlCtrl(int32_t cmd)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = 0;
-    if (cmd ? stillSuspendedLocked() : gVpu.systemSuspended) {
+    if (stillSuspendedLocked()) { /* also for 0: the sessions of a service that died may be open */
         rc = -16;
     } else if (cmd == 1) {
         rc = runReadOnlyProbeLocked();

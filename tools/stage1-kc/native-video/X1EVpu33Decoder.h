@@ -1152,7 +1152,8 @@ static int decPollEventLocked(uint32_t slot, DecFrameEvent &out, uint32_t timeou
 {
     if (slot >= kMaxDecSessions || !gDecSess[slot] || !gDecSess[slot]->active) return -22;
     DecSession &s = *gDecSess[slot];
-    if (s.outCount == 0u) {
+    // The block goes off once it has handed out everything. A look alone does not bring it back.
+    if (s.outCount == 0u && !gVpu.systemSuspended) {
         // Share the caller's deadline across input returns and other messages.
         // Waiting for an empty mailbox spins with the VPU lock held.
         const uint64_t dl = timeoutMs ? nowUs() + uint64_t(timeoutMs) * 1000ULL : 0;
@@ -1384,6 +1385,16 @@ static int runDecSelfTestLocked(bool hevc)
 /* =========================================================================
  * 对 X1EVideoParavirt 暴露的解码 IPC 包装接口
  * ========================================================================= */
+/* For whatever a session asks of the hardware: a paused video leaves its session open and the block off. 0 once it is up.
+ * -5: it did not come back, or not with its sessions. */
+static int decUseLocked(uint32_t slot)
+{
+    const DecSession *s = slot < kMaxDecSessions ? gDecSess[slot] : nullptr;
+    if (!s || !s->active) return -22;
+    gVpu.usedUs = nowUs();
+    return stillSuspendedLocked() || !s->active ? -5 : 0;
+}
+
 static inline int apiDecOpen(const DecOpenCfg &cfg, uint32_t &outSlot)
 {
     initLock();
@@ -1406,7 +1417,8 @@ static inline int apiDecSubmitAu(uint32_t slot, const uint8_t *au, uint32_t len,
 {
     initLock();
     lockEngine();
-    int rc = decSubmitAuLocked(slot, au, len, token);
+    int rc = decUseLocked(slot);
+    if (!rc) rc = decSubmitAuLocked(slot, au, len, token);
     systemError = decSystemErrorLocked(rc);
     IOLockUnlock(gVpu.lock);
     return rc;
@@ -1423,9 +1435,11 @@ static inline int apiDecPoll(uint32_t slot, DecFrameEvent &out, uint32_t timeout
         const uint64_t now = nowUs();
         if (now >= deadline) break;
         uint64_t until = 0;
-        clock_interval_to_deadline(messageIrqLocked() ? uint32_t(deadline - now) : 200u, kMicrosecondScale, &until);
+        clock_interval_to_deadline(gVpu.systemSuspended || messageIrqLocked() ? uint32_t(deadline - now) : 200u,
+                                   kMicrosecondScale, &until);
         waitMessageLocked(until);
     }
+    if (rc > 0) gVpu.usedUs = nowUs();
     systemError = decSystemErrorLocked(rc);
     IOLockUnlock(gVpu.lock);
     return rc;
@@ -1437,8 +1451,7 @@ static inline int apiDecConsumeRaw(uint32_t slot, uint32_t rawIdx, CopyFn copyFn
     initLock();
     lockEngine();
     int rc = -22;
-    if (slot < kMaxDecSessions && gDecSess[slot] && gDecSess[slot]->active &&
-        rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
+    if (!decUseLocked(slot) && rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
         DecSession &s = *gDecSess[slot];
         DecBufSlot &rb = s.raw[rawIdx];
         // The engine's writes snoop the caches (dma-coherent, and mapped so): nothing to invalidate before the read.
@@ -1463,7 +1476,8 @@ static inline int apiDecArm(uint32_t slot, const DecTarget *target)
 {
     initLock();
     lockEngine();
-    const int rc = decArmLocked(slot, target);
+    int rc = decUseLocked(slot);
+    if (!rc) rc = decArmLocked(slot, target);
     IOLockUnlock(gVpu.lock);
     return rc;
 }
@@ -1475,8 +1489,7 @@ static inline int apiDecFinishRaw(uint32_t slot, uint32_t rawIdx, SeeFn see)
     initLock();
     lockEngine();
     int rc = -22;
-    if (slot < kMaxDecSessions && gDecSess[slot] && gDecSess[slot]->active &&
-        rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
+    if (!decUseLocked(slot) && rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
         const DecBufSlot &b = gDecSess[slot]->raw[rawIdx];
         if (b.surface) see(b.surface, b.memory);
         rc = 0;
@@ -1490,7 +1503,8 @@ static inline int apiDecDrain(uint32_t slot, bool keepAlive)
 {
     initLock();
     lockEngine();
-    int rc = decDrainLocked(slot, keepAlive);
+    int rc = decUseLocked(slot);
+    if (!rc) rc = decDrainLocked(slot, keepAlive);
     IOLockUnlock(gVpu.lock);
     return rc;
 }
@@ -1499,7 +1513,7 @@ static inline void apiDecClose(uint32_t slot)
 {
     initLock();
     lockEngine();
-    decCloseLocked(slot);
+    if (decUseLocked(slot) != -5) decCloseLocked(slot);
     noteIdleLocked();
     IOLockUnlock(gVpu.lock);
 }

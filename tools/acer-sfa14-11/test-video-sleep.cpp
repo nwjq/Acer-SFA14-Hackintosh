@@ -14,7 +14,8 @@ Session *gDecSess[kMaxDecSessions];
 struct EngineState {
     Session sess[kMaxSessions];
     X1EHfiQueueCtx qctx;
-    bool sysReady, fwAuthed, fwBooted, ctrlInited, ucMapped, clocksUp, systemSuspended, idleOff;
+    bool sysReady, fwAuthed, fwBooted, ctrlInited, ucMapped, clocksUp, systemSuspended, idleOff, systemAsleep;
+    uint64_t usedUs;
     int sysErrCode, stage, lastErr;
     unsigned hdrId, pktId, mvs0Mhz;
     char detail[64];
@@ -28,6 +29,8 @@ struct EngineState {
 
 std::string steps;
 char fail;
+uint64_t us; // the time
+uint64_t nowUs() { return us; }
 int sendHfiMsgLocked(uint8_t *buf, unsigned n)
 {
     steps += 'p';
@@ -41,9 +44,10 @@ int sendHfiMsgLocked(uint8_t *buf, unsigned n)
     return 0;
 }
 bool powerOffVpuLocked(unsigned *, unsigned *) { steps += 'o'; return fail != 'o'; }
+char lateFail;
 bool bringUpClocksWithFallback() {
     if (!engine.clocksUp) steps += 'c';
-    return engine.clocksUp = fail != 'c';
+    return engine.clocksUp = fail != 'c' && lateFail != 'c';
 }
 bool voteRpmhVideoRails(bool on) { assert(on && *engine.lock); steps += 'v'; return true; }
 int pictures; // that the firmware still has to finish
@@ -61,7 +65,13 @@ void dropSessionsLocked()
     for (auto &s : engine.sess) s = {};
     for (auto *s : gDecSess) if (s) *s = {};
 }
-int triggerCtrlInitLocked() { steps += 'i'; return fail == 'i' ? -110 : 0; }
+int triggerCtrlInitLocked()
+{
+    steps += 'i';
+    if (fail == 'i') return -110;
+    engine.ctrlInited = true;
+    return 0;
+}
 bool reloadFails;
 int resetVpuHardwareLocked(bool force)
 {
@@ -105,11 +115,11 @@ Shared *x1ePlatformShared() { return &shared; }
 using thread_call_param_t = void *;
 using thread_call_t = void (*)(void *, void *);
 enum { kMillisecondScale };
-unsigned armed;
+unsigned armed, delay;
 thread_call_t thread_call_allocate(thread_call_t f, void *) { return f; }
-void thread_call_enter_delayed(thread_call_t, uint64_t) { ++armed; }
+void thread_call_enter_delayed(thread_call_t, uint64_t t) { ++armed; delay = t; }
 void thread_call_cancel_wait(thread_call_t) { armed = 0; }
-void clock_interval_to_deadline(unsigned, int, uint64_t *t) { *t = 1; }
+void clock_interval_to_deadline(unsigned ms, int, uint64_t *t) { *t = ms; }
 void clock_get_uptime(uint64_t *t) { *t = 1; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 #include "AcerVideoSleep.h"
@@ -127,19 +137,17 @@ static void testIdle()
         engine.sysReady = engine.fwAuthed = engine.fwBooted = engine.ctrlInited = true;
         engine.ucMapped = engine.clocksUp = true;
         engine.vpu = {X1E_VPU_CTRL_IDLE_MSG | 1, 1, true};
+        engine.usedUs = us = 10000000;
         s = {};
         steps.clear();
         fail = 0;
         gDecSess[1] = &dec;
         gIdleNote();
-        assert(armed);
+        assert(armed && delay == 3000);
         armed = 0;
+        us += 3000000;
     };
     fresh();
-    dec.active = true;
-    acer_video::idleOff(nullptr, nullptr);
-    assert(!engine.idleOff && !armed && steps.empty()); // a playing video is left alone
-    dec.active = false;
     held = true;
     acer_video::idleOff(nullptr, nullptr);
     assert(armed && steps.empty());
@@ -151,23 +159,22 @@ static void testIdle()
     acer_video::idleOff(nullptr, nullptr);
     assert(engine.idleOff && engine.systemSuspended && steps == "pso" && !held);
     acer_video::idleOff(nullptr, nullptr);
-    acerVideoStandby(true);  // system sleep and wake leave it off
+    woken = 0;
+    acerVideoStandby(true);  // system sleep and wake leave it off, who needs it meanwhile waits
+    assert(engine.systemAsleep && !kept && !woken);
     acerVideoStandby(false);
-    assert(engine.idleOff && steps == "pso");
-    shared.systemSleeping = 1;
-    assert(gIdleResume(engine) && steps == "pso");
-    shared.systemSleeping = 0;
+    assert(engine.idleOff && steps == "pso" && !engine.systemAsleep && woken == 1 && !armed);
+    held = true;
     fail = 'c'; // no clocks: the next session tries again
     assert(gIdleResume(engine) && engine.idleOff && s.errors == 1);
-    fail = 'i'; // no answer: the firmware is loaded again, and the session goes on
-    held = true;
+    fail = 'i'; // no answer: the firmware is loaded again, and the new session goes on
     assert(!gIdleResume(engine) && !engine.idleOff && engine.sysReady && !engine.systemSuspended && s.errors == 1);
     held = false;
-    assert(steps == "psoccriR" && s.exits == 1 && s.reloads == 1);
+    assert(steps == "psocDcriR" && s.exits == 1 && s.reloads == 1);
     fail = 0;
     engine.vpu.ctrl = X1E_VPU_CTRL_IDLE_MSG | 1;
     acer_video::idleOff(nullptr, nullptr); // and may go off again
-    assert(engine.idleOff && steps == "psoccriRpso");
+    assert(engine.idleOff && steps == "psocDcriRpso");
     fail = 'i';
     reloadFails = held = true; // not even that: the next session starts the block from nothing
     assert(gIdleResume(engine) && !engine.idleOff && !engine.sysReady && !engine.systemSuspended && s.errors == 2);
@@ -176,6 +183,64 @@ static void testIdle()
     fail = 'o'; // could not switch off: back in service at once
     acer_video::idleOff(nullptr, nullptr);
     assert(!engine.idleOff && engine.sysReady && s.errors == 1 && steps == "psocri");
+
+    fresh(); // a paused video: its session stays open
+    dec.active = true;
+    us -= 1000000;
+    acer_video::idleOff(nullptr, nullptr); // only two seconds
+    assert(!engine.idleOff && steps.empty() && armed == 1 && delay == 1000);
+    us += 1000000;
+    gVideoIdleMs = 500; // shorter only without one
+    us -= 2000000;
+    acer_video::idleOff(nullptr, nullptr);
+    assert(!engine.idleOff && armed == 2 && delay == 2000);
+    dec.active = false;
+    acer_video::idleOff(nullptr, nullptr);
+    assert(engine.idleOff && armed == 2);
+    gVideoIdleMs = 3000;
+    fresh();
+    dec.active = engine.sess[0].active = true; // not while something is encoded
+    acer_video::idleOff(nullptr, nullptr);
+    assert(!engine.idleOff && steps.empty() && armed == 1 && delay == 3000);
+    engine.sess[0].active = false;
+    engine.vpu.ctrl = 1; // nor with pictures to come. The firmware has 20 ms, then the next try.
+    pictures = 30;
+    acer_video::idleOff(nullptr, nullptr);
+    assert(!engine.idleOff && steps.empty() && pictures == 10 && armed == 2 && !held);
+    acer_video::idleOff(nullptr, nullptr);
+    assert(engine.idleOff && !pictures && steps == "pso" && dec.active && armed == 2 && !engine.sysReady);
+    acerVideoStandby(true);
+    acerVideoStandby(false);
+    assert(engine.idleOff && dec.active && !engine.systemAsleep);
+    held = true;
+    armed = 0;
+    assert(!gIdleResume(engine) && engine.sysReady && !engine.idleOff && dec.active && steps == "psocri");
+    assert(armed == 1 && delay == 3000); // for the next pause
+    held = false;
+    engine.vpu.ctrl = X1E_VPU_CTRL_IDLE_MSG | 1;
+    acer_video::idleOff(nullptr, nullptr);
+    fail = 'c';
+    held = true; // no clocks: the session is lost, its owner gets an error
+    assert(gIdleResume(engine) && engine.idleOff && !dec.active && steps == "psocripsocD" && s.errors == 1);
+    held = false;
+    fresh();
+    dec.active = true;
+    fail = 'o'; // off only half way, and no clocks to come back with: the next request tries again
+    engine.vpu.ctrl = X1E_VPU_CTRL_IDLE_MSG | 1;
+    lateFail = 'c';
+    acer_video::idleOff(nullptr, nullptr);
+    assert(engine.idleOff && engine.systemSuspended && s.phase == acer_video::Stats::RemoteStopped && dec.active && steps == "psoc");
+    fail = lateFail = 0;
+    held = true;
+    assert(!gIdleResume(engine) && engine.sysReady && dec.active && steps == "psoccri");
+    held = false;
+    fresh(); // awake again after a sleep that left it on: look after it as before
+    kept = true;
+    engine.vpu.wfi = 0;
+    acerVideoStandby(true);
+    acerVideoStandby(false);
+    assert(!engine.systemSuspended && armed == 1 && s.busy == 1);
+
     fresh();
     dec.active = engine.sess[0].active = true; // open sessions go to sleep and come back, once the pictures are done
     engine.vpu.ctrl = 1;
