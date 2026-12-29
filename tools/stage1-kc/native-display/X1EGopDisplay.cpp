@@ -49,6 +49,7 @@
 #include "X1EFastRpcStd.h"
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
+#include "X1ESpmi.h"
 #include "X1EPowerPolicy.h"
 #include "X1EGateTimer.h"
 #include "X1EIdleRefresh.h"

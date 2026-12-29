@@ -81,16 +81,18 @@ static bool transfer(unsigned apid, uint8_t reg, unsigned bytes, bool write, uin
     Region ch(write ? 0xc500000u + apid * 4096u : 0xc440000u + apid * 32u, 32);
     volatile uint32_t *r = ch.words;
     if (!r) return false;
-    if (write) r[4] = value;
+    if (!write) {
+        value = 0;
+        return x1e_spmi::read(r, reg, bytes, &value);
+    }
+    r[4] = value;
     __asm__ volatile("dsb sy" ::: "memory");
-    r[0] = (write ? 0u : 1u << 27) | ((unsigned)reg << 4) | (bytes - 1u);
+    r[0] = ((unsigned)reg << 4) | (bytes - 1u);
     __asm__ volatile("dsb sy" ::: "memory");
     for (unsigned i = 0; i < 1000; i++) {
         unsigned status = r[2];
         if (status & 1) {
-            if (status & 14) return false;
-            if (!write) value = r[6] & (bytes == 2 ? 0xffffu : 0xffu);
-            return true;
+            return !(status & 14);
         }
         IODelay(1);
     }

@@ -70,16 +70,15 @@ static volatile uint32_t *channel(uint64_t address)
 static bool transfer(volatile uint32_t *r, uint8_t reg, bool write, uint8_t &value)
 {
     if (!r) return false;
-    if (write) r[4] = value;
+    if (!write) return x1e_spmi::read(r, reg, 1, &value);
+    r[4] = value;
     __asm__ volatile("dsb sy" ::: "memory");
-    r[0] = (write ? 0u : 1u << 27) | uint32_t(reg) << 4;
+    r[0] = uint32_t(reg) << 4;
     __asm__ volatile("dsb sy" ::: "memory");
     for (unsigned i = 0; i < 200; ++i) {
         const uint32_t status = r[2];
         if (status & 1u) {
-            if (status & 14u) return false;
-            if (!write) value = uint8_t(r[6]);
-            return true;
+            return !(status & 14u);
         }
         IODelay(1);
     }
