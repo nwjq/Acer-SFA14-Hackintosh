@@ -72,6 +72,8 @@ clang++ -std=c++17 tools/acer-sfa14-11/test-edp-sleep.cpp -o "$out/test-edp-slee
 "$out/test-edp-sleep"
 clang++ -std=c++17 tools/acer-sfa14-11/test-retimer.cpp -o "$out/test-retimer"
 "$out/test-retimer"
+clang++ -std=c++17 tools/acer-sfa14-11/test-usb-phy.cpp -o "$out/test-usb-phy"
+"$out/test-usb-phy"
 clang++ -std=c++17 tools/acer-sfa14-11/test-power-key.cpp -o "$out/test-power-key"
 "$out/test-power-key"
 clang++ -std=c++17 -I"$display" tools/acer-sfa14-11/test-ec.cpp -o "$out/test-ec"

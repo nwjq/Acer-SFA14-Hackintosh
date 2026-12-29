@@ -25,6 +25,8 @@ struct Port {
 };
 static Port gPorts[x1e_typec_dp::kPortCount];
 static int gEnabled = -1;
+static bool gAsleep = false;
+static uint32_t gAfterSleep = 0; // the ports to start again
 
 static bool needed(const x1e_batt::UcsiSession &ucsi, unsigned port)
 {
@@ -114,6 +116,7 @@ static void update(const x1e_batt::UcsiSession &ucsi)
         PE_parse_boot_argn("x1e-usb-phy-off", &enabled, sizeof(enabled));
         gEnabled = enabled != 0;
     }
+    if (gAsleep) return;
     // A change being read must not switch a port that stays as it was.
     if (ucsi.active() || ucsi.notified) {
         if (ucsi.notified) {
@@ -132,6 +135,41 @@ static void update(const x1e_batt::UcsiSession &ucsi)
         set(i, on);
         used |= !gPorts[i].off;
     }
-    x1e_sleep_keep_buses(kKeepForUsbC, used); // or a drive or a display would be cut off in its sleep
+    x1e_sleep_keep_buses(kKeepForUsbC, used); // sleep() looks closer
+}
+
+// Whether the controller behind the port has a SuperSpeed device, on the second of its root ports.
+static bool superSpeed(unsigned index)
+{
+    static constexpr uint64_t controllers[x1e_typec_dp::kPortCount] = {0x0a600000ULL, 0x0a800000ULL, 0x0a000000ULL};
+    static x1e_adsp_pas::Window regs[x1e_typec_dp::kPortCount];
+    return !(regs[index].va || regs[index].open(controllers[index], 0x1000)) || (regs[index].rd32(0x430) & 1u);
+}
+
+// Just before a sleep, when the displays have let go of the ports. What is left then does not need this PHY, unless it is a
+// SuperSpeed device: USB 2 has its own one, which gets through a sleep without the core supply, as the controllers do. So
+// the port can sleep like an empty one. Only a SuperSpeed device, which would be cut off, keeps the supply on.
+static void sleep()
+{
+    if (gEnabled < 0) return;
+    gAsleep = true;
+    gAfterSleep = 0;
+    bool used = false;
+    for (unsigned i = 0; i < x1e_typec_dp::kPortCount; ++i) {
+        if (gPorts[i].off) continue;
+        if (gEnabled && !usedByDisplay(i) && !superSpeed(i)) set(i, false);
+        if (gPorts[i].off) gAfterSleep |= 1u << i;
+        else used = true;
+    }
+    x1e_sleep_keep_buses(kKeepForUsbC, used);
+}
+
+// Before the controllers go on and a display is connected again.
+static void wake()
+{
+    for (unsigned i = 0; i < x1e_typec_dp::kPortCount; ++i)
+        if (gAfterSleep & (1u << i)) set(i, true);
+    gAfterSleep = 0;
+    gAsleep = false;
 }
 } // namespace x1e_usb_phy

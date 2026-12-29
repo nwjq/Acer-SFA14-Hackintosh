@@ -3640,6 +3640,13 @@ static void x1eBattPublishIoreg()
 }
 
 #include "X1EUsbPhyPower.h"
+static void x1eUsbPhyStandby(bool enter)
+{
+    if (!gX1EBattLock) return;
+    IOLockLock(gX1EBattLock);
+    enter ? x1e_usb_phy::sleep() : x1e_usb_phy::wake();
+    IOLockUnlock(gX1EBattLock);
+}
 #include "X1EDisplaySleep.h"
 
 static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint64_t now)
@@ -5000,6 +5007,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             // Let go of like this, it can do without the core supply.
             x1e_sleep_keep_buses(kKeepForDisplay, x1e_typec_dp::runCtrl(19, gX1EDpConnectors) != 0);
         }
+        x1eUsbPhyStandby(true);
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
             if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE))
@@ -5022,6 +5030,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         const int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
         if (gX1ECpuFreqReady && gov >= 1)
             (void)x1eCpuFreqSetAllClustersKhz(gov == 2 ? gX1ECpuMaxKhz : 2515200u);
+        x1eUsbPhyStandby(false);
         if (shared) {
             if (auto gpuFn = __atomic_load_n(&shared->gpuPostWakeFn, __ATOMIC_ACQUIRE))
                 gpuFn();
