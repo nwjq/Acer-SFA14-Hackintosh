@@ -1,0 +1,19 @@
+--- a/AcerDisplay.cpp
++++ b/AcerDisplay.cpp
+@@ -5824,3 +5824,4 @@
+ #include "AcerRetimer.h"
+ #include "AcerEc.h"
++#include "AcerKeyLight.h"
+ #include "AcerVideoSleep.h"
+@@ -6151,4 +6152,5 @@
+     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_start);
+     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
++    startKeyLight(gX1EDisplay);
+     x1eAlsPublishStart();
+     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
+@@ -6500,4 +6502,5 @@
+     if (gX1EDisplay == this) {
++        stopKeyLight();
+         if (gX1ECursorSysctlCall)
+             thread_call_cancel_wait(gX1ECursorSysctlCall);
+         if (gX1ECursorSysctlsRegistered) {
