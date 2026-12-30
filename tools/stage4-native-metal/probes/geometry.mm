@@ -409,6 +409,7 @@ static void features() {
                      "supportsPullModelInterpolation",
                      "supportsRaytracing",
                      "supportsDynamicLibraries",
+                     "supportsRenderDynamicLibraries",
                      "supportsVertexAmplification",
                      "supportsSparseTextures",
                      "supportsBinaryArchives",

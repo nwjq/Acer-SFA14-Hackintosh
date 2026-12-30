@@ -1,0 +1,301 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9473,6 +9473,15 @@
+                          alignHint:(NSUInteger)alignHint;
+ @end
+
++@interface NMV2Imports : NSObject {
++@public
++    NSArray<NSString *> *_names;
++    NSString *_directory;
++}
++@end
++@implementation NMV2Imports
++@end
++
+ @interface NMV2Library : NMV2Object <MTLLibrary> {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -9503,6 +9512,7 @@
+     __weak id<MTLDevice> _device;
+     NMV2Library *_library;
+     NSString *_installName;
++    NSString *_libraryPath;
+ }
+ @property(copy, nullable) NSString *label;
+ @end
+@@ -9570,6 +9580,7 @@
+     uint32_t _inlineSamplerCount;
+     NSString *_label;
+     MTLLinkedFunctions *_linkedFunctionsDescriptor;
++    NSArray *_preloadedLibraries;
+     NSData *_stageLayout;
+     BOOL _exactTgLayout;                    // compiled for one set of dynamic threadgroup lengths
+     NSCache<NSData *, id> *_tgVariants;     // exact-layout variants, keyed by x1e_tg::Key
+@@ -15650,6 +15661,9 @@
+         NSArray *group = groups[key];
+         if ([group isKindOfClass:[NSArray class]]) [lists addObject:group];
+     }
++    // A preloaded implementation interposes on a matching declaration
++    // from any later library. Keep the first definition per exact symbol.
++    NSMutableSet<NSString *> *exports = preloadedLibraries.count > 1 ? [NSMutableSet set] : nil;
+     for (id entry in preloadedLibraries) {
+         NMV2Library *lib = [entry isKindOfClass:[NMV2DynamicLibrary class]] ? ((NMV2DynamicLibrary *)entry)->_library
+                          : [entry isKindOfClass:[NMV2Library class]]         ? (NMV2Library *)entry
+@@ -15662,7 +15676,11 @@
+         NSMutableArray *libFns = [[NSMutableArray alloc] init];
+         @synchronized(lib->_functions) {
+             for (NSString *name in [lib->_functions.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+-                if (NMV2Function *fn = lib->_functions[name]) [libFns addObject:fn];
++                if ([exports containsObject:name]) continue;
++                if (NMV2Function *fn = lib->_functions[name]) {
++                    [libFns addObject:fn];
++                    [exports addObject:name];
++                }
+             }
+         }
+         [lists addObject:libFns];
+@@ -15713,9 +15731,55 @@
+ // against.
+ static NSArray *nm_v2_effective_preloaded_libraries(NSArray *descriptorLibraries, NMV2Function *fn) {
+     NSArray *deps = fn ? fn->_dependentLibraries : nil;
+-    if (deps.count == 0u) return descriptorLibraries;
+-    if (descriptorLibraries.count == 0u) return deps;
+-    return [descriptorLibraries arrayByAddingObjectsFromArray:deps];
++    if (!descriptorLibraries.count && !deps.count) return nil;
++    // The explicitly preloaded libraries take precedence. Resolve the full
++    // dependency graph once per pipeline, including libraries loaded from
++    // disk whose original MTLCompileOptions no longer exist.
++    NSMutableArray *queue = [NSMutableArray arrayWithArray:descriptorLibraries ?: @[]];
++    if (deps.count) [queue addObjectsFromArray:deps];
++    NSMutableArray *result = [NSMutableArray array];
++    NSMutableSet<NSString *> *names = [NSMutableSet set];
++    NSMutableSet *visited = [NSMutableSet set];
++    for (NSUInteger i = 0; i < queue.count; ++i) {
++        id item = queue[i];
++        if ([visited containsObject:item]) continue;
++        [visited addObject:item];
++        if ([item isKindOfClass:[NMV2Imports class]]) {
++            NMV2Imports *imports = item;
++            for (NSString *name in imports->_names) {
++                if ([names containsObject:name]) continue;
++                NSString *path = name;
++                if ([name hasPrefix:@"@loader_path/"]) {
++                    if (!imports->_directory.length) continue;
++                    path = [imports->_directory stringByAppendingPathComponent:[name substringFromIndex:@"@loader_path/".length]];
++                } else if ([name hasPrefix:@"@executable_path/"]) {
++                    NSString *exe = NSBundle.mainBundle.executablePath;
++                    if (!exe.length) continue;
++                    path = [exe.stringByDeletingLastPathComponent stringByAppendingPathComponent:[name substringFromIndex:@"@executable_path/".length]];
++                }
++                if (!path.isAbsolutePath || !fn) continue;
++                NSURL *url = [NSURL fileURLWithPath:path isDirectory:NO];
++                id<MTLDynamicLibrary> dl = [fn->_device newDynamicLibraryWithURL:url error:nil];
++                if (dl && [dl.installName isEqualToString:name]) [queue addObject:dl];
++            }
++            continue;
++        }
++        NMV2Library *lib = nil;
++        if ([item isKindOfClass:[NMV2DynamicLibrary class]]) {
++            NMV2DynamicLibrary *dl = item;
++            if (dl->_library && dl->_library->_installName.length) {
++                if ([names containsObject:dl->_installName]) continue;
++                [names addObject:dl->_installName];
++            }
++            lib = dl->_library;
++        } else if ([item isKindOfClass:[NMV2Library class]]) {
++            lib = item;
++        }
++        [result addObject:item];
++        if (lib && lib->_dependentLibraries.count)
++            [queue addObjectsFromArray:lib->_dependentLibraries];
++    }
++    return result;
+ }
+
+ #if NM_V2_HAS_AIR_COMPILER
+@@ -18964,9 +19028,17 @@
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLDynamicLibrary"; }
+ - (id<MTLDevice>)device { return _device; }
+ - (NSString *)installName { return _installName; }
++- (NSString *)libraryPath { return _libraryPath; }
++// The compiler consumes a +1 dispatch_data_t for each import.
++- (dispatch_data_t)airData NS_RETURNS_RETAINED {
++    NSData *data = _library ? _library->_metallibData : nil;
++    if (!data.length) return nil;
++    return dispatch_data_create(data.bytes, data.length,
++        dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ (void)data; });
++}
+ - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+     NSData *metallib = _library ? _library->_metallibData : nil;
+-    if (!url || metallib.length == 0) {
++    if (!url.isFileURL || metallib.length == 0) {
+         if (error) {
+             *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
+                                          code:MTLDynamicLibraryErrorInvalidFile
+@@ -19221,7 +19293,7 @@
+     id<MTLComputePipelineState> specPso =
+         [(NMV2DeviceMethods *)dev _newComputePipelineStateWithFunction:_function
+                                                        linkedFunctions:_linkedFunctionsDescriptor
+-                                                    preloadedLibraries:nil
++                                                    preloadedLibraries:_preloadedLibraries
+                                                                  label:_label
+                                                      localSizeOverride:(w > 0 ? ls : nullptr)
+                                                   globalAddrBufferMask:wantMask
+@@ -29000,7 +29072,7 @@
+                     x1e_tg::Scope scope(request);
+                     variant = (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)origPipe->_device
+                         _newComputePipelineStateWithFunction:origPipe->_function
+-                        linkedFunctions:origPipe->_linkedFunctionsDescriptor preloadedLibraries:nil
++                        linkedFunctions:origPipe->_linkedFunctionsDescriptor preloadedLibraries:origPipe->_preloadedLibraries
+                         label:origPipe->_label localSizeOverride:key.dims globalAddrBufferMask:wantGaMask
+                         uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
+                         allowIndirect:origPipe->_allowsIndirect error:&err];
+@@ -34244,8 +34316,8 @@
+ - (BOOL)areBarycentricCoordsSupported { return YES; }
+ - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+ - (BOOL)supportsPullModelInterpolation { return YES; }
+-- (BOOL)supportsDynamicLibraries { return NO; }
+-- (BOOL)supportsRenderDynamicLibraries { return NO; }
++- (BOOL)supportsDynamicLibraries { return YES; }
++- (BOOL)supportsRenderDynamicLibraries { return YES; }
+ - (BOOL)supportsRaytracing { return NO; }
+ - (BOOL)supportsRaytracingFromRender { return NO; }
+ - (BOOL)supportsFunctionPointers { return YES; }
+@@ -37146,6 +37218,20 @@
+     NMV2Library *lib = [[NMV2Library alloc] init];
+     lib->_device = (id<MTLDevice>)self;
+     lib->_metallibData = compactData;
++    if (archive.file_type == 2 && !archive.install_name.empty()) {
++        lib->_libraryType = MTLLibraryTypeDynamic;
++        lib->_installName = [NSString stringWithUTF8String:archive.install_name.c_str()];
++    }
++    if (!archive.dependencies.empty()) {
++        NSMutableArray *names = [NSMutableArray array];
++        for (const auto &dep : archive.dependencies) {
++            NSString *name = [NSString stringWithUTF8String:dep.c_str()];
++            if (name.length) [names addObject:name];
++        }
++        auto *imports = [NMV2Imports new];
++        imports->_names = [names copy];
++        lib->_dependentLibraries = @[imports];
++    }
+     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:archive.functions.size()];
+     for (const auto &entry : archive.functions) {
+         NSString *fnName = [NSString stringWithUTF8String:entry.name.c_str()];
+@@ -37154,6 +37240,7 @@
+         fn->_device = (id<MTLDevice>)self;
+         fn->_name = fnName;
+         fn->_metallibData = lib->_metallibData;
++        fn->_dependentLibraries = lib->_dependentLibraries;
+         fn->_tess = entry.tess;
+         switch (entry.type) {
+             case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
+@@ -37240,6 +37327,13 @@
+     return buf;
+ }
+
++static void nm_v2_set_loader_path(id<MTLLibrary> lib, NSString *path) {
++    if (![lib isKindOfClass:[NMV2Library class]] || !path.length) return;
++    for (id item in ((NMV2Library *)lib)->_dependentLibraries)
++        if ([item isKindOfClass:[NMV2Imports class]])
++            ((NMV2Imports *)item)->_directory = path.stringByDeletingLastPathComponent;
++}
++
+ - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+     if (!url) {
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+@@ -37251,7 +37345,9 @@
+         if (data && error) *error = nil;
+     }
+     if (!data) return nil;
+-    return [self _newLibraryFromMetallibNSData:data error:error];
++    id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:data error:error];
++    nm_v2_set_loader_path(lib, url.path);
++    return lib;
+ }
+
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
+@@ -37265,7 +37361,9 @@
+         if (data && error) *error = nil;
+     }
+     if (!data) return nil;
+-    return [self _newLibraryFromMetallibNSData:data error:error];
++    id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:data error:error];
++    nm_v2_set_loader_path(lib, filepath);
++    return lib;
+ }
+
+ - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+@@ -39023,8 +39121,9 @@
+         (localSizeOverride[0] != 0u || localSizeOverride[1] != 0u || localSizeOverride[2] != 0u);
+     std::vector<uint8_t> linkedHashes;
+     uint32_t missingLinked = 0;
++    preloadedLibraries = nm_v2_effective_preloaded_libraries(preloadedLibraries, fn);
+     NSArray<NMV2Function *> *resolvedLinked = nm_v2_collect_linked_functions(
+-        linkedFunctions, &linkedHashes, &missingLinked, nm_v2_effective_preloaded_libraries(preloadedLibraries, fn));
++        linkedFunctions, &linkedHashes, &missingLinked, preloadedLibraries);
+
+ #if NM_V2_HAS_AIR_COMPILER
+     BOOL hasAirSource = NO;
+@@ -39269,6 +39368,7 @@
+     }
+     pso->_label = [label copy];
+     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
++    pso->_preloadedLibraries = [preloadedLibraries copy];
+     if (auto *layout = x1e_stage::current())
+         pso->_stageLayout = [NSData dataWithBytes:layout length:sizeof(*layout)];
+     pso->_exactTgLayout = x1e_tg::current() && x1e_tg::current()->applied;
+@@ -39504,14 +39604,14 @@
+
+     std::vector<uint8_t> linkedHashes;
+     uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
+-    NSArray *vsPreloaded = descriptor.vertexPreloadedLibraries;
+-    NSArray *fsPreloaded = descriptor.fragmentPreloadedLibraries;
++    NSArray *vsPreloaded = nm_v2_effective_preloaded_libraries(descriptor.vertexPreloadedLibraries, vsFn);
++    NSArray *fsPreloaded = nm_v2_effective_preloaded_libraries(descriptor.fragmentPreloadedLibraries, fsFn);
+     NSArray<NMV2Function *> *vsResolvedLinked =
+         nm_v2_collect_linked_functions(descriptor.vertexLinkedFunctions, &linkedHashes, &vsMissingLinked,
+-                                       nm_v2_effective_preloaded_libraries(vsPreloaded, vsFn));
++                                       vsPreloaded);
+     NSArray<NMV2Function *> *fsResolvedLinked =
+         nm_v2_collect_linked_functions(descriptor.fragmentLinkedFunctions, &linkedHashes, &fsMissingLinked,
+-                                       nm_v2_effective_preloaded_libraries(fsPreloaded, fsFn));
++                                       fsPreloaded);
+     uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
+
+ #if NM_V2_HAS_AIR_COMPILER
+@@ -40802,10 +40902,10 @@
+
+ // A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /
+ // insertLibraries / MTLCompileOptions.libraries; its functions are linked by air-to-nir at pipeline
+-// compile time like MTLLinkedFunctions. (supportsDynamicLibraries stays NO: there is no separate
+-// dynamic-library binary or runtime symbol resolution.)
++// compile time like MTLLinkedFunctions. Serialization keeps the original
++// AIR for relinking, including install names and transitive dependencies.
+ - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
+-    if (![library isKindOfClass:[NMV2Library class]]) {
++    if (![library isKindOfClass:[NMV2Library class]] || library.device != (id<MTLDevice>)self) {
+         if (error) {
+             *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
+                                          code:MTLDynamicLibraryErrorUnsupported
+@@ -40825,8 +40925,17 @@
+ - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
+     id<MTLLibrary> lib = [self newLibraryWithURL:url error:error];
+     if (!lib) return nil;
++    if (lib.type != MTLLibraryTypeDynamic) {
++        if (error) *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
++                                                code:MTLDynamicLibraryErrorInvalidFile
++                                            userInfo:@{NSLocalizedDescriptionKey: @"expected a dynamic Metal library"}];
++        return nil;
++    }
+     NMV2DynamicLibrary *dl = (NMV2DynamicLibrary *)[self newDynamicLibrary:lib error:error];
+-    if (dl && url.path.length > 0) dl->_installName = [url.path copy];
++    if (dl && url.path.length > 0) {
++        dl->_libraryPath = [url.path copy];
++        if (!lib.installName.length) dl->_installName = dl->_libraryPath;
++    }
+     return dl;
+ }
+ @end

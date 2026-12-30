@@ -1,0 +1,152 @@
+diff --git a/cpp/air-to-nir/src/mtlb_parser.cpp b/cpp/air-to-nir/src/mtlb_parser.cpp
+--- a/cpp/air-to-nir/src/mtlb_parser.cpp
++++ b/cpp/air-to-nir/src/mtlb_parser.cpp
+@@ -254,6 +254,56 @@
+         return false;
+     }
+     const size_t list_end = cur + fn_sec_len;
++
++    // Newer Metal libraries put an optional HDYN offset/length pair
++    // between the function list and public metadata. Follow just that
++    // section, never search shader payloads for path-like strings.
++    size_t tag = list_end;
++    const size_t meta = static_cast<size_t>(sec_off[1]);
++    while (inside(tag, 4, meta)) {
++        const uint32_t key = le32(s + tag);
++        tag += 4;
++        if (key == tag4('E','N','D','T') || !inside(tag, 2, meta)) break;
++        const uint16_t len = le16(s + tag);
++        tag += 2;
++        if (!inside(tag, len, meta)) break;
++        if (key != tag4('H','D','Y','N')) {
++            tag += len;
++            continue;
++        }
++        if (len != 16) {
++            err = "invalid HDYN section descriptor";
++            return false;
++        }
++        const uint64_t offset = le64(s + tag), size = le64(s + tag + 8);
++        if (offset > declared_size || size > declared_size - offset) {
++            err = "HDYN section outside library";
++            return false;
++        }
++        const size_t end = static_cast<size_t>(offset + size);
++        size_t pos = static_cast<size_t>(offset);
++        while (pos < end) {
++            if (!inside(pos, 4, end)) { err = "truncated HDYN tag"; return false; }
++            const uint32_t kind = le32(s + pos);
++            pos += 4;
++            if (kind == tag4('E','N','D','T')) break;
++            if (!inside(pos, 2, end)) { err = "truncated HDYN length"; return false; }
++            const uint16_t n = le16(s + pos);
++            pos += 2;
++            if (!inside(pos, n, end)) { err = "truncated HDYN value"; return false; }
++            if (kind == tag4('N','A','M','E') || kind == tag4('D','Y','N','L')) {
++                if (n < 2 || s[pos + n - 1] || memchr(s + pos, 0, n - 1)) {
++                    err = "invalid HDYN library path";
++                    return false;
++                }
++                std::string name(reinterpret_cast<const char *>(s + pos), n - 1);
++                if (kind == tag4('N','A','M','E')) out.install_name = std::move(name);
++                else out.dependencies.push_back(std::move(name));
++            }
++            pos += n;
++        }
++        break;
++    }
+
+     struct PendingFn {
+         MtlbFunctionEntry fn;
+diff --git a/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp b/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp
+@@ -35,6 +35,8 @@
+     size_t slice_offset = 0;
+     size_t slice_size = 0;
+     std::vector<MtlbFunctionEntry> functions;
++    std::string install_name;
++    std::vector<std::string> dependencies;
+
+     const MtlbFunctionEntry *find_function(const std::string &name) const;
+ };
+diff --git a/cpp/air-to-nir/tests/dynamic_metadata_test.cpp b/cpp/air-to-nir/tests/dynamic_metadata_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/tests/dynamic_metadata_test.cpp
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: MIT
++// From cpp/air-to-nir:
++// clang++ -std=c++20 -Iinclude src/mtlb_parser.cpp tests/dynamic_metadata_test.cpp && ./a.out
++#include "air_to_nir/mtlb_parser.hpp"
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++using Bytes = std::vector<uint8_t>;
++
++static void put(Bytes &b, size_t at, uint64_t v, unsigned n = 8) {
++    for (unsigned i = 0; i < n; ++i)
++        b[at + i] = v >> (i * 8);
++}
++static void tag(Bytes &b, const char *key, const char *text = nullptr) {
++    b.insert(b.end(), key, key + 4);
++    if (text) {
++        size_t n = strlen(text) + 1;
++        b.push_back(n & 255);
++        b.push_back(n >> 8);
++        b.insert(b.end(), text, text + n);
++    }
++}
++static bool read(const Bytes &b, nm::air::MtlbArchive &a) {
++    std::string error;
++    return nm::air::parse_mtlb(b.data(), b.size(), false, a, error);
++}
++int main() {
++    // Empty function list, then an optional extension table and its section.
++    Bytes b(92);
++    memcpy(b.data(), "MTLB", 4);
++    b[10] = 2;
++    put(b, 24, 88);
++    tag(b, "SKIP", "other");
++    auto header = b.size();
++    tag(b, "HDYN");
++    b.resize(header + 22);
++    put(b, header + 4, 16, 2);
++    tag(b, "ENDT");
++    size_t section = b.size();
++    for (unsigned i = 1; i < 4; ++i)
++        put(b, 24 + 16 * i, section);
++    tag(b, "NAME", "@loader_path/effects.metallib");
++    tag(b, "DYNL", "@executable_path/a.metallib");
++    tag(b, "DYNL", "/tmp/b.metallib");
++    tag(b, "ENDT");
++    put(b, 16, b.size());
++    put(b, header + 6, section);
++    put(b, header + 14, b.size() - section);
++    nm::air::MtlbArchive a;
++    assert(read(b, a));
++    assert(a.install_name == "@loader_path/effects.metallib");
++    assert(a.dependencies.size() == 2);
++    assert(a.dependencies[0] == "@executable_path/a.metallib");
++    assert(a.dependencies[1] == "/tmp/b.metallib");
++    auto copy = b;
++    copy[header] = 'X';
++    assert(read(copy, a) && a.install_name.empty() && a.dependencies.empty());
++    copy = b;
++    put(copy, header + 6, b.size());
++    assert(!read(copy, a));
++    copy = b;
++    put(copy, header + 14, 3);
++    assert(!read(copy, a));
++    copy = b;
++    copy[section + 7] = 0;
++    assert(!read(copy, a));
++    copy = b;
++    put(copy, section + 4, 0, 2);
++    assert(!read(copy, a));
++    copy = b;
++    put(copy, section + 4, 512, 2);
++    assert(!read(copy, a));
++    puts("PASS dynamic library metadata");
++}
