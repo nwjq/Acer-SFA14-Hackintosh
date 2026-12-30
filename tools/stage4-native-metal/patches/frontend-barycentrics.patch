@@ -1,0 +1,97 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -32280,8 +32280,6 @@
+         _slots = nullptr;
+     }
+ }
+-// Direct regular patches use the vertex shader. Unsupported layouts and
+-// indirect draws still return an explicit error.
+ - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
+     if (!(0.0f <= minBound && minBound <= maxBound && maxBound <= 1.0f)) {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid depth bounds"];
+@@ -33507,8 +33505,8 @@
+ // and no MTLArgumentEncoder class is implemented yet, so advertise Tier 1 until complete.
+ - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+-- (BOOL)areBarycentricCoordsSupported { return NO; }
+-- (BOOL)supportsShaderBarycentricCoordinates { return NO; }
++- (BOOL)areBarycentricCoordsSupported { return YES; }
++- (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+ - (BOOL)supportsPullModelInterpolation { return NO; }
+ - (BOOL)supportsDynamicLibraries { return NO; }
+ - (BOOL)supportsRenderDynamicLibraries { return NO; }
+@@ -38766,30 +38764,6 @@
+             patchLayout.mask |= 1u << i;
+         }
+     }
+-    if ((patchLayout.mask || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
+-        // Only specialize the post-tessellation function. A second PSO can
+-        // use the same function with a different stride or index width.
+-        x1e_stage::Scope scope(patchLayout.mask ? &patchLayout : nullptr);
+-        NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+-        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+-            nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
+-                            vsFn->_name.UTF8String ?: "",
+-                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+-            return nil;
+-        }
+-        vsFn = linkedVs;
+-    } else if (vsHasAirSource) {
+-        // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
+-        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+-            nm_v2_oslog_err("newRenderPSO -> nil (vs compile failed vs=%s err=%s)",
+-                            vsFn->_name.UTF8String ?: "",
+-                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+-            nm_v2_diag_logf("newRenderPipelineState -> nil (vs compile failed vs=%s err=%s)",
+-                            vsFn->_name.UTF8String ?: "",
+-                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+-            return nil;
+-        }
+-    }
+     if (!synthesizedEmptyDepthFs) {
+         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
+         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
+@@ -38815,6 +38789,42 @@
+                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                 return nil;
+             }
++        }
++    }
++    // The two extra outputs are only needed by pipelines using
++    // [[barycentric_coord]]. Keep the application's shared function intact.
++    if (fsFn->_hasAirCompiled) {
++        const auto &r = fsFn->_airCompiled.reflection;
++        for (uint32_t i = 0; r.inputs && i < r.input_count; ++i) {
++            if (!strcmp(r.inputs[i].name, x1e_stage::anchor) || !strcmp(r.inputs[i].name, x1e_stage::screen))
++                patchLayout.barycentrics = 1;
++        }
++    }
++    if (patchLayout.barycentrics && !vsHasAirSource) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"barycentric pipeline requires vertex AIR");
++        return nil;
++    }
++    const bool specializeVS = patchLayout.mask || patchLayout.barycentrics;
++    if ((specializeVS || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
++        x1e_stage::Scope scope(specializeVS ? &patchLayout : nullptr);
++        NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
++        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
++            nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
++                            vsFn->_name.UTF8String ?: "",
++                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
++            return nil;
++        }
++        vsFn = linkedVs;
++    } else if (vsHasAirSource) {
++        // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
++        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
++            nm_v2_oslog_err("newRenderPSO -> nil (vs compile failed vs=%s err=%s)",
++                            vsFn->_name.UTF8String ?: "",
++                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
++            nm_v2_diag_logf("newRenderPipelineState -> nil (vs compile failed vs=%s err=%s)",
++                            vsFn->_name.UTF8String ?: "",
++                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
++            return nil;
+         }
+     }
+ #else

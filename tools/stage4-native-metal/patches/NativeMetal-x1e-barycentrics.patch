@@ -1,0 +1,184 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -19,10 +19,12 @@
+     uint32_t slot, stride, offset, bits, lanes, axis, rate, indexBits;
+     Kind kind;
+ };
++inline constexpr const char *anchor = "generated(__nm.bary.first)";
++inline constexpr const char *screen = "generated(__nm.bary.screen)";
+ struct Layout {
+     Attribute attr[31];
+     uint32_t mask, indexSlot;
+-    uint32_t patchPoints, pointIndexBits;
++    uint32_t patchPoints, pointIndexBits, barycentrics;
+ };
+ inline const Layout *&current() {
+     static thread_local const Layout *layout = nullptr;
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -216,6 +216,9 @@
+                 arg.has_location_index = true;
+                 ++i;
+             }
++        } else if (key == "air.barycentric_coord") {
++            arg.kind = AirArgKind::FragmentInput;
++            arg.stage_io_tag = key;
+         } else if (key == "air.fragment_input") {
+             arg.kind = AirArgKind::FragmentInput;
+             std::string tag;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1928,6 +1928,64 @@
+         return true;
+     }
+
++    nir_def *load_ij(const AirArgMeta &arg, unsigned imode) {
++        nir_def *bary = nullptr;
++        if (arg.sample_interp) {
++            struct _nir_load_barycentric_sample_indices bi{};
++            bi.interp_mode = imode;
++            bary = _nir_build_load_barycentric_sample(&b_, 32, bi);
++        } else if (arg.centroid_interp) {
++            struct _nir_load_barycentric_centroid_indices bi{};
++            bi.interp_mode = imode;
++            bary = _nir_build_load_barycentric_centroid(&b_, 32, bi);
++        } else {
++            struct _nir_load_barycentric_pixel_indices bi{};
++            bi.interp_mode = imode;
++            bary = _nir_build_load_barycentric_pixel(&b_, 32, bi);
++        }
++        return bary;
++    }
++
++    // A7xx rotates the triangle before setting up its IJ interpolation
++    // planes. A flat copy of the first vertex and a screen-linear copy of
++    // NDC let us evaluate the linear weights there and undo that rotation.
++    nir_def *ordered_barycentrics(const AirArgMeta &arg, uint32_t flat, uint32_t linear) {
++        const uint32_t fs = VARYING_SLOT_VAR0 + flat, ls = VARYING_SLOT_VAR0 + linear;
++        meta_.input_name_by_slot[fs] = x1e_stage::anchor;
++        meta_.input_name_by_slot[ls] = x1e_stage::screen;
++        meta_.input_interp_by_slot[fs] = 1;
++        meta_.input_interp_by_slot[ls] = 2;
++        struct _nir_load_input_indices a{};
++        a.base = flat;
++        a.range = 1;
++        a.dest_type = nir_type_float32;
++        a.io_semantics.location = fs;
++        a.io_semantics.num_slots = 1;
++        nir_def *first = _nir_build_load_input(&b_, 2, 32, nir_imm_int(&b_, 0), a);
++        struct _nir_load_interpolated_input_indices l{};
++        l.base = linear;
++        l.dest_type = nir_type_float32;
++        l.io_semantics.location = ls;
++        l.io_semantics.num_slots = 1;
++        nir_def *center = load_ij(AirArgMeta{}, INTERP_MODE_NOPERSPECTIVE);
++        nir_def *pos = _nir_build_load_interpolated_input(&b_, 2, 32, center, nir_imm_int(&b_, 0), l);
++        nir_def *d = nir_fsub(&b_, first, pos);
++        nir_def *dx = nir_fdiv(&b_, nir_channel(&b_, d, 0), nir_ddx(&b_, nir_channel(&b_, pos, 0)));
++        nir_def *dy = nir_fdiv(&b_, nir_channel(&b_, d, 1), nir_ddy(&b_, nir_channel(&b_, pos, 1)));
++        nir_def *at = nir_fmad(&b_, nir_ddx(&b_, center), dx, center);
++        at = nir_fmad(&b_, nir_ddy(&b_, center), dy, at);
++        const auto mode = arg.interp == AirInterpMode::NoPerspective
++                              ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
++        nir_def *ij = load_ij(arg, mode);
++        nir_def *i = nir_channel(&b_, ij, 0), *j = nir_channel(&b_, ij, 1);
++        nir_def *k = nir_fsub(&b_, nir_imm_float(&b_, 1), nir_fadd(&b_, i, j));
++        nir_def *half = nir_imm_float(&b_, 0.5);
++        nir_def *rotate1 = nir_flt(&b_, half, nir_channel(&b_, at, 0));
++        nir_def *rotate2 = nir_flt(&b_, half, nir_channel(&b_, at, 1));
++        return nir_bcsel(&b_, rotate1, nir_vec3(&b_, i, j, k),
++                         nir_bcsel(&b_, rotate2, nir_vec3(&b_, j, k, i), nir_vec3(&b_, k, i, j)));
++    }
++
+     bool bind_single_entry_arg(const AirArgMeta &arg,
+                                uint32_t tid,
+                                std::unordered_set<uint32_t> &explicit_frag_vars,
+@@ -2558,6 +2616,18 @@
+                 break;
+             }
+             case AirArgKind::FragmentInput: {
++                if (arg.stage_io_tag == "air.barycentric_coord") {
++                    uint32_t nc = 0, bs = 0;
++                    bool fp = false;
++                    if (entry_.stage != AirStage::Fragment || !get_vec_info(tid, nc, bs, fp) || !fp ||
++                        nc != 3 || (bs != 16 && bs != 32) || arg.interp == AirInterpMode::Flat)
++                        return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "invalid barycentric coordinate");
++                    uint32_t flat = 0, linear = 0;
++                    if (!alloc_frag_input_base(flat) || !alloc_frag_input_base(linear)) return false;
++                    av.ssa = ordered_barycentrics(arg, flat, linear);
++                    if (bs == 16 && opts_.allow_fp16) av.ssa = nir_f2f16(&b_, av.ssa);
++                    break;
++                }
+                 uint32_t loc = 0;
+                 uint32_t parsed_locn = 0;
+                 if (parse_user_locn_tag(arg.stage_io_tag, parsed_locn)) {
+@@ -2619,20 +2689,7 @@
+                         av.ssa = raw;
+                     }
+                 } else {
+-                    nir_def *bary = nullptr;
+-                    if (arg.sample_interp) {
+-                        struct _nir_load_barycentric_sample_indices bi{};
+-                        bi.interp_mode = imode;
+-                        bary = _nir_build_load_barycentric_sample(&b_, 32, bi);
+-                    } else if (arg.centroid_interp) {
+-                        struct _nir_load_barycentric_centroid_indices bi{};
+-                        bi.interp_mode = imode;
+-                        bary = _nir_build_load_barycentric_centroid(&b_, 32, bi);
+-                    } else {
+-                        struct _nir_load_barycentric_pixel_indices bi{};
+-                        bi.interp_mode = imode;
+-                        bary = _nir_build_load_barycentric_pixel(&b_, 32, bi);
+-                    }
++                    nir_def *bary = load_ij(arg, imode);
+                     struct _nir_load_interpolated_input_indices idx{};
+                     idx.base = static_cast<int>(loc);
+                     idx.component = 0;
+@@ -7572,6 +7629,7 @@
+                 }
+             }
+         }
++        nir_def *clipPosition = nullptr;
+         std::vector<nir_def *> clip_dists;
+         std::vector<nir_def *> psize_vals;
+         uint32_t psize_tid = 0;
+@@ -7655,6 +7713,7 @@
+                 idx.base = static_cast<int>(next_vout++);
+                 if (om.kind == AirOutputKind::Position) {
+                     idx.io_semantics.location = VARYING_SLOT_POS;
++                    clipPosition = v;
+                 } else if (om.kind == AirOutputKind::PointSize) {
+                     idx.io_semantics.location = VARYING_SLOT_PSIZ;
+                 } else if (om.kind == AirOutputKind::Layer) {
+@@ -7725,6 +7784,28 @@
+             }
+         } else if (!outputs_list.empty()) {
+             if (!emit_one(outputs_list[0], ret_val)) return false;
++        }
++
++        if (entry_.stage == AirStage::Vertex && x1e_stage::current() && x1e_stage::current()->barycentrics) {
++            if (!clipPosition || clipPosition->num_components != 4)
++                return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "barycentrics require a vertex position");
++            nir_def *ndc = nir_fdiv(&b_, nir_trim_vector(&b_, clipPosition, 2), nir_channel(&b_, clipPosition, 3));
++            for (const char *name : {x1e_stage::anchor, x1e_stage::screen}) {
++                while (explicit_vvars.count(next_vvar)) ++next_vvar;
++                if (next_vvar >= 32)
++                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "barycentrics need two free varying slots");
++                struct _nir_store_output_indices idx{};
++                idx.base = static_cast<int>(next_vout++);
++                idx.range = 1;
++                idx.write_mask = 3;
++                idx.src_type = nir_type_float32;
++                idx.io_semantics.location = VARYING_SLOT_VAR0 + next_vvar++;
++                idx.io_semantics.num_slots = 1;
++                meta_.output_name_by_slot[idx.io_semantics.location] = name;
++                meta_.output_compmask_by_slot[idx.io_semantics.location] = 3;
++                _nir_build_store_output(&b_, ndc, nir_imm_int(&b_, 0), idx);
++            }
++            b_.shader->num_outputs = std::max(b_.shader->num_outputs, next_vout);
+         }
+
+         if (entry_.stage == AirStage::Vertex && !psize_vals.empty()) {

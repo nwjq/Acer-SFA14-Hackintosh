@@ -107,7 +107,7 @@ fi
 
 # Later geometry changes touch earlier hunks. Find the last fully applied
 # layer before advancing a previous build, and let git check each new patch.
-geometry=(patch-draw stage-input patch-domains control-points indirect-patches)
+geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics)
 applied=0
 for ((i=${#geometry[@]}; i > 0; i--)); do
   patch="$WORK/patches/NativeMetal-x1e-${geometry[i-1]}.patch"
