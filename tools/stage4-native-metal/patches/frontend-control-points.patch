@@ -1,0 +1,298 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9576,7 +9576,7 @@
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     NMV2Function *_vertexFunction;
+-    uint32_t _patchLimit, _patchMode;
++    uint32_t _patchLimit, _patchMode, _pointIndexBytes;
+     BOOL _patchScaleEnabled, _patchClockwise;
+     id<MTLBuffer> _patchTable;
+     MTLTessellationFactorStepFunction _patchStep;
+@@ -10472,7 +10472,8 @@
+     NSUInteger _patchOffset, _patchInstanceStride;
+     float _patchScale;
+     x1e_patch::Draw _patchDraw;
+-    NMV2Buffer *_patchIndices;
++    NMV2Buffer *_patchIndices, *_pointIndices;
++    NSUInteger _pointOffset;
+     NSUInteger _patchIndexOffset;
+     BOOL _drawingPatches;
+     float _boundMin, _boundMax;
+@@ -17156,7 +17157,10 @@
+ - (MTLFunctionType)functionType { return _functionType; }
+ - (MTLFunctionOptions)options { return _options; }
+ - (MTLPatchType)patchType { return (MTLPatchType)(_tess & 3); }
+-- (NSInteger)patchControlPointCount { return _tess >> 2; }
++- (NSInteger)patchControlPointCount {
++    const int count = _tess >> 2;
++    return count == 63 ? -1 : count;
++}
+ - (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
+ - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+ - (NSData *)_pluginReturnDataLocked {
+@@ -31054,6 +31058,7 @@
+                 if (!bind(x1e_patch::topology, nm_v2_as_buffer(_pipeline->_patchTable), 0) ||
+                     !bind(x1e_patch::factors, nm_v2_as_buffer(_patchFactors), _patchOffset) ||
+                     (_patchIndices && !bind(x1e_patch::indices, _patchIndices, _patchIndexOffset)) ||
++                    (_pointIndices && !bind(x1e_patch::controlIndices, _pointIndices, _pointOffset)) ||
+                     !nm_v2_cb_data_arena_slice_fast(_cmdBuf, &_patchDraw, sizeof(_patchDraw), 64, &data, &offset) ||
+                     !data || nm_a740_pack_buffer_descriptor(data->_res.gpu_va + offset, sizeof(_patchDraw),
+                                                             slotPtr(x1e_patch::parameters)) != NM_EMIT_OK) {
+@@ -31062,6 +31067,8 @@
+                 }
+                 if (!_patchIndices)
+                     memset(slotPtr(x1e_patch::indices), 0, NM_A740_BINDLESS_DESC_BYTES);
++                if (!_pointIndices)
++                    memset(slotPtr(x1e_patch::controlIndices), 0, NM_A740_BINDLESS_DESC_BYTES);
+                 pushRef(data->_res, 0);
+             }
+             auto processTexSlot = [&](uint32_t t) -> BOOL {
+@@ -32209,6 +32216,7 @@
+     _pipeline = nil;
+     _patchFactors = nil;
+     _patchIndices = nil;
++    _pointIndices = nil;
+     _drawingPatches = NO;
+     _patchScale = 1.0f;
+     _patchOffset = _patchInstanceStride = 0;
+@@ -32294,10 +32302,26 @@
+ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+          instanceCount:(NSUInteger)instanceCount
+           baseInstance:(NSUInteger)baseInstance {
++    [self _drawPatches:numberOfPatchControlPoints patchStart:patchStart patchCount:patchCount
++      patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset
++      controlPointIndexBuffer:nil controlPointIndexBufferOffset:0
++      instanceCount:instanceCount baseInstance:baseInstance];
++}
++- (void)_drawPatches:(NSUInteger)numberOfPatchControlPoints
++              patchStart:(NSUInteger)patchStart
++              patchCount:(NSUInteger)patchCount
++        patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
++  patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
++ controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
++controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
++           instanceCount:(NSUInteger)instanceCount
++            baseInstance:(NSUInteger)baseInstance {
+     if (!patchCount || !instanceCount) return;
+     NMV2Buffer *indices = nm_v2_as_buffer(patchIndexBuffer);
+     if (_ended || !_slots || !_pipeline || !_pipeline->_patchLimit || !nm_v2_as_buffer(_patchFactors) ||
+-        numberOfPatchControlPoints != _pipeline->_vertexFunction.patchControlPointCount ||
++        numberOfPatchControlPoints == 0 || numberOfPatchControlPoints > UINT32_MAX ||
++        (_pipeline->_vertexFunction.patchControlPointCount >= 0 &&
++         numberOfPatchControlPoints != (NSUInteger)_pipeline->_vertexFunction.patchControlPointCount) ||
+         _patchOffset > _patchFactors.length || (_patchOffset & 3) ||
+         patchStart > UINT32_MAX || patchCount > UINT32_MAX - patchStart ||
+         baseInstance > UINT32_MAX || instanceCount > UINT32_MAX - baseInstance ||
+@@ -32306,6 +32330,16 @@
+             patchIndexBufferOffset > indices->_length ||
+             patchStart + patchCount > (indices->_length - patchIndexBufferOffset) / 4))) {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid patch layout or index range"];
++        return;
++    }
++    NMV2Buffer *points = nm_v2_as_buffer(controlPointIndexBuffer);
++    const uint32_t width = _pipeline->_pointIndexBytes;
++    if ((width == 0 && controlPointIndexBuffer) ||
++        (width && (!points || controlPointIndexBufferOffset % width ||
++            controlPointIndexBufferOffset >= points->_length ||
++            (!indices && (patchStart + patchCount) * numberOfPatchControlPoints >
++                (points->_length - controlPointIndexBufferOffset) / width)))) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid patch control point index buffer"];
+         return;
+     }
+     const uint32_t bytes = _pipeline->_vertexFunction.patchType == MTLPatchTypeQuad ? 12 : 8;
+@@ -32324,8 +32358,11 @@
+         return;
+     }
+     _patchDraw = {(uint32_t)patchStart, limit, stride, _pipeline->_patchMode, inst,
+-                  (uint32_t)(indices != nil), _pipeline->_patchScaleEnabled ? _patchScale : 1.f, (uint32_t)_pipeline->_patchClockwise};
++                  (uint32_t)(indices != nil), _pipeline->_patchScaleEnabled ? _patchScale : 1.f,
++                  (uint32_t)_pipeline->_patchClockwise, (uint32_t)numberOfPatchControlPoints};
+     _patchIndices = indices;
++    _pointIndices = points;
++    _pointOffset = controlPointIndexBufferOffset;
+     _patchIndexOffset = patchIndexBufferOffset;
+     _drawingPatches = YES;
+     _vsBindlessDirty = YES;
+@@ -32333,6 +32370,7 @@
+            instanceCount:instanceCount baseInstance:baseInstance];
+     _drawingPatches = NO;
+     _patchIndices = nil;
++    _pointIndices = nil;
+ }
+ - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+       patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+@@ -32352,10 +32390,10 @@
+ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+                 instanceCount:(NSUInteger)instanceCount
+                  baseInstance:(NSUInteger)baseInstance {
+-    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
+-    (void)patchIndexBufferOffset; (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset;
+-    (void)instanceCount; (void)baseInstance;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawIndexedPatches) is unsupported"];
++    [self _drawPatches:numberOfPatchControlPoints patchStart:patchStart patchCount:patchCount
++      patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset
++      controlPointIndexBuffer:controlPointIndexBuffer controlPointIndexBufferOffset:controlPointIndexBufferOffset
++      instanceCount:instanceCount baseInstance:baseInstance];
+ }
+ - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+              patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+@@ -38325,6 +38363,44 @@
+                                                  error:error];
+ }
+
++// MTLVertexFormat and MTLAttributeFormat share the stage input encoding.
++static void nm_stage_format(NSUInteger f, x1e_stage::Kind &kind, uint32_t &bits, uint32_t &lanes) {
++    using Kind = x1e_stage::Kind;
++    if (f >= MTLAttributeFormatUChar2 && f <= MTLAttributeFormatShort4Normalized) {
++        // Four groups of 2/3/4 channels per width: unsigned, signed,
++        // unsigned normalized, signed normalized.
++        const uint32_t n = f - MTLAttributeFormatUChar2;
++        bits = n < 12 ? 8 : 16;
++        lanes = 2 + n % 3;
++        kind = static_cast<Kind>((n / 3) % 4);
++    } else if (f >= MTLAttributeFormatUChar && f <= MTLAttributeFormatShortNormalized) {
++        bits = f < MTLAttributeFormatUShort ? 8 : 16;
++        lanes = 1;
++        kind = static_cast<Kind>((f - MTLAttributeFormatUChar) % 4);
++    } else if (f == MTLAttributeFormatHalf ||
++               (f >= MTLAttributeFormatHalf2 && f <= MTLAttributeFormatHalf4)) {
++        bits = 16;
++        lanes = f == MTLAttributeFormatHalf ? 1 : 2 + (f - MTLAttributeFormatHalf2);
++    } else if (f >= MTLAttributeFormatFloat && f <= MTLAttributeFormatUInt4) {
++        bits = 32;
++        lanes = 1 + (f - MTLAttributeFormatFloat) % 4;
++        if (f >= MTLAttributeFormatInt) kind = f < MTLAttributeFormatUInt ? Kind::Int : Kind::UInt;
++    }
++    if (f == MTLAttributeFormatUChar4Normalized_BGRA) {
++        kind = Kind::BGRA;
++        bits = 8;
++        lanes = 4;
++    } else if (f == MTLAttributeFormatInt1010102Normalized || f == MTLAttributeFormatUInt1010102Normalized) {
++        kind = f == MTLAttributeFormatInt1010102Normalized ? Kind::S1010102 : Kind::U1010102;
++        bits = 32;
++        lanes = 4;
++    } else if (f == MTLAttributeFormatFloatRG11B10 || f == MTLAttributeFormatFloatRGB9E5) {
++        kind = f == MTLAttributeFormatFloatRG11B10 ? Kind::RG11B10 : Kind::RGB9E5;
++        bits = 32;
++        lanes = 3;
++    }
++}
++
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                                              options:(MTLPipelineOption)options
+                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
+@@ -38347,39 +38423,7 @@
+             const NSUInteger f = attr.format;
+             Kind kind = Kind::Float;
+             uint32_t bits = 0, lanes = 0;
+-            if (f >= MTLAttributeFormatUChar2 && f <= MTLAttributeFormatShort4Normalized) {
+-                // Four groups of 2/3/4 channels per width: unsigned, signed,
+-                // unsigned normalized, signed normalized.
+-                const uint32_t n = f - MTLAttributeFormatUChar2;
+-                bits = n < 12 ? 8 : 16;
+-                lanes = 2 + n % 3;
+-                kind = static_cast<Kind>((n / 3) % 4);
+-            } else if (f >= MTLAttributeFormatUChar && f <= MTLAttributeFormatShortNormalized) {
+-                bits = f < MTLAttributeFormatUShort ? 8 : 16;
+-                lanes = 1;
+-                kind = static_cast<Kind>((f - MTLAttributeFormatUChar) % 4);
+-            } else if (f == MTLAttributeFormatHalf ||
+-                       (f >= MTLAttributeFormatHalf2 && f <= MTLAttributeFormatHalf4)) {
+-                bits = 16;
+-                lanes = f == MTLAttributeFormatHalf ? 1 : 2 + (f - MTLAttributeFormatHalf2);
+-            } else if (f >= MTLAttributeFormatFloat && f <= MTLAttributeFormatUInt4) {
+-                bits = 32;
+-                lanes = 1 + (f - MTLAttributeFormatFloat) % 4;
+-                if (f >= MTLAttributeFormatInt) kind = f < MTLAttributeFormatUInt ? Kind::Int : Kind::UInt;
+-            }
+-            if (f == MTLAttributeFormatUChar4Normalized_BGRA) {
+-                kind = Kind::BGRA;
+-                bits = 8;
+-                lanes = 4;
+-            } else if (f == MTLAttributeFormatInt1010102Normalized || f == MTLAttributeFormatUInt1010102Normalized) {
+-                kind = f == MTLAttributeFormatInt1010102Normalized ? Kind::S1010102 : Kind::U1010102;
+-                bits = 32;
+-                lanes = 4;
+-            } else if (f == MTLAttributeFormatFloatRG11B10 || f == MTLAttributeFormatFloatRGB9E5) {
+-                kind = f == MTLAttributeFormatFloatRG11B10 ? Kind::RG11B10 : Kind::RGB9E5;
+-                bits = 32;
+-                lanes = 3;
+-            }
++            nm_stage_format(f, kind, bits, lanes);
+             const auto step = b.stepFunction;
+             const bool constant = step == MTLStepFunctionConstant;
+             const bool indexed = step == MTLStepFunctionThreadPositionInGridXIndexed ||
+@@ -38504,7 +38548,34 @@
+         return has;
+     };
+     const BOOL vsHasAirSource = fnHasAirSource(vsFn);
+-    if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
++    x1e_stage::Layout patchLayout{};
++    if (vsFn.patchType != MTLPatchTypeNone && descriptor.vertexDescriptor) {
++        auto desc = descriptor.vertexDescriptor;
++        patchLayout.patchPoints = (uint32_t)vsFn.patchControlPointCount;
++        patchLayout.pointIndexBits = descriptor.tessellationControlPointIndexType * 16;
++        for (NSUInteger i = 0; i < 31; ++i) {
++            auto a = desc.attributes[i];
++            if (a.format == MTLVertexFormatInvalid) continue;
++            auto b = a.bufferIndex < 31 ? desc.layouts[a.bufferIndex] : nil;
++            x1e_stage::Kind kind = x1e_stage::Kind::Float;
++            uint32_t bits = 0, lanes = 0;
++            nm_stage_format(a.format, kind, bits, lanes);
++            if (!bits || !b || !b.stride || b.stride > UINT32_MAX || a.offset > UINT32_MAX ||
++                (b.stride | a.offset) % (bits / 8) || b.stepRate != 1 ||
++                (b.stepFunction != MTLVertexStepFunctionPerPatch &&
++                 b.stepFunction != MTLVertexStepFunctionPerPatchControlPoint)) {
++                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported patch vertex layout");
++                return nil;
++            }
++            patchLayout.attr[i] = {(uint32_t)a.bufferIndex, (uint32_t)b.stride, (uint32_t)a.offset, bits,
++                                   lanes, (uint32_t)b.stepFunction, 1, 0, kind};
++            patchLayout.mask |= 1u << i;
++        }
++    }
++    if ((patchLayout.mask || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
++        // Only specialize the post-tessellation function. A second PSO can
++        // use the same function with a different stride or index width.
++        x1e_stage::Scope scope(patchLayout.mask ? &patchLayout : nullptr);
+         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+         if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+             nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
+@@ -38576,7 +38647,7 @@
+     NmV2VertexAttrDesc parsedAttrs[kNMV2MaxVertexAttrs]{};
+     uint32_t attrCount = 0;
+
+-    MTLVertexDescriptor *vdesc = descriptor.vertexDescriptor;
++    MTLVertexDescriptor *vdesc = patchLayout.mask ? nil : descriptor.vertexDescriptor;
+     if (vdesc) {
+         int32_t slotToBinding[kNMV2MaxComputeBufferSlots];
+         for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) slotToBinding[i] = -1;
+@@ -38813,7 +38884,7 @@
+                 (mode == MTLTessellationPartitionModePow2 && (maxFactor & (maxFactor - 1))) ||
+                 (mode >= MTLTessellationPartitionModeFractionalOdd && maxFactor % 2) ||
+                 descriptor.tessellationFactorStepFunction > MTLTessellationFactorStepFunctionPerPatchAndPerInstance ||
+-                descriptor.tessellationControlPointIndexType != MTLTessellationControlPointIndexTypeNone) {
++                descriptor.tessellationControlPointIndexType > MTLTessellationControlPointIndexTypeUInt32) {
+                 if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported patch pipeline layout");
+                 return nil;
+             }
+@@ -38823,6 +38894,9 @@
+                 (uint32_t)descriptor.tessellationOutputWindingOrder, (uint32_t)descriptor.tessellationFactorScaleEnabled,
+             };
+             CC_SHA256_Update(&ctx, patchKey, sizeof(patchKey));
++            if (patchLayout.mask) CC_SHA256_Update(&ctx, &patchLayout, sizeof(patchLayout));
++            const uint32_t indexType = descriptor.tessellationControlPointIndexType;
++            CC_SHA256_Update(&ctx, &indexType, sizeof(indexType));
+         }
+         // Only hashed when set, so the layout hash (and every cached pipeline key) of static layouts is unchanged.
+         if (bindingDynamicStrideMask != 0u) {
+@@ -39231,6 +39305,7 @@
+     pso->_vertexFunction = vsFn;
+     if (vsFn.patchType != MTLPatchTypeNone) {
+         pso->_patchMode = descriptor.tessellationPartitionMode;
++        pso->_pointIndexBytes = 2 * descriptor.tessellationControlPointIndexType;
+         pso->_patchScaleEnabled = descriptor.tessellationFactorScaleEnabled;
+         pso->_patchClockwise = descriptor.tessellationOutputWindingOrder == MTLWindingClockwise;
+         pso->_patchLimit = descriptor.maxTessellationFactor;

@@ -46,7 +46,22 @@ struct Case {
     unsigned flags = 0;
     MTLTessellationFactorStepFunction step = MTLTessellationFactorStepFunctionPerPatch;
 };
-enum { Remap = 1, Strided = 2, Scale = 4, Top = 8, Multi = 16, CW = 32, Cull = 64, Blank = 128, Large = 256 };
+enum {
+    Remap = 1,
+    Strided = 2,
+    Scale = 4,
+    Top = 8,
+    Multi = 16,
+    CW = 32,
+    Cull = 64,
+    Blank = 128,
+    Large = 256,
+    Points = 512,
+    Index16 = 1024,
+    Index32 = 2048,
+    Single = 4096,
+    Dynamic = 8192
+};
 static id<MTLLibrary> patchLib(bool quad, bool top) {
     auto code =
         [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -65,6 +80,73 @@ static id<MTLLibrary> patchLib(bool quad, bool top) {
                                        : @"",
                                    top ? @"+a+b[0]+c" : @""];
     return library(code);
+}
+static id<MTLLibrary> pointLib(bool quad, bool single, bool dynamic) {
+    NSString *src = [NSString
+        stringWithFormat:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "struct V{float4 pos [[position]]; float4 col;};"
+             "struct A{ float2 x [[attribute(0)]]; %@ };"
+             "struct B{ float z [[attribute(1)]]; patch_control_point<A> cp; };"
+             "[[patch(%@)]] vertex V patchVS(B a [[stage_in]],uint pid [[patch_id]],uint iid [[instance_id]],"
+             "uint base [[base_instance]], %@ pos [[position_in_patch]]){"
+             "float2 uv=pos.xy;float2 xy=uv*1.8125-0.90625;"
+             "if(base)xy=xy*0.5+float2((pid&1)?0.5:-0.5,(iid&1)?0.5:-0.5);"
+             "float2 color=a.cp[0].x*uv.x+a.cp[1].x*uv.y+a.cp[2].x*(1-uv.x)*(1-uv.y);"
+             "return V{float4(xy,0.5,1),float4(color*0.5,%@,a.z)};}"
+             "fragment float4 shade(V v [[stage_in]]){return v.col;}",
+            single ? @"" : @"float4 y [[attribute(3)]];",
+            dynamic ? (quad ? @"quad" : @"triangle") : (quad ? @"quad,4" : @"triangle,3"),
+            quad ? @"float2" : @"float3",
+            single ? @"a.cp[pid%3].x.y"
+            : quad ? @"a.cp[(pid+iid+3)%4].y.z"
+                   : @"a.cp[(pid+iid)%3].y.x"];
+    return library(src);
+}
+static void pointLayout(MTLRenderPipelineDescriptor *d, unsigned flags) {
+    auto v = [MTLVertexDescriptor vertexDescriptor];
+    v.attributes[0].format = MTLVertexFormatFloat2;
+    v.attributes[0].bufferIndex = 5;
+    v.attributes[0].offset = 4;
+    if (!(flags & Single)) {
+        v.attributes[3].format = MTLVertexFormatUChar4Normalized;
+        v.attributes[3].bufferIndex = 5;
+        v.attributes[3].offset = 12;
+    }
+    v.layouts[5].stride = 16;
+    v.layouts[5].stepFunction = MTLVertexStepFunctionPerPatchControlPoint;
+    v.attributes[1].format = MTLVertexFormatFloat;
+    v.attributes[1].bufferIndex = 30;
+    v.layouts[30].stride = 4;
+    v.layouts[30].stepFunction = MTLVertexStepFunctionPerPatch;
+    d.vertexDescriptor = v;
+    if (flags & Index16)
+        d.tessellationControlPointIndexType = MTLTessellationControlPointIndexTypeUInt16;
+    if (flags & Index32)
+        d.tessellationControlPointIndexType = MTLTessellationControlPointIndexTypeUInt32;
+}
+static id<MTLBuffer> bindPoints(id<MTLRenderCommandEncoder> e, unsigned flags) {
+    struct Point {
+        float padding, x, y;
+        uint8_t color[4];
+    };
+    Point pts[32] = {};
+    float perPatch[8];
+    uint16_t small[36] = {};
+    uint32_t large[34] = {};
+    for (int i = 0; i < 32; i++) {
+        pts[i] = {0, (i + 1) / 32.f, ((i * 7) % 32 + 1) / 32.f, {uint8_t(i * 11), 0, uint8_t(i * 17), 255}};
+        small[i + 4] = large[i + 2] = (i * 5 + 7) % 32;
+    }
+    for (int i = 0; i < 8; i++)
+        perPatch[i] = (i + 1) / 8.f;
+    [e setVertexBytes:pts length:sizeof(pts) atIndex:5];
+    [e setVertexBytes:perPatch length:sizeof(perPatch) atIndex:30];
+    if (flags & Index16)
+        return [dev newBufferWithBytes:small length:sizeof(small) options:MTLResourceStorageModeShared];
+    if (flags & Index32)
+        return [dev newBufferWithBytes:large length:sizeof(large) options:MTLResourceStorageModeShared];
+    return nil;
 }
 static bool compare(const Case &t, const Image &im) {
     unsigned lit = 0, bad = 0, worst = 0, sum = 0;
@@ -93,9 +175,14 @@ static bool compare(const Case &t, const Image &im) {
     return !bad && ((t.flags & Blank) ? lit == 0 : lit > 1200);
 }
 static void render(const Case &t) {
-    auto lib = patchLib(t.quad, t.flags & Top);
+    auto lib =
+        t.flags & Points ? pointLib(t.quad, t.flags & Single, t.flags & Dynamic) : patchLib(t.quad, t.flags & Top);
     auto d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"patchVS"];
+    if ((t.flags & Dynamic) && d.vertexFunction.patchControlPointCount != -1) {
+        fprintf(stderr, "%s expected an unspecified control point count\n", t.name);
+        failures++;
+    }
     d.fragmentFunction = [lib newFunctionWithName:@"shade"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     d.maxTessellationFactor = t.flags & Large ? 64 : 8;
@@ -104,6 +191,8 @@ static void render(const Case &t) {
     d.tessellationFactorFormat = MTLTessellationFactorFormatHalf;
     d.tessellationOutputWindingOrder = t.flags & CW ? MTLWindingClockwise : MTLWindingCounterClockwise;
     d.tessellationFactorScaleEnabled = !!(t.flags & Scale);
+    if (t.flags & Points)
+        pointLayout(d, t.flags);
     NSError *err = nil;
     auto p = d.vertexFunction ? [dev newRenderPipelineStateWithDescriptor:d error:&err] : nil;
     if (!p) {
@@ -154,13 +243,26 @@ static void render(const Case &t) {
             [e setVertexBytes:&a length:4 atIndex:i];
         }
     bool multi = t.flags & Multi, remap = t.flags & Remap;
-    [e drawPatches:t.quad ? 4 : 3
-                    patchStart:multi ? 1 : 0
-                    patchCount:multi ? 2 : 1
-              patchIndexBuffer:remap ? idx : nil
-        patchIndexBufferOffset:remap ? 4 : 0
-                 instanceCount:multi ? 2 : 1
-                  baseInstance:multi ? 2 : 0];
+    id<MTLBuffer> cpIndex = t.flags & Points ? bindPoints(e, t.flags) : nil;
+    unsigned count = (t.flags & Dynamic) ? 5 : (t.quad ? 4 : 3);
+    if (cpIndex)
+        [e drawIndexedPatches:count
+                               patchStart:multi ? 1 : 0
+                               patchCount:multi ? 2 : 1
+                         patchIndexBuffer:remap ? idx : nil
+                   patchIndexBufferOffset:remap ? 4 : 0
+                  controlPointIndexBuffer:cpIndex
+            controlPointIndexBufferOffset:8
+                            instanceCount:multi ? 2 : 1
+                             baseInstance:multi ? 2 : 0];
+    else
+        [e drawPatches:count
+                        patchStart:multi ? 1 : 0
+                        patchCount:multi ? 2 : 1
+                  patchIndexBuffer:remap ? idx : nil
+            patchIndexBufferOffset:remap ? 4 : 0
+                     instanceCount:multi ? 2 : 1
+                      baseInstance:multi ? 2 : 0];
     [e endEncoding];
     Image im = {};
     bool ok = done(cb);
@@ -250,7 +352,18 @@ int main(int argc, char **argv) {
             {"tri-near", 0, O, {1.03125, 1.5, 3.0625, 1}, Cull},
             {"quad-near", 1, O, {1.03125, 1.5, 2, 2.0625, 3.0625, 1}, Cull},
             {"tri-cull64", 0, I, {3, 23.5, 17, 1}, Large | Cull},
-            {"quad-cull64", 1, I, {1, 4, 16, 55, 24, 4}, Large | Cull}};
+            {"quad-cull64", 1, I, {1, 4, 16, 55, 24, 4}, Large | Cull},
+            {"tri-point", 0, I, {2, 3, 2, 4}, Points},
+            {"quad-point", 1, E, {2.5, 3, 7, 1, 4, 5}, Points},
+            {"tri-point-one", 0, I, {4, 4, 4, 4}, Points | Single},
+            {"tri-point16", 0, I, {4, 4, 4, 4}, Points | Index16},
+            {"quad-point32", 1, I, {4, 4, 4, 4, 4, 4}, Points | Index32},
+            {"tri-point-multi", 0, I, {0}, Points | Multi | Remap},
+            {"quad-point-multi", 1, O, {0}, Points | Multi | Remap},
+            {"tri-point-multi32", 0, P, {0}, Points | Multi | Remap | Index32},
+            {"quad-point-multi16", 1, I, {0}, Points | Multi | Remap | Index16},
+            {"tri-point-dynamic", 0, I, {0}, Points | Dynamic | Multi},
+            {"quad-point-dynamic", 1, I, {0}, Points | Dynamic | Index16 | Multi | Remap}};
         for (auto &t : cases)
             @autoreleasepool {
                 render(t);

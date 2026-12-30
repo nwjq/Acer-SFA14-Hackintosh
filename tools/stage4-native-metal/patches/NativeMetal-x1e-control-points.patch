@@ -1,0 +1,296 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -295,6 +295,8 @@
+     uint32_t struct_type_info_md_id = 0;
+     uint32_t array_type_info_md_id = 0;
+     std::vector<AirArgBufField> argbuf_fields;
++    // Attribute locations in the order returned by MTL_CONTROL_POINT_FN.
++    std::vector<uint32_t> control_point_attributes;
+ };
+
+ enum class AirOutputKind : uint8_t {
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp b/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp
+@@ -5,12 +5,12 @@
+ namespace x1e_patch {
+ // The graphics set ends at framebuffer fetch (199), and argument buffers
+ // start at 256. Keep internal resources out of Metal buffer slots 0..30.
+-enum : uint32_t { topology = 200, parameters, factors, indices, lastSlot = indices };
++enum : uint32_t { topology = 200, parameters, factors, indices, controlIndices, lastSlot = controlIndices };
+ struct Draw {
+     uint32_t start, limit, stride, mode;
+     uint32_t instanceStride, indexed;
+     float scale;
+-    uint32_t clockwise;
++    uint32_t clockwise, controlPoints;
+ };
+-static_assert(sizeof(Draw) == 32);
++static_assert(sizeof(Draw) == 36);
+ } // namespace x1e_patch
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -2,7 +2,7 @@
+ #pragma once
+ #include <cstdint>
+
+-// Stage-in attributes belong to the compute pipeline, not to MTLFunction.
++// Stage-in attributes belong to the pipeline, not to MTLFunction.
+ // Keep the descriptor available only for the synchronous compiler invocation.
+ namespace x1e_stage {
+ enum class Kind : uint32_t { UInt, Int, UNorm, SNorm, Float, BGRA, U1010102, S1010102, RG11B10, RGB9E5 };
+@@ -22,6 +22,7 @@
+ struct Layout {
+     Attribute attr[31];
+     uint32_t mask, indexSlot;
++    uint32_t patchPoints, pointIndexBits;
+ };
+ inline const Layout *&current() {
+     static thread_local const Layout *layout = nullptr;
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -173,7 +173,20 @@
+             arg.kind = AirArgKind::Texture;
+         } else if (key == "air.sampler") {
+             arg.kind = AirArgKind::Sampler;
+-        } else if (key == "air.patch_id" || key == "air.position_in_patch" ||
++        } else if (key == "air.patch_control_point_input") {
++            arg.kind = AirArgKind::VertexInput;
++            arg.stage_io_tag = key;
++            // The function reference may precede the attribute descriptors.
++            // Keep the source declaration order, including nonconsecutive slots.
++            for (; i < node.operands.size(); ++i) {
++                const auto *child = get_md(mod, node.operands[i]);
++                if (!child || child->kind != MdKind::Node || child->operands.size() < 2) continue;
++                std::string tag;
++                if (md_is_string(mod, child->operands[0], tag) && tag == "air.location_index" &&
++                    md_is_uint(mod, child->operands[1], v) && v < 31)
++                    arg.control_point_attributes.push_back(static_cast<uint32_t>(v));
++            }
++        } else if (key == "air.patch_input" || key == "air.patch_id" || key == "air.position_in_patch" ||
+                    key == "air.stage_in_grid_origin" || key == "air.stage_in_grid_size") {
+             arg.kind = AirArgKind::VertexInput;
+             arg.stage_io_tag = key;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1619,20 +1619,29 @@
+         return nir_iadd(&b_, coord, nir_channel(&b_, stage_region(false), a.axis));
+     }
+
+-    bool lower_stage_input(const AirArgMeta &arg, uint32_t loc, uint32_t nc, uint32_t bs, bool fp, AirVal &av) {
++    bool lower_stage_input(const AirArgMeta &arg, uint32_t loc, uint32_t nc, uint32_t bs, bool fp, AirVal &av,
++                           nir_def *patchElement = nullptr) {
+         const auto *layout = x1e_stage::current();
+         if (!layout)
+-            return fail(NM_AIR_ERR_MISSING_STAGE_INPUT, "compute attribute requires a stage input descriptor");
++            return fail(NM_AIR_ERR_MISSING_STAGE_INPUT, "attribute requires a stage input descriptor");
+         if (loc >= 31 || !(layout->mask & (1u << loc)))
+-            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "missing compute attribute");
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "missing stage attribute");
+         const auto &a = layout->attr[loc];
+         using Kind = x1e_stage::Kind;
+         const bool integer = a.kind == Kind::Int || a.kind == Kind::UInt;
+         if ((bs != 16 && bs != 32 && (fp || bs != 8)) || !nc || nc > 4 || (!fp && !integer))
+-            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "unsupported compute attribute conversion");
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "unsupported stage attribute conversion");
+         if (!opts_.bindless)
+-            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "compute stage input requires bindless addressing");
+-        nir_def *elem = stage_element(*layout, a);
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "stage input requires bindless addressing");
++        nir_def *elem;
++        if (patchElement) {
++            const bool control = arg.stage_io_tag == "air.patch_control_point_input";
++            if (!layout->patchPoints || a.axis != (control ? 4u : 3u))
++                return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "patch input step function mismatch");
++            elem = patchElement;
++        } else {
++            elem = stage_element(*layout, a);
++        }
+         nir_def *off = nir_iadd_imm(&b_, nir_imul_imm(&b_, elem, a.stride), a.offset);
+         const bool packed = a.kind == Kind::S1010102 || a.kind == Kind::U1010102 ||
+                             a.kind == Kind::RG11B10 || a.kind == Kind::RGB9E5;
+@@ -1688,25 +1697,25 @@
+         return true;
+     }
+
+-    // Expand the Mesa templates in the vertex shader. Factors, patch
+-    // indices and earlier GPU writes stay on the device.
+-    bool lower_patch_argument(const AirArgMeta &arg, uint32_t tid, AirVal &av) {
+-        if (!opts_.bindless || entry_.stage != AirStage::Vertex)
+-            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "patch built-in outside a bindless vertex function");
+-        auto read = [&](uint32_t slot, nir_def *offset, unsigned lanes, unsigned bits) {
+-            AirArgMeta internal{};
+-            internal.location_index = UINT32_MAX;
+-            internal.arg_name = "__nm_patch";
+-            internal.access = NM_AIR_ACCESS_READ;
+-            internal.address_space = 1;
+-            record_binding(NM_AIR_BIND_BUFFER_DEVICE, internal, slot);
+-            struct _nir_load_ssbo_indices idx{};
+-            idx.access = ACCESS_NON_WRITEABLE;
+-            idx.align_mul = bits / 8;
+-            return _nir_build_load_ssbo(&b_, lanes, bits, make_bindless_handle(0, slot), offset, idx);
+-        };
+-        nir_def *params = read(x1e_patch::parameters, nir_imm_int(&b_, 0), 4, 32);
+-        nir_def *step = read(x1e_patch::parameters, nir_imm_int(&b_, 16), 4, 32);
++    nir_def *patch_read(uint32_t slot, nir_def *offset, unsigned lanes, unsigned bits) {
++        AirArgMeta internal{};
++        internal.location_index = UINT32_MAX;
++        internal.arg_name = "__nm_patch";
++        internal.access = NM_AIR_ACCESS_READ;
++        internal.address_space = 1;
++        record_binding(NM_AIR_BIND_BUFFER_DEVICE, internal, slot);
++        struct _nir_load_ssbo_indices idx{};
++        idx.access = ACCESS_NON_WRITEABLE;
++        idx.align_mul = bits / 8;
++        return _nir_build_load_ssbo(&b_, lanes, bits, make_bindless_handle(0, slot), offset, idx);
++    }
++
++    struct PatchState {
++        nir_def *pid, *step, *limit, *stride, *mode, *vid, *per, *local;
++    };
++    PatchState patch_state() {
++        nir_def *params = patch_read(x1e_patch::parameters, nir_imm_int(&b_, 0), 4, 32);
++        nir_def *step = patch_read(x1e_patch::parameters, nir_imm_int(&b_, 16), 4, 32);
+         nir_def *start = nir_channel(&b_, params, 0);
+         nir_def *limit = nir_channel(&b_, params, 1);
+         nir_def *stride = nir_channel(&b_, params, 2);
+@@ -1715,15 +1724,67 @@
+         nir_def *per = nir_imul_imm(&b_, nir_imul(&b_, limit, limit), 6);
+         nir_def *local = nir_udiv(&b_, vid, per);
+         nir_def *pid = nir_iadd(&b_, start, local);
++        return {pid, step, limit, stride, mode, vid, per, local};
++    }
++    nir_def *patch_index(const PatchState &p) {
++        // Patch indices remap control point and patch data, never tessellation factors.
++        nir_def *indexed = nir_ine_imm(&b_, nir_channel(&b_, p.step, 1), 0);
++        nir_if *gate = nir_push_if(&b_, indexed);
++        nir_def *mapped = patch_read(x1e_patch::indices, nir_imul_imm(&b_, p.pid, 4), 1, 32);
++        nir_pop_if(&b_, gate);
++        return nir_if_phi(&b_, mapped, p.pid);
++    }
++
++    bool lower_control_point(const std::vector<AirVal> &args, uint32_t tid, AirVal &out) {
++        const auto *layout = x1e_stage::current();
++        if (!layout || !layout->patchPoints || args.size() != 2 || !args[0].ssa || tid >= cur_mod_->types.size())
++            return fail(NM_AIR_ERR_MISSING_STAGE_INPUT, "missing patch control point layout");
++        const auto &ret = cur_mod_->types[tid];
++        const AirArgMeta *points = nullptr;
++        for (const auto &a : entry_.inputs) {
++            if (a.stage_io_tag != "air.patch_control_point_input") continue;
++            if (points) return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "ambiguous control point inputs");
++            points = &a;
++        }
++        if (!points || ret.fields.empty() || ret.fields.size() != points->control_point_attributes.size())
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "control point return type and attributes differ");
++        nir_def *pid = patch_index(patch_state());
++        // [[patch(triangle)]] can get its control point count at draw time.
++        nir_def *count = layout->patchPoints == UINT32_MAX
++            ? patch_read(x1e_patch::parameters, nir_imm_int(&b_, offsetof(x1e_patch::Draw, controlPoints)), 1, 32)
++            : nir_imm_int(&b_, layout->patchPoints);
++        nir_def *element = nir_iadd(&b_, nir_imul(&b_, pid, count), nir_u2u32(&b_, args[0].ssa));
++        if (uint32_t bits = layout->pointIndexBits) {
++            nir_def *off = nir_imul_imm(&b_, element, bits / 8);
++            element = nir_u2u32(&b_, patch_read(x1e_patch::controlIndices, off, 1, bits));
++        }
++        out.type_id = tid;
++        out.is_agg = true;
++        out.agg.resize(ret.fields.size());
++        for (size_t i = 0; i < ret.fields.size(); ++i) {
++            auto &field = out.agg[i];
++            field.type_id = ret.fields[i];
++            uint32_t nc = 1, bs = 32;
++            bool fp = false;
++            if (!get_vec_info(field.type_id, nc, bs, fp))
++                return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "unsupported control point field");
++            if (!lower_stage_input(*points, points->control_point_attributes[i], nc, bs, fp, field, element))
++                return false;
++        }
++        return true;
++    }
++
++    // Expand the Mesa templates in the vertex shader. Factors, patch
++    // indices and earlier GPU writes stay on the device.
++    bool lower_patch_argument(const AirArgMeta &arg, uint32_t tid, AirVal &av) {
++        if (!opts_.bindless || entry_.stage != AirStage::Vertex)
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "patch built-in outside a bindless vertex function");
++        const auto state = patch_state();
+         if (arg.stage_io_tag == "air.patch_id") {
+-            // Patch indices remap control point and patch data, never tessellation factors.
+-            nir_def *indexed = nir_ine_imm(&b_, nir_channel(&b_, step, 1), 0);
+-            nir_if *gate = nir_push_if(&b_, indexed);
+-            nir_def *mapped = read(x1e_patch::indices, nir_imul_imm(&b_, pid, 4), 1, 32);
+-            nir_pop_if(&b_, gate);
+-            av.ssa = cast_sysval_to_type(nir_if_phi(&b_, mapped, pid), tid);
+-            return true;
+-        }
++            av.ssa = cast_sysval_to_type(patch_index(state), tid);
++            return true;
++        }
++        const auto &[pid, step, limit, stride, mode, vid, per, local] = state;
+         uint32_t nc = 1, bs = 32;
+         bool fp = false;
+         get_vec_info(tid, nc, bs, fp);
+@@ -1732,7 +1793,7 @@
+         nir_def *instOff = nir_imul(&b_, nir_load_instance_id(&b_), nir_channel(&b_, step, 0));
+         nir_def *offset = nir_iadd(&b_, nir_imul(&b_, pid, stride), instOff);
+         nir_def *scale = nir_channel(&b_, step, 2);
+-        nir_def *edges = nir_fmul(&b_, nir_f2f32(&b_, read(x1e_patch::factors, offset, 4, 16)), scale);
++        nir_def *edges = nir_fmul(&b_, nir_f2f32(&b_, patch_read(x1e_patch::factors, offset, 4, 16)), scale);
+         const bool quad = nc == 2;
+         const unsigned count = quad ? 4 : 3;
+         auto c = [&](int n) { return nir_imm_int(&b_, n); };
+@@ -1743,7 +1804,7 @@
+         auto channel = [&](nir_def *v, unsigned i) { return nir_channel(&b_, v, i); };
+         auto mirror = [&](nir_def *v) { return nir_fsub(&b_, f(1), v); };
+         auto lookup = [&](nir_def *word, unsigned lanes) {
+-            return read(x1e_patch::topology, nir_imul_imm(&b_, word, 4), lanes, 32);
++            return patch_read(x1e_patch::topology, nir_imul_imm(&b_, word, 4), lanes, 32);
+         };
+         nir_def *odd = nir_ieq_imm(&b_, mode, 2);
+         nir_def *even = nir_ieq_imm(&b_, mode, 3);
+@@ -1765,7 +1826,7 @@
+             return {n, pick(frac, nir_fsub(&b_, nir_u2f32(&b_, n), factor), f(0))};
+         };
+         nir_def *inside =
+-            quad ? nir_fmul(&b_, nir_f2f32(&b_, read(x1e_patch::factors, add(offset, c(8)), 2, 16)), scale)
++            quad ? nir_fmul(&b_, nir_f2f32(&b_, patch_read(x1e_patch::factors, add(offset, c(8)), 2, 16)), scale)
+                  : nir_vec2(&b_, channel(edges, 3), channel(edges, 3));
+         Level edge = partition(edges), inner = partition(inside);
+         nir_def *enabled = nir_flt(&b_, f(0), channel(edges, 0));
+@@ -2445,6 +2506,11 @@
+                     av.ssa = cast_sysval_to_type(stage_region(arg.stage_io_tag == "air.stage_in_grid_size"), tid);
+                     break;
+                 }
++                if (arg.stage_io_tag == "air.patch_control_point_input") {
++                    // Opaque handle. MTL_CONTROL_POINT_FN performs the actual load.
++                    av.ssa = nir_imm_int(&b_, 0);
++                    return true;
++                }
+                 if (arg.stage_io_tag == "air.patch_id" || arg.stage_io_tag == "air.position_in_patch")
+                     return lower_patch_argument(arg, tid, av);
+                 uint32_t nc = 1, bs = 32;
+@@ -2452,6 +2518,8 @@
+                 get_vec_info(tid, nc, bs, fp);
+                 const uint32_t loc = arg.has_location_index ? arg.location_index : next_vert_attr;
+                 next_vert_attr = std::max(next_vert_attr, loc + 1);
++                if (arg.stage_io_tag == "air.patch_input")
++                    return lower_stage_input(arg, loc, nc, bs, fp, av, patch_index(patch_state()));
+                 if (entry_.stage == AirStage::Compute)
+                     return lower_stage_input(arg, loc, nc, bs, fp, av);
+                 // On Adreno A6XX/A7XX, VFD_DEST_CNTL_INSTR has no HALF_PRECISION bit — VFD always
+@@ -8383,6 +8451,11 @@
+                         AirVal sub_ret;
+                         if (!inline_call_target(*callee_mod, *callee, cargs, inst.type_id, sub_ret, nullptr)) return false;
+                         if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
++                        return true;
++                    }
++                    if (contains(callee->name, ".MTL_CONTROL_POINT_FN")) {
++                        if (!lower_control_point(cargs, inst.type_id, res)) return false;
++                        if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
+                         return true;
+                     }
+                     if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.")) {
