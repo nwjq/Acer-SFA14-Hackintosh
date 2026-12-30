@@ -1,0 +1,124 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2314,10 +2314,11 @@
+                                uint32_t &next_frag_var,
+                                uint32_t &next_vert_attr,
+                                AirVal &av) {
+-        // The implicit imageblock is an empty AIR struct. Its loads and stores
++        // An imageblock is passed as an opaque AIR struct. Its loads and stores
+         // carry the attachment index directly, without using the struct value.
+         if (arg.kind == AirArgKind::Unknown && entry_.stage == AirStage::Compute &&
+-            starts_with(arg.type_name, "imageblock<") && contains(arg.type_name, "layout_implicit>")) {
++            starts_with(arg.type_name, "imageblock<") &&
++            (contains(arg.type_name, "layout_implicit>") || contains(arg.type_name, "layout_explicit>"))) {
+             av.type_id = tid;
+             return true;
+         }
+@@ -6450,11 +6451,54 @@
+     // Kernel tiles run as compute groups on Adreno. The existing stage-region
+     // descriptor carries tile dimensions and the clipped render extent. Do
+     // not derive the tile size from the number of threads in a group.
++    uint32_t imageblock_slot_ = UINT32_MAX;
++
+     bool lower_tile(const std::string &name, const std::vector<AirVal> &args, AirVal &out) {
+         if (entry_.stage != AirStage::Compute || !opts_.bindless)
+             return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "imageblock requires a kernel tile pipeline");
+         if (name == "air.get_imageblock_width" || name == "air.get_imageblock_height") {
+             out.ssa = nir_u2u16(&b_, stage_words(name == "air.get_imageblock_width" ? 0 : 4, 1));
++            return true;
++        }
++        if (name == "air.imageblock_data") {
++            uint64_t sample = 0, layer = 0;
++            if (args.size() != 3 || !args[0].ssa || args[0].ssa->num_components != 2 ||
++                !args[1].ssa || !eval_const_u64(args[1].ssa, sample) || sample ||
++                !args[2].ssa || !eval_const_u64(args[2].ssa, layer) || layer)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported explicit imageblock access");
++            if (imageblock_slot_ == UINT32_MAX) {
++                uint32_t used = 0, bytes = 0;
++                for (const auto &a : entry_.inputs)
++                    if (starts_with(a.type_name, "imageblock<") && contains(a.type_name, "layout_explicit>"))
++                        bytes = a.type_size;
++                for (const auto &b : meta_.bindings)
++                    if (b.desc_slot < 31) used |= 1u << b.desc_slot;
++                if (!bytes || bytes > 32768 || used == 0x7fffffffu)
++                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "missing explicit imageblock storage");
++                imageblock_slot_ = 30;
++                while (used & (1u << imageblock_slot_)) --imageblock_slot_;
++                AirArgMeta data{};
++                data.location_index = imageblock_slot_;
++                data.arg_name = "$imageblock";
++                data.address_space = 1;
++                data.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
++                data.type_size = bytes;
++                record_binding(NM_AIR_BIND_BUFFER_DEVICE, data, imageblock_slot_);
++            }
++            // Keep the whole tile, including its inactive edge pixels. The
++            // next pipeline may address its neighbours in a different order.
++            auto *size = stage_words(0, 2);
++            auto *w = nir_channel(&b_, size, 0);
++            auto *h = nir_channel(&b_, size, 1);
++            auto *p = nir_u2u32(&b_, args[0].ssa);
++            auto *row = nir_iadd(&b_, nir_imul(&b_, mesh_linear_group(), h), nir_channel(&b_, p, 1));
++            auto *index = nir_iadd(&b_, nir_imul(&b_, row, w), nir_channel(&b_, p, 0));
++            out.is_ptr = true;
++            out.ptr.kind = PtrKind::DeviceBuffer;
++            out.ptr.metal_index = out.ptr.desc_slot = imageblock_slot_;
++            out.ptr.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
++            out.ptr.byte_offset = nir_imul(&b_, index, stage_words(8, 1));
++            out.ptr.pointee_tid = cur_mod_->types[out.type_id].elem_type;
+             return true;
+         }
+         bool store = starts_with(name, "air.store.");
+@@ -6527,7 +6571,7 @@
+                               AirVal &out) {
+         out.type_id = inst.type_id;
+
+-        if (starts_with(name, "air.load.implicit_imageblock.") ||
++        if (name == "air.imageblock_data" || starts_with(name, "air.load.implicit_imageblock.") ||
+             starts_with(name, "air.store.implicit_imageblock.") ||
+             name == "air.get_imageblock_width" || name == "air.get_imageblock_height")
+             return lower_tile(name, args, out);
+@@ -6997,7 +7041,7 @@
+                 if (mem_flags & 1ULL) modes |= (nir_var_mem_ssbo | nir_var_mem_global);
+                 if (mem_flags & 2ULL) modes |= nir_var_mem_shared;
+                 if (mem_flags & 4ULL) modes |= nir_var_image;
+-                if (mem_flags & 8ULL) modes |= nir_var_mem_shared;
++                if (mem_flags & 8ULL) modes |= nir_var_mem_shared | nir_var_mem_ssbo;
+                 idx.memory_modes = static_cast<nir_variable_mode>(modes);
+                 idx.memory_semantics = (modes != 0u)
+                     ? static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL)
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v85-x1e-tile+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v86-x1e-imageblock+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -1364,7 +1364,8 @@
+     for (const auto &raw_a : entry->inputs) {
+         const bool imageblock = raw_a.kind == nm::air::AirArgKind::Unknown &&
+             raw_a.type_name.rfind("imageblock<", 0) == 0 &&
+-            raw_a.type_name.find("layout_implicit>") != std::string::npos;
++            (raw_a.type_name.find("layout_implicit>") != std::string::npos ||
++             raw_a.type_name.find("layout_explicit>") != std::string::npos);
+         if (!imageblock && raw_a.kind != nm::air::AirArgKind::Buffer &&
+             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
+             raw_a.kind != nm::air::AirArgKind::Texture &&
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -333,7 +333,7 @@
+                 arg.buffer_size = static_cast<uint32_t>(v);
+                 ++i;
+             }
+-        } else if (key == "air.arg_type_size") {
++        } else if (key == "air.arg_type_size" || key == "air.imageblock_data_size") {
+             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
+                 arg.type_size = static_cast<uint32_t>(v);
+                 ++i;

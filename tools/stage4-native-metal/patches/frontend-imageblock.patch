@@ -1,0 +1,295 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9375,6 +9375,7 @@
+     uint64_t _rwTexSlotMaskHi;
+     uint32_t _fbFetchMask;
+     uint8_t _tileSlots[8];
++    uint32_t _explicitBytes, _explicitSlot;
+     uint32_t _subgroupSize;
+     // Highest bindless descriptor slot (< NM_A740_BINDLESS_SLOT_COUNT) the shader can read according to its
+     // binding reflection; graphics FAST_BINDLESS slices are sized to cover it even when nothing is bound there.
+@@ -9653,7 +9654,7 @@
+     NMV2ComputePipelineState *_tilePSO;
+     BOOL _tileMatches;
+     MTLSize _tileRequired;
+-    NSUInteger _tileMax;
++    NSUInteger _tileMax, _tileSampleBytes;
+     MTLPixelFormat _tileFormats[8];
+     id<MTLComputePipelineState> _meshPSO, _objectPSO;
+     NMV2Function *_meshFunction, *_objectFunction;
+@@ -10501,6 +10502,8 @@
+     std::vector<NMV2CounterSample> _endSamples;
+     BOOL _ended;
+     BOOL _patchPrepass;
++    BOOL _tileDispatch;
++    NSUInteger _imageblockWidth, _imageblockHeight;
+     BOOL _icbGrid;
+     BOOL _icbKernelBindings;
+     MTLDispatchType _dispatchType;
+@@ -10589,7 +10592,8 @@
+     NMV2RenderSlotTable *_slots;
+     NMV2ComputeCommandEncoder *_meshEncoder, *_objectEncoder, *_tileEncoder;
+     NMV2RenderPipelineState *_tileState;
+-    NSUInteger _tileWidth, _tileHeight;
++    NSUInteger _tileWidth, _tileHeight, _imageblockStride;
++    NMV2Buffer *_explicitStorage;
+     // The command buffer retains useResource/useHeap objects.
+     std::vector<__unsafe_unretained id> _icbInputs;
+     NMV2Buffer *_icbTables;
+@@ -16910,6 +16914,7 @@
+         fn->_rwTexSlotMaskLo = 0;
+         fn->_rwTexSlotMaskHi = 0;
+         fn->_fbFetchMask = r.fb_fetch_mask;
++        fn->_explicitBytes = 0;
+         fn->_subgroupSize = r.subgroup_size;
+         fn->_maxReflectedBindlessSlot = 0u;
+         memset(fn->_reflectedSlotMask, 0, sizeof(fn->_reflectedSlotMask));
+@@ -16936,6 +16941,11 @@
+             const NmAirBinding &b = r.bindings[i];
+             if (b.desc_set == 1u) {
+                 fn->_usesDescSet1 = YES;
++            }
++            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index < 31 &&
++                strcmp(b.name, "$imageblock") == 0) {
++                fn->_explicitBytes = b.type_size;
++                fn->_explicitSlot = b.metal_index;
+             }
+             if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH && b.metal_index < 8 &&
+                 b.desc_slot >= 32 && b.desc_slot < 32 + kNMV2MaxTextureSlots) {
+@@ -18772,6 +18782,8 @@
+     fn->_rwTexSlotMaskLo = src->_rwTexSlotMaskLo;
+     fn->_rwTexSlotMaskHi = src->_rwTexSlotMaskHi;
+     fn->_fbFetchMask = src->_fbFetchMask;
++    fn->_explicitBytes = src->_explicitBytes;
++    fn->_explicitSlot = src->_explicitSlot;
+     memcpy(fn->_tileSlots, src->_tileSlots, sizeof(fn->_tileSlots));
+     fn->_subgroupSize = src->_subgroupSize;
+     fn->_maxReflectedBindlessSlot = src->_maxReflectedBindlessSlot;
+@@ -19311,6 +19323,11 @@
+ @implementation NMV2ComputePipelineState
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLComputePipelineState"; }
+ - (id<MTLDevice>)device { return _device; }
++- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size {
++    NSUInteger n = _function ? _function->_explicitBytes : 0;
++    return n && size.width && size.width <= NSUIntegerMax / n && size.height <= NSUIntegerMax / n / size.width
++               ? n * size.width * size.height : 0;
++}
+ - (NSUInteger)maxTotalThreadsPerThreadgroup {
+     if (_hasBarrier) {
+         if (_maxWaves > 0u) {
+@@ -19589,10 +19606,10 @@
+ - (id<MTLDevice>)device { return _device; }
+ - (NSUInteger)maxTotalThreadsPerThreadgroup { return (_tilePSO || _tileDraw) ? _tileMax : 1024; }
+ - (BOOL)threadgroupSizeMatchesTileSize { return _tileMatches; }
+-- (NSUInteger)imageblockSampleLength { return 0; }
++- (NSUInteger)imageblockSampleLength { return _tileSampleBytes; }
+ - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions {
+-    (void)imageblockDimensions;
+-    return 0;
++    if (imageblockDimensions.width > 32 || imageblockDimensions.height > 32) return 0;
++    return _tileSampleBytes * imageblockDimensions.width * imageblockDimensions.height;
+ }
+ - (BOOL)supportIndirectCommandBuffers { return _allowsIndirect; }
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+@@ -25995,6 +26012,7 @@
+     }
+     enc->_samplePositions = samplePositions;
+     enc->_icbSamples = passSampleCount;
++    enc->_imageblockStride = desc.imageblockSampleLength;
+     enc->_tileWidth = desc.tileWidth ?: 32;
+     enc->_tileHeight = desc.tileHeight ?: 32;
+     enc->_renderWidth = derivedWidth;
+@@ -28850,6 +28868,28 @@
+     return image;
+ }
+
++// Internal bindings must not disturb application slots when switching pipelines.
++struct NMV2InternalBufferSlot {
++    __unsafe_unretained NMV2ComputeCommandEncoder *cs;
++    uint32_t i;
++    __unsafe_unretained NMV2Buffer *buf;
++    __unsafe_unretained NMV2TransientBO *tmp;
++    uint64_t off, len;
++    uint32_t mask;
++    NMV2InternalBufferSlot(NMV2ComputeCommandEncoder *c, uint32_t slot)
++        : cs(c), i(slot), buf(c->_boundBuffers[i]), tmp(c->_boundTransientBuffers[i]), off(c->_boundOffsets[i]),
++          len(c->_boundSizes[i]), mask(c->_csBufMask) {}
++    ~NMV2InternalBufferSlot() {
++        cs->_boundBuffers[i] = buf;
++        cs->_boundTransientBuffers[i] = tmp;
++        cs->_boundOffsets[i] = off;
++        cs->_boundSizes[i] = len;
++        cs->_csBufMask = mask;
++        cs->_csDirtyBufMask |= 1u << i;
++        cs->_csBindlessDirty = YES;
++    }
++};
++
+ @implementation NMV2ComputeCommandEncoder
+ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+     nm_icb::execute(self, buffer, range);
+@@ -28919,7 +28959,11 @@
+     _stageIndirectOffset = offset;
+     _csBindlessDirty = YES;
+ }
+-- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
++- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
++    _imageblockWidth = width;
++    _imageblockHeight = height;
++    _csBindlessDirty = YES;
++}
+ - (void)setSamplerState:(id<MTLSamplerState>)sampler
+             lodMinClamp:(float)lodMinClamp
+             lodMaxClamp:(float)lodMaxClamp
+@@ -29625,6 +29669,38 @@
+                                             @"dispatchThreadgroups without valid compiled compute PSO");
+         }
+         return;
++    }
++    // Standalone compute kernels have no enclosing render pass. Each
++    // dispatch owns its imageblock data, with a separate slice per group.
++    std::optional<NMV2InternalBufferSlot> imageblock;
++    auto *imageFn = _pipeline->_function;
++    if (imageFn && !_tileDispatch && (imageFn->_explicitBytes || imageFn->_fbFetchMask)) {
++        uint64_t total = imageFn->_explicitBytes;
++        bool valid = total && !imageFn->_fbFetchMask && !indirectBuf && !_stageIndirect &&
++                     !_pipeline->_stageLayout && _imageblockWidth <= UINT32_MAX && _imageblockHeight <= UINT32_MAX;
++        for (uint64_t n : {_imageblockWidth, _imageblockHeight, threadgroupsPerGrid.width,
++                           threadgroupsPerGrid.height, threadgroupsPerGrid.depth}) {
++            if (!n || total > UINT32_MAX / n) {
++                valid = false;
++                break;
++            }
++            total *= n;
++        }
++        if (!valid) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"invalid compute imageblock grid");
++            }
++            return;
++        }
++        id<MTLBuffer> data = [_cmdBuf->_device newBufferWithLength:total options:MTLResourceStorageModePrivate];
++        if (!data) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot allocate compute imageblock");
++            }
++            return;
++        }
++        imageblock.emplace(self, imageFn->_explicitSlot);
++        [self setBuffer:data offset:0 atIndex:imageFn->_explicitSlot];
+     }
+     if (_pipeline->_setsICBBarrier) {
+         for (NMV2IndirectList *list in _writableICBs)
+@@ -30309,7 +30385,12 @@
+                 pushRef(_stageIndirect->_res, 0u);
+                 va = _stageIndirect->_res.gpu_va + _stageIndirectOffset;
+             } else {
+-                auto *bo = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, &_stageRegion,
++                auto region = _stageRegion;
++                if (imageblock) {
++                    region = {{(uint32_t)_imageblockWidth, (uint32_t)_imageblockHeight, imageFn->_explicitBytes},
++                              {0, 0, 0}};
++                }
++                auto *bo = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, &region,
+                                                          sizeof(_stageRegion), 64u, YES);
+                 if (bo && bo->_res.token_id) {
+                     nm_v2_cb_retain_fast(_cmdBuf, bo);
+@@ -34161,27 +34242,6 @@
+     [[self _objectEncoder] setThreadgroupMemoryLength:length atIndex:i];
+ }
+
+-// Restore the application's slots even when a different pipeline uses
+-// another pair of scratch bindings on the next draw.
+-struct NMV2MeshSlot {
+-    __unsafe_unretained NMV2ComputeCommandEncoder *cs;
+-    uint32_t i;
+-    __unsafe_unretained NMV2Buffer *buf;
+-    __unsafe_unretained NMV2TransientBO *tmp;
+-    uint64_t off, len;
+-    uint32_t mask;
+-    NMV2MeshSlot(NMV2ComputeCommandEncoder *c, uint32_t slot)
+-        : cs(c), i(slot), buf(c->_boundBuffers[i]), tmp(c->_boundTransientBuffers[i]), off(c->_boundOffsets[i]),
+-          len(c->_boundSizes[i]), mask(c->_csBufMask) {}
+-    ~NMV2MeshSlot() {
+-        cs->_boundBuffers[i] = buf;
+-        cs->_boundTransientBuffers[i] = tmp;
+-        cs->_boundOffsets[i] = off;
+-        cs->_boundSizes[i] = len;
+-        cs->_csBufMask = mask;
+-        cs->_csDirtyBufMask |= 1u << i;
+-    }
+-};
+ - (BOOL)_meshDispatch:(NMV2ComputeCommandEncoder *)cs
+              pipeline:(id<MTLComputePipelineState>)pipe
+                groups:(MTLSize)groups
+@@ -34290,11 +34350,11 @@
+         return;
+     }
+     NMV2ComputeCommandEncoder *cs = [self _meshEncoder];
+-    NMV2MeshSlot savedOutput(cs, layout.slot), savedControl(cs, layout.control);
++    NMV2InternalBufferSlot savedOutput(cs, layout.slot), savedControl(cs, layout.control);
+     MTLSize physical = MTLSizeMake(n, 1, 1);
+     if (object) {
+         NMV2ComputeCommandEncoder *os = [self _objectEncoder];
+-        NMV2MeshSlot savedPayload(os, obj.slot);
++        NMV2InternalBufferSlot savedPayload(os, obj.slot);
+         // A group that never calls set_threadgroups_per_grid emits nothing.
+         NMV2Buffer *payload = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:count * obj.payloadStride()
+                                                                             options:MTLResourceStorageModeShared]);
+@@ -34523,6 +34583,7 @@
+         _tileEncoder->_cmdBuf = _cmdBuf;
+         _tileEncoder->_dispatchType = MTLDispatchTypeSerial;
+         _tileEncoder->_patchPrepass = YES;
++        _tileEncoder->_tileDispatch = YES;
+     }
+     return _tileEncoder;
+ }
+@@ -34664,7 +34725,30 @@
+     }
+     [cs _resetComputeBatchStateOnSplit];
+     [cs setComputePipelineState:kernel];
+-    [cs setStageInRegion:MTLRegionMake2D(_tileWidth, _tileHeight, _renderWidth, _renderHeight)];
++    // Explicit imageblocks survive across tile kernels in this encoder.
++    // Reserve complete padded tiles; use a common stride for all layouts.
++    std::optional<NMV2InternalBufferSlot> savedStorage;
++    uint32_t bytes = kernel->_function->_explicitBytes;
++    if (bytes) {
++        uint64_t cols = 1 + (_renderWidth - 1) / _tileWidth;
++        uint64_t rows = 1 + (_renderHeight - 1) / _tileHeight;
++        uint64_t pixels = cols * _tileWidth * rows * _tileHeight;
++        if (bytes > _imageblockStride || _imageblockStride > UINT32_MAX / pixels) {
++            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid imageblock size or render extent"];
++            return;
++        }
++        if (!_explicitStorage)
++            _explicitStorage = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:pixels * _imageblockStride
++                                                                           options:MTLResourceStorageModePrivate]);
++        if (!_explicitStorage) {
++            [self _recordError:NM_V2_ERR_BACKEND message:@"cannot allocate explicit imageblock storage"];
++            return;
++        }
++        auto slot = kernel->_function->_explicitSlot;
++        savedStorage.emplace(cs, slot);
++        [cs setBuffer:_explicitStorage offset:0 atIndex:slot];
++    }
++    [cs setStageInRegion:MTLRegionMake3D(_tileWidth, _tileHeight, _imageblockStride, _renderWidth, _renderHeight, 1)];
+     for (unsigned i = 0; i < 8; ++i) {
+         if (!(mask & (1u << i))) continue;
+         saved[i] = cs->_boundTextures[kernel->_function->_tileSlots[i]];
+@@ -41104,8 +41188,13 @@
+         pso->_tileMax = MIN(pso->_tileMax, desc.maxTotalThreadsPerThreadgroup);
+     if (@available(macOS 26.0, *)) pso->_tileRequired = desc.requiredThreadsPerThreadgroup;
+     pso->_label = [desc.label copy];
+-    for (unsigned i = 0; i < 8; ++i)
+-        pso->_tileFormats[i] = desc.colorAttachments[i].pixelFormat;
++    NSUInteger bytes = pso->_tilePSO ? pso->_tilePSO->_function->_explicitBytes : 0;
++    for (unsigned i = 0; i < 8; ++i) {
++        MTLPixelFormat fmt = pso->_tileFormats[i] = desc.colorAttachments[i].pixelFormat;
++        if (fmt != MTLPixelFormatInvalid)
++            bytes += nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(fmt));
++    }
++    pso->_tileSampleBytes = (bytes + 7) & ~NSUInteger(7);
+     if (reflection) *reflection = pso.reflection;
+     return pso;
+ }

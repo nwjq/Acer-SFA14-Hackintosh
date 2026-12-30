@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Verify tile dispatch ordering, partial tiles and two independent render targets.
+// Exercise explicit and implicit imageblocks, render ordering and partial tiles.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cstdio>
@@ -51,6 +51,35 @@ kernel void fill(imageblock<Small,imageblock_layout_implicit> pixels,ushort2 lid
 }
 fragment uint4 coords(uint2 a [[pixel_position_in_tile]],uint2 b [[pixels_per_tile]],uint index [[tile_index]]){
     return uint4(a,b.x|(b.y<<16),index);
+}
+struct Payload { half4 color; uint index; float scale; };
+kernel void seed(imageblock<Payload,imageblock_layout_explicit> block, ushort2 lid [[thread_position_in_threadgroup]],
+ uint2 pos [[thread_position_in_grid]], constant uint &base [[buffer(30)]]) {
+ auto p=block.data(lid);
+ p->color=half4(half(pos.x),half(pos.y),0.25h,1.0h);
+ p->index=base+pos.y*64+pos.x;
+ p->scale=2.0;
+}
+kernel void consume(imageblock<Payload,imageblock_layout_explicit> block, ushort2 lid [[thread_position_in_threadgroup]],
+ uint2 pos [[thread_position_in_grid]], device uint4 *output [[buffer(0)]]) {
+ auto self=block.data(lid);
+ self->scale=3.0+float(lid.y);
+ threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+ auto p=block.data(ushort2(lid.y,lid.x));
+ output[pos.x+48*pos.y]=uint4(uint2(p->color.xy),p->index,uint(p->scale));
+}
+kernel void check_slot(device uint *observed [[buffer(29)]], constant uint &token [[buffer(30)]]) {
+    observed[0]=token;
+}
+kernel void swap_payload(imageblock<Payload,imageblock_layout_explicit> block,
+ ushort2 lid [[thread_position_in_threadgroup]],uint2 pos [[thread_position_in_grid]],
+ device uint4 *dest [[buffer(0)]],constant uint &extra [[buffer(30)]]) {
+ auto p=block.data(lid);
+ p->index=pos.y*64+pos.x+extra;
+ p->color=half4(half(pos.x),half(pos.y),2.5,1);
+ threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+ auto at=block.data(ushort2(lid.y,lid.x));
+ dest[pos.y*48+pos.x]=uint4(uint2(at->color.xy),at->index,block.get_width()*block.get_height());
 }
 )";
 static bool test(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, int mode, bool fragment = false) {
@@ -328,6 +357,131 @@ static bool addresses(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q
     printf("tile coordinates mismatches=%d\n", bad);
     return !bad;
 }
+static bool explicitTiles(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q) {
+    const int W = 48, H = 32;
+    auto p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.tileWidth = 16;
+    p.tileHeight = 16;
+    auto fmt = MTLPixelFormatRGBA8Unorm;
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    auto a = p.colorAttachments[0];
+    a.texture = [d newTextureWithDescriptor:td];
+    a.loadAction = MTLLoadActionDontCare;
+    a.storeAction = MTLStoreActionDontCare;
+    auto make = [&](NSString *name) {
+        auto t = [MTLTileRenderPipelineDescriptor new];
+        t.tileFunction = [lib newFunctionWithName:name];
+        t.rasterSampleCount = 1;
+        t.threadgroupSizeMatchesTileSize = YES;
+        t.colorAttachments[0].pixelFormat = fmt;
+        NSError *err = nil;
+        auto tile = [d newRenderPipelineStateWithTileDescriptor:t
+                                                        options:MTLPipelineOptionNone
+                                                     reflection:nil
+                                                          error:&err];
+        if (!tile)
+            NSLog(@"pipeline %@", err);
+        return tile;
+    };
+    auto seed = make(@"seed"), consume = make(@"consume");
+    if (!seed || !consume)
+        return false;
+    p.imageblockSampleLength = MAX(seed.imageblockSampleLength, consume.imageblockSampleLength);
+    printf("explicit sample length=%lu memory=%lu\n", p.imageblockSampleLength,
+           [seed imageblockMemoryLengthForDimensions:MTLSizeMake(16, 16, 1)]);
+    if (p.imageblockSampleLength < sizeof(uint32_t) * 4 ||
+        [seed imageblockMemoryLengthForDimensions:MTLSizeMake(16, 16, 1)] != p.imageblockSampleLength * 256)
+        return false;
+    auto dst = [d newBufferWithLength:W * H * 16 options:MTLResourceStorageModeShared];
+    memset(dst.contents, 0, dst.length);
+    auto cb = [q commandBuffer];
+    auto e = [cb renderCommandEncoderWithDescriptor:p];
+    unsigned base = 4321;
+    [e setRenderPipelineState:seed];
+    [e setTileBytes:&base length:4 atIndex:30];
+    [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [e setRenderPipelineState:consume];
+    [e setTileBuffer:dst offset:0 atIndex:0];
+    [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"command %@", cb.error);
+        return false;
+    }
+    int bad = 0;
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 0; x < W; x++) {
+            auto v = (const uint32_t *)dst.contents + (x + y * W) * 4;
+            unsigned rx = (x & ~15u) + (y & 15), ry = (y & ~15u) + (x & 15);
+            if (v[0] != rx || v[1] != ry || v[2] != base + 64 * ry + rx || v[3] != 3 + (x & 15)) {
+                if (bad++ < 3)
+                    printf("pixel %u,%u got %u %u %u %u expected %u %u %u %u\n", x, y, v[0], v[1], v[2], v[3], rx,
+                           ry, base + 64 * ry + rx, 3 + (x & 15));
+            }
+        }
+    printf("explicit mismatches=%d\n", bad);
+    return !bad;
+}
+static bool explicitCompute(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, unsigned side) {
+    const int W = 48, H = 32;
+    NSError *err = nil;
+    auto pipeline = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"swap_payload"] error:&err];
+    if (!pipeline) {
+        NSLog(@"compute %@", err);
+        return false;
+    }
+    auto n = [pipeline imageblockMemoryLengthForDimensions:MTLSizeMake(side, side, 1)];
+    printf("compute explicit %u x %u memory=%lu\n", side, side, n);
+    if (n != 16 * side * side)
+        return false;
+    auto dst = [d newBufferWithLength:W * H * 16 options:MTLResourceStorageModeShared];
+    memset(dst.contents, 0, dst.length);
+    auto cb = [q commandBuffer];
+    auto e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pipeline];
+    [e setImageblockWidth:side height:side];
+    [e setBuffer:dst offset:0 atIndex:0];
+    // The following pipeline uses the temporary slot as a public binding.
+    // Reuse it without rebinding, including the inline value at index 30.
+    auto check = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"check_slot"] error:&err];
+    if (!check)
+        return false;
+    auto marker = [d newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    *(uint32_t *)marker.contents = 0;
+    [e setBuffer:marker offset:0 atIndex:29];
+    unsigned base = 1234;
+    [e setBytes:&base length:4 atIndex:30];
+    [e dispatchThreadgroups:MTLSizeMake(W / side, H / side, 1) threadsPerThreadgroup:MTLSizeMake(side, side, 1)];
+    [e setComputePipelineState:check];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"command %@", cb.error);
+        return false;
+    }
+    int bad = 0;
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 0; x < W; x++) {
+            auto v = (const uint32_t *)dst.contents + (x + y * W) * 4;
+            unsigned rx = x - x % side + y % side, ry = y - y % side + x % side;
+            if (v[0] != rx || v[1] != ry || v[2] != base + 64 * ry + rx || v[3] != side * side) {
+                if (bad++ < 3)
+                    printf("compute %u,%u got %u %u %u %u\n", x, y, v[0], v[1], v[2], v[3]);
+            }
+        }
+    if (*(uint32_t *)marker.contents != base) {
+        printf("buffer 29 was not restored after compute imageblock\n");
+        ++bad;
+    }
+    printf("compute explicit mismatches=%d\n", bad);
+    return !bad;
+}
 int main() {
     @autoreleasepool {
         auto d = MTLCreateSystemDefaultDevice();
@@ -339,6 +493,9 @@ int main() {
             return 1;
         }
         int ok = 0;
+        ok += explicitTiles(d, lib, q);
+        ok += explicitCompute(d, lib, q, 16);
+        ok += explicitCompute(d, lib, q, 8);
         for (int i = 0; i < 5; i++)
             @autoreleasepool {
                 ok += test(d, lib, q, i);
@@ -350,8 +507,8 @@ int main() {
         ok += smallFormats(d, lib, q);
         ok += addresses(d, lib, q, 16, 16);
         ok += addresses(d, lib, q, 0, 0);
-        printf("tile %s %d/12\n", d.name.UTF8String, ok);
-        printf("%d cases, %d failures\n", 12, 12 - ok);
-        return ok == 12 ? 0 : 1;
+        printf("tile %s %d/15\n", d.name.UTF8String, ok);
+        printf("%d cases, %d failures\n", 15, 15 - ok);
+        return ok == 15 ? 0 : 1;
     }
 }
