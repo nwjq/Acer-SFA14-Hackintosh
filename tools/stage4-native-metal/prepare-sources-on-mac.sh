@@ -32,11 +32,12 @@
 #                        + patches/frontend-compositor-pacing.patch: tells Core Animation alone that the GPU is of family Apple3, or the
 #                          compositor waits for the GPU at every 128th change of render target. yzddmr6/onepluspad-2pro-macos
 #                          (BSD-2-Clause-Patent) reports that family to every process
-#                        + graphics layers from patch-draw through gpu-icb, with frontend patches where needed:
+#                        + graphics layers from patch-draw through gradients, with frontend patches where needed:
 #                          patch domains, stage inputs, barycentrics, depth/stencil resolves, mip stores and array rendering
 #                        + ASTC HDR and ETC2/EAC hardware texture decoding, with frontend-format-queries.patch
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
+#                        + patches/mesa-85fda3b-x1e-gradients.patch: explicit gradients vary per invocation
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
 #   venv/                Python with meson's mako dependency
 #
@@ -126,7 +127,7 @@ fi
 
 # Later geometry changes touch earlier hunks. Find the last fully applied
 # layer before advancing a previous build, and let git check each new patch.
-geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics mip-stores pull-interpolation layer-strides amplification msaa-arrays layered-fetch sample-positions no-targets volume icb copy-order gpu-icb)
+geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics mip-stores pull-interpolation layer-strides amplification msaa-arrays layered-fetch sample-positions no-targets volume icb copy-order gpu-icb gradients)
 applied=0
 for ((i=${#geometry[@]}; i > 0; i--)); do
   patch="$WORK/patches/NativeMetal-x1e-${geometry[i-1]}.patch"
@@ -147,6 +148,11 @@ fi
 if ! grep -q find_sorted_u32 mesa/src/freedreno/ir3/ir3_spill.c; then
   git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-x1e-spill.patch"
   rm -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a # built again below
+fi
+
+if ! grep -q "X1-85: SAMGQ" mesa/src/freedreno/ir3/ir3_legalize.c; then
+  git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-x1e-gradients.patch"
+  rm -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a
 fi
 
 if [ ! -x venv/bin/python3 ]; then

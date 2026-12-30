@@ -20,8 +20,8 @@ probes=(geometry stage_input tessellation icb copybuf gpuicb amplification depth
         argument_buffers shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
-    probes+=(astc_textures srgb packed video420 bc3d avatars)
-    references+=(astc.bin hdr.bin etc.bin video420.bin avatars.bin)
+    probes+=(astc_textures srgb packed video420 bc3d edges lod avatars)
+    references+=(astc.bin hdr.bin etc.bin video420.bin edges.bin lod.bin avatars.bin)
 fi
 for probe in "${probes[@]}"; do
     flags=(-framework Foundation -framework Metal -framework IOSurface)
@@ -144,6 +144,8 @@ if [ -x ./astc_textures ]; then
     run packed 70
     run video420 20 "$1" video420.bin
     run bc3d 192
+    run edges 140 "$1" edges.bin
+    run lod 48 "$1" lod.bin
     run avatars 28 "$1" avatars.bin
     if [ "$1" = check ]; then
         grep '^PASS _neutral ' avatars.log

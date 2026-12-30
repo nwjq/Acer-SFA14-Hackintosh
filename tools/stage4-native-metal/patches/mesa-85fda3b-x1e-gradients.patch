@@ -1,0 +1,18 @@
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -825,9 +825,11 @@
+          state->cycle += delay;
+       }
+
+-      if (ctx->compiler->samgq_workaround &&
+-          !is_compute_or_frag(ctx->type) &&
+-          n->opc == OPC_SAMGQ) {
++      /* X1-85: SAMGQ shares lane zero's explicit gradients with the whole
++       * quad. Metal gradients may differ at each invocation, including in
++       * compute and fragment stages. Use the per-lane sequence for TXD.
++       */
++      if (ctx->compiler->samgq_workaround && n->opc == OPC_SAMGQ) {
+          struct ir3_instruction *samgp;
+
+          list_delinit(&n->node);
