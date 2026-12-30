@@ -1,0 +1,107 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -12645,10 +12645,14 @@
+         NMV2DeviceState *st = nm_v2_state(_device);
+         uint32_t dwords[x1e_mip::levels][16];
+         const bool writable = _desc.usage == MTLTextureUsageUnknown || (_desc.usage & MTLTextureUsageShaderWrite);
+-        const uint32_t count = writable ? (_hwDescMips ? _hwDescMips : (uint32_t)_desc.mipmapLevelCount) : 1u;
++        // Preserve the direction sampler at slot 0. Cube texel fetches and image
++        // stores address a separate 2D-array view, starting at slot 1.
++        const bool cube = _desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray;
++        const uint32_t mips = _hwDescMips ? _hwDescMips : (uint32_t)_desc.mipmapLevelCount;
++        const uint32_t count = (writable ? mips : 1u) + unsigned(cube);
+         if (st && count && count <= x1e_mip::levels && [self _packA740Descriptor:dwords[0]]) {
+             for (uint32_t m = 1; m < count; ++m) {
+-                if (![self _packA740DescriptorForMipLevel:m outDwords:dwords[m]]) return MTLResourceID{0};
++                if (![self _packA740DescriptorForMipLevel:m - unsigned(cube) outDwords:dwords[m]]) return MTLResourceID{0};
+             }
+             const uint32_t newSlot = [st _allocTier2TexSlotWithDwords:dwords[0] count:count];
+             if (newSlot != 0u) {
+@@ -14027,7 +14031,8 @@
+     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
+     const uint32_t totalMips = _hwDescMips ? _hwDescMips : (uint32_t)(_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1);
+     if (mipLevel >= totalMips) return NO;
+-    if (mipLevel == 0u) {
++    const bool cube = _desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray;
++    if (!cube && mipLevel == 0u) {
+         return [self _packA740Descriptor:outDwords];
+     }
+     const uint32_t mipW = (_desc.width >> mipLevel) ? (uint32_t)(_desc.width >> mipLevel) : 1u;
+@@ -14044,12 +14049,20 @@
+     p.sample_count = hwSamples;
+     p.pixel_format = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+     p.layout = _layout;
+-    p.tex_type = nm_v2_map_tex_type(_desc.textureType);
++    p.tex_type = cube ? NM_A740_TEX_2D : nm_v2_map_tex_type(_desc.textureType);
+     if (hwSamples == 1u && p.tex_type == NM_A740_TEX_2D_MS) {
+         p.tex_type = NM_A740_TEX_2D;
+     }
+     p.chroma_midpoint_x = 1;
+     p.chroma_midpoint_y = 1;
++    if (mipLevel == 0u) {
++        // Keep all levels for texel fetches. A740 stores only touch the base level.
++        p.gpu_va = _res.gpu_va;
++        p.stride_bytes = _hwDescStride ? _hwDescStride : (uint32_t)_bytesPerRow;
++        p.array_pitch_bytes = _layerSizeBytes;
++        p.mip_levels = totalMips;
++        return nm_a740_pack_texture_descriptor_ex(&p, _swizzle, 0.0f, outDwords) == NM_EMIT_OK;
++    }
+     if (!_hasMipLayout) return NO;
+     const uint32_t absLevel = (uint32_t)_baseMipLevel + mipLevel;
+     if (_baseMipLevel >= _mipLayout.mip_levels || absLevel >= _mipLayout.mip_levels) {
+@@ -16682,7 +16695,7 @@
+             const bool graphics = stage == NM_AIR_STAGE_VERTEX || stage == NM_AIR_STAGE_FRAGMENT;
+             if ((!graphics && stage != NM_AIR_STAGE_COMPUTE) ||
+                 b.desc_set != (stage == NM_AIR_STAGE_FRAGMENT ? 1u : 0u) ||
+-                b.access != NM_AIR_ACCESS_WRITE ||
++                (b.access != NM_AIR_ACCESS_WRITE && b.access != NM_AIR_ACCESS_READ) ||
+                 !mipWrites.append(b.metal_index, b.desc_slot, b.buffer_size, graphics)) {
+                 nm_air_shader_free(&compiled);
+                 if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"invalid mip table");
+@@ -16830,7 +16843,8 @@
+                 fn->_usesDescSet1 = YES;
+             }
+             if (b.kind == x1e_mip::binding) {
+-                // Not an argument-buffer slot and not part of the reflected slot mask.
++                // A cube read also binds the flat view without writing to the texture.
++                if (!(b.access & NM_AIR_ACCESS_WRITE)) continue;
+                 if (b.metal_index < 64u) fn->_rwTexSlotMaskLo |= (1ULL << b.metal_index);
+                 else fn->_rwTexSlotMaskHi |= (1ULL << (b.metal_index - 64u));
+                 continue;
+@@ -34590,6 +34604,7 @@
+ - (BOOL)isBCTextureCompressionSupported { return YES; }
+ // All 14 LDR and sRGB footprints. ASTC HDR is separate.
+ - (BOOL)supportsASTCTextureCompression { return YES; }
++- (BOOL)supportsASTCHDRTextureCompression { return [self supportsASTCTextureCompression]; }
+ - (BOOL)isASTCPixelFormatsSupported { return YES; }
+ - (BOOL)supportsMeshShaders { return NO; }
+ - (BOOL)supportsTileShaders { return NO; }
+@@ -34642,6 +34657,11 @@
+ - (BOOL)supportsIndirectWritableTextures { return nm_v2_use_argument_handles(); }
+ - (BOOL)supportsNativeHardwareFP16 { return YES; }
+ - (BOOL)supportsSIMDGroup { return YES; }
++- (BOOL)supportsTextureCubeArray { return YES; }
++- (BOOL)supportsReadWriteTextureCubeArguments { return YES; }
++- (BOOL)supportsRenderTextureWrites { return YES; }
++- (BOOL)supportsWritableArrayOfTextures { return nm_v2_use_argument_handles(); }
++- (BOOL)supportsNonZeroTextureWriteLOD { return YES; }
+ - (BOOL)supportsSIMDGroupMatrix { return YES; }
+ - (BOOL)supportsBfloat16Buffers {
+     const char *enabled = getenv("NM_AIR_ENABLE_BF16");
+@@ -34668,6 +34688,7 @@
+ - (BOOL)supportsPlacementSparse { return NO; }
+ - (BOOL)supportsRasterOrderGroups { return YES; }
+ - (BOOL)areProgrammableSamplePositionsSupported { return nm_v2_effective_sample_count(2) == 2; }
++- (BOOL)supportsProgrammableSamplePositions { return [self areProgrammableSamplePositionsSupported]; }
+ - (BOOL)supportsVariableRateRasterization { return NO; }
+ - (BOOL)areWritableHeapsEnabled { return NO; }
+ - (BOOL)areGPUAssertionsEnabled { return NO; }
+@@ -41096,6 +41117,7 @@
+ - (NSUInteger)doubleFPConfig { return 0; }
+ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+ - (BOOL)supportsTessellation { return YES; }
++- (BOOL)supportsDynamicControlPointCount { return [self supportsTessellation]; }
+ - (BOOL)supportsIndirectTessellation { return YES; }
+ - (BOOL)supportsIndirectStageInRegion { return YES; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return YES; }
