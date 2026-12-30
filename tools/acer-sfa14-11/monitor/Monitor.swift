@@ -36,6 +36,7 @@ func duration(_ minutes: Int32) -> String? {
 
 extension AcerReading {
     var onBattery: Bool { connected == 0 }
+    var automaticCurve: Curve { onBattery ? .watts : .work }
     /// Battery terminal power, positive while it supplies the machine.
     /// No sensor reports whole-machine power while the adapter is in.
     var systemWatts: Double {
@@ -56,10 +57,10 @@ struct PointInTime {
 }
 
 enum BarLabel: String, CaseIterable {
-    case power, heat, load, icon
+    case automatic = "power", heat, load, icon
     var title: String {
         switch self {
-        case .power: "电量和功耗"
+        case .automatic: "活动量 / 功耗（自动）"
         case .heat: "温度和风扇"
         case .load: "CPU 占用"
         case .icon: "仅图标"
@@ -67,7 +68,21 @@ enum BarLabel: String, CaseIterable {
     }
 }
 
-enum Curve: String { case watts, work }
+enum Curve: String {
+    case watts, work
+
+    var title: String { self == .watts ? "整机功耗" : "CPU 活动量" }
+    var symbol: String { self == .watts ? "bolt.fill" : "waveform.path.ecg" }
+
+    func value(in reading: AcerReading) -> Double {
+        self == .watts ? reading.systemWatts : reading.work
+    }
+
+    func label(for value: Double) -> String {
+        guard value.isFinite, value >= 0 else { return "—" }
+        return self == .watts ? formatted(value) + "W" : pct(value, 1)
+    }
+}
 
 private final class Meter {
     private var state = AcerSampler()
@@ -125,6 +140,7 @@ final class Monitor: ObservableObject {
 
     init(preview: AcerReading? = nil, samples: [PointInTime] = []) {
         var blank = AcerReading()
+        blank.work = -1
         blank.mode = -1
         blank.connected = -1
         blank.swapped = UInt64.max
@@ -139,7 +155,7 @@ final class Monitor: ObservableObject {
         self.samples = samples
         pinned = store.bool(forKey: "pinned")
         showMore = store.bool(forKey: "more")
-        label = BarLabel(rawValue: store.string(forKey: "label") ?? "") ?? .power
+        label = BarLabel(rawValue: store.string(forKey: "label") ?? "") ?? .automatic
         if preview != nil { return }
         for (name, off) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -149,7 +165,7 @@ final class Monitor: ObservableObject {
     }
 
     /// Whole-machine power on battery, CPU activity on the adapter, unless picked by hand.
-    var shownCurve: Curve { curve ?? (reading.onBattery ? .watts : .work) }
+    var shownCurve: Curve { curve ?? reading.automaticCurve }
 
     var recent: [PointInTime] {
         let cutoff = reading.time - Double(period)

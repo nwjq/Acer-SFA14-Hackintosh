@@ -19,7 +19,7 @@
 
 ## 宏碁上实际用到什么
 
-2026 年 12 月 30 日核对，macOS 27.3（26C62），日常和备用启动镜像均为 [m705](acer-sfa14-11.md#gpu-restore)，Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.1。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
+2026 年 12 月 30 日核对，macOS 27.3（26C62），日常和备用启动镜像均为 [m705](acer-sfa14-11.md#gpu-restore)，Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.2。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
 
 | 功能 | 主要源码 | 宏碁上的位置和启动方式 |
 |---|---|---|
@@ -29,7 +29,7 @@
 | 声音、视频与计算 | `native-audio/`、`native-video/`、`native-cdsp/`、`tools/cdsp-npu/` 和机型安装脚本 | [音频插件 2.1](acer-sfa14-11.md#batch-2) `/Library/Audio/Plug-Ins/HAL/X1EAudio.driver`，另有视频编码、NPU 等服务。DSP 固件从 `/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/` 加载 |
 | 无线、蓝牙、外屏 | `native-wifi/`、`native-bt/`、[stage5-wifi/](../../tools/stage5-wifi/)、[stage5-bt/](../../tools/stage5-bt/)、`install-dp.sh` | 内核驱动配合 `/usr/local/libexec/` 中的 `x1e-wpa_supplicant`、`x1e-bluetool`、[`x1e-dp0d`](acer-sfa14-11.md#dp-retry) |
 | 内置摄像头 | `native-usb/`、`AcerUvc*.h` | 内置 USB 摄像头走 UVC。`stage5-camera/` 是另一套相机方案 |
-| 控制台界面 | [monitor/](../../tools/acer-sfa14-11/monitor/) | `/Applications/宏碁控制台.app` 中的 `AcerMonitor`。可单独退出。默认显示电量和功耗。接电停充时显示插头和电量，点击即可打开控制台。在「录制与偏好」中可更换菜单栏显示内容 |
+| 控制台界面 | [monitor/](../../tools/acer-sfa14-11/monitor/) | `/Applications/宏碁控制台.app` 中的 `AcerMonitor`。可单独退出。菜单栏默认接电时显示 CPU 活动量，用电池时显示整机功耗。点击读数打开控制台。在「录制与偏好」中可更换菜单栏显示内容 |
 | 系统后台 | [helper/](../../tools/acer-sfa14-11/helper/)、`power.c` | 包内 `Contents/Library/LaunchServices/AcerHelper`。开机启动，负责模式、GPU 曲线、键盘灯、指纹管理和匹配 |
 | 读头与锁屏解锁 | [fingerprint/](../../tools/acer-sfa14-11/fingerprint/)、[screen-unlock/](../../tools/acer-sfa14-11/fingerprint/screen-unlock/) | 读头库和工具在 `/usr/local/libexec/acer-touchid/`。包内 `Contents/Library/LoginItems/AcerUnlock.app` 登录后运行，实指匹配后解锁当前会话。开机登录、钥匙串和应用的原生 Touch ID 授权仍走系统原有流程 |
 | 听写 | [dictation/](../../tools/acer-sfa14-11/dictation/) | `/Applications/AcerDictation.app` 独立使用 |

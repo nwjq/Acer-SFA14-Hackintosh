@@ -71,10 +71,10 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let r = monitor.reading
         var symbol = "cpu", text = ""
         switch monitor.label {
-        case .power:
-            symbol = r.onBattery ? "battery.75percent" : r.charging == 1 ? "battery.100percent.bolt" : "powerplug.fill"
-            text = r.battery < 0 ? "" : "\(r.battery)%"
-            if r.systemWatts >= 0 { text += " · \(formatted(r.systemWatts))W" }
+        case .automatic:
+            let curve = r.automaticCurve
+            symbol = curve.symbol
+            text = curve.label(for: curve.value(in: r))
         case .heat:
             symbol = "fan.fill"
             text = "\(formatted(r.soc, 0))°"
@@ -83,6 +83,9 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
             text = pct(r.cpu)
         case .icon: break
         }
+        let metric = monitor.label == .automatic ? r.automaticCurve.title : monitor.label.title
+        let hint = monitor.label == .icon ? "宏碁控制台" : "宏碁控制台 · " + metric
+        if button.toolTip != hint { button.toolTip = hint }
         if button.title != text { button.title = text }
         if shownSymbol != symbol {
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "宏碁控制台")

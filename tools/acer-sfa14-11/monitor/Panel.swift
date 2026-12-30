@@ -260,13 +260,12 @@ struct Panel: View {
         let color = watts ? blue : teal
         let values = model.recent.map { watts ? $0.watts : $0.work }.filter { $0 >= 0 }
         let mean = values.isEmpty ? -1 : values.reduce(0, +) / Double(values.count)
-        let now = watts ? r.systemWatts : r.work
-        func shown(_ v: Double) -> String { watts ? (v < 0 ? "—" : formatted(v) + "W") : pct(v, 1) }
+        let now = curve.value(in: r)
         return Card {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 7) {
-                        title(watts ? "bolt.fill" : "waveform.path.ecg", watts ? "整机功耗" : "CPU 活动量", color)
+                        title(curve.symbol, curve.title, color)
                         Tag(watts ? "电池实测" : "频率加权", watts ? mint : teal)
                     }
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -275,8 +274,8 @@ struct Panel: View {
                     }
                 }
                 Spacer()
-                stat("均值", shown(mean))
-                stat("峰值", shown(values.max() ?? -1), amber)
+                stat("均值", curve.label(for: mean))
+                stat("峰值", curve.label(for: values.max() ?? -1), amber)
             }
             HStack {
                 Choice(items: [(60, "1 分钟"), (300, "5 分钟"), (1800, "30 分钟")], selected: model.period) { model.period = $0 }
