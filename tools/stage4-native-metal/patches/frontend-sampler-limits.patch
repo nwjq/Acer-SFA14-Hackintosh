@@ -1,0 +1,108 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -16830,7 +16830,8 @@
+         // FAST_BINDLESS slice covers it and explicitly zeroes any reflected-but-unbound slot without
+         // memsetting the full 10-16 KiB table. Framebuffer fetch (OPT-NM1) uses non-bindless SB6_FS_TEX.
+         auto noteReflectedSlot = [fn](uint32_t slot) {
+-            if (slot < NM_A740_BINDLESS_SLOT_COUNT || slot == x1e_stage::sampleSlot) {
++            if (slot < NM_A740_BINDLESS_SLOT_COUNT ||
++                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::samplerSlot(true, true))) {
+                 fn->_reflectedSlotMask[slot >> 6u] |= (1ULL << (slot & 63u));
+                 if (slot > fn->_maxReflectedBindlessSlot) {
+                     fn->_maxReflectedBindlessSlot = slot;
+@@ -28102,6 +28103,22 @@
+ @end
+
+ // Single-level image descriptors are shared by compute, vertex and fragment stores.
++// Only shaders with min_lod_clamp need to read back the bound sampler's
++// maximum. Alias the existing descriptors, including per-draw LOD overrides.
++static_assert(x1e_stage::samplerSlot(false, true) < x1e_mip::slot(2));
++static_assert(x1e_stage::samplerSlot(true, true) < x1e_mip::slot(1, true));
++static bool nm_v2_sampler_range(NMV2DeviceState *state, bool heap, uint64_t address, size_t bytes,
++                                uint32_t slot, uint32_t *dest) {
++    if ((slot + 1) * NM_A740_BINDLESS_DESC_BYTES > bytes) return false;
++    if (heap) {
++        NmV2ResourceInfo info{};
++        if (!state || ![state _getTier2HeapTokensTex:nullptr smp:&info]) return false;
++        address = info.gpu_va;
++        bytes = kNMV2SamplerHeapSlots * NM_A740_BINDLESS_DESC_BYTES;
++    }
++    return nm_a740_pack_buffer_descriptor(address, bytes, dest + slot * 16u) == NM_EMIT_OK;
++}
++
+ static BOOL nm_v2_pack_mip_table(NMV2Texture *tex, uint32_t first, uint8_t *pool, size_t bytes) {
+     const uint32_t count = tex->_hwDescMips ? tex->_hwDescMips : (uint32_t)tex->_desc.mipmapLevelCount;
+     constexpr size_t stride = NM_A740_BINDLESS_DESC_BYTES;
+@@ -28385,7 +28402,7 @@
+         _lastCsBindlessPso->_usesBufferVaTable != pso->_usesBufferVaTable ||
+         (_lastCsBindlessPso->_stageLayout != nil) != (pso->_stageLayout != nil) ||
+         _lastCsBindlessPso->_globalAddrBufMask != pso->_globalAddrBufMask ||
+-        ((_lastCsBindlessPso->_reflectedSlotMask[3] ^ pso->_reflectedSlotMask[3]) & 1u) ||
++        ((_lastCsBindlessPso->_reflectedSlotMask[3] ^ pso->_reflectedSlotMask[3]) & x1e_stage::computeInternalMask) ||
+         !_lastCsBindlessPso->_mipWrites.matches(pso->_mipWrites) ||
+         _lastCsBindlessPso->_hasBindingReflection != pso->_hasBindingReflection ||
+         _lastCsBindlessPso->_maxBindlessSlot < pso->_maxBindlessSlot ||
+@@ -29270,7 +29287,7 @@
+             _lastCsBindlessPso->_usesBufferVaTable != targetPipe->_usesBufferVaTable ||
+             (_lastCsBindlessPso->_stageLayout != nil) != (targetPipe->_stageLayout != nil) ||
+             _lastCsBindlessPso->_globalAddrBufMask != targetPipe->_globalAddrBufMask ||
+-            ((_lastCsBindlessPso->_reflectedSlotMask[3] ^ targetPipe->_reflectedSlotMask[3]) & 1u) ||
++            ((_lastCsBindlessPso->_reflectedSlotMask[3] ^ targetPipe->_reflectedSlotMask[3]) & x1e_stage::computeInternalMask) ||
+             !_lastCsBindlessPso->_mipWrites.matches(targetPipe->_mipWrites) ||
+             _lastCsBindlessPso->_hasBindingReflection != targetPipe->_hasBindingReflection ||
+             _lastCsBindlessPso->_maxBindlessSlot < targetPipe->_maxBindlessSlot ||
+@@ -29800,6 +29817,18 @@
+             }
+         }
+
++        for (bool heap : {false, true}) {
++            const uint32_t slot = x1e_stage::samplerSlot(false, heap);
++            if (!(_pipeline->_reflectedSlotMask[slot / 64] & (1ull << (slot % 64)))) continue;
++            if (!nm_v2_sampler_range(nm_v2_state(_cmdBuf->_device), heap, descPool->_res.gpu_va + descPoolOff,
++                                     csPoolBytes, slot, slotPtr(0))) {
++                NMV2_LOCK(_cmdBuf) {
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to bind compute sampler limits");
++                }
++                return;
++            }
++        }
++
+         csFinalRefCount = heapIds.empty() ? stackCount : (uint32_t)heapIds.size();
+         csAnyBoundTex = anyBoundTex;
+         if (indirectBuf) {
+@@ -31577,7 +31606,8 @@
+             };
+             uint64_t writtenSlotMask[4] = {};
+             auto markWritten = [&](uint32_t slot) {
+-                if (slot < NM_A740_BINDLESS_SLOT_COUNT || slot == x1e_stage::sampleSlot) {
++                if (slot < NM_A740_BINDLESS_SLOT_COUNT ||
++                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::samplerSlot(true, true))) {
+                     writtenSlotMask[slot >> 6u] |= (1ULL << (slot & 63u));
+                 }
+             };
+@@ -31908,6 +31938,16 @@
+                     markWritten(is.slot);
+                 }
+             }
++            for (bool heap : {false, true}) {
++                const uint32_t slot = x1e_stage::samplerSlot(true, heap);
++                if (!hasReflSlotMask || !reflSlotMask || !(reflSlotMask[slot / 64] & (1ull << (slot % 64)))) continue;
++                if (!nm_v2_sampler_range(nm_v2_state(_cmdBuf->_device), heap, descPool->_res.gpu_va + descPoolOff,
++                                         poolBytes, slot, slotPtr(0))) {
++                    [self _recordError:NM_V2_ERR_BACKEND message:@"failed to bind graphics sampler limits"];
++                    return NO;
++                }
++                markWritten(slot);
++            }
+             if (!zeroInitFull) {
+                 const size_t totalSliceSlots = poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
+                 for (uint32_t w = 0u; w < 4u; ++w) {
+@@ -34657,6 +34697,7 @@
+ - (BOOL)supportsIndirectWritableTextures { return nm_v2_use_argument_handles(); }
+ - (BOOL)supportsNativeHardwareFP16 { return YES; }
+ - (BOOL)supportsSIMDGroup { return YES; }
++- (BOOL)supportsShaderMinLODClamp { return YES; }
+ - (BOOL)supportsTextureCubeArray { return YES; }
+ - (BOOL)supportsReadWriteTextureCubeArguments { return YES; }
+ - (BOOL)supportsRenderTextureWrites { return YES; }

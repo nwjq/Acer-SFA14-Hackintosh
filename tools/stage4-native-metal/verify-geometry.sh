@@ -48,7 +48,7 @@ run() {
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
-        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers(Tier2)?|Indirect(Writable)?Textures|Bfloat16Buffers|SIMDGroupMatrix|TextureCubeArray|ReadWriteTextureCubeArguments|NonZeroTextureWriteLOD|WritableArrayOfTextures|RenderTextureWrites|DynamicControlPointCount|ProgrammableSamplePositions|ASTCHDRTextureCompression|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|GFXIndirectCommandBuffers|CMPIndirectCommandBuffers|RasterOrderGroups|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
+        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers(Tier2)?|Indirect(Writable)?Textures|Bfloat16Buffers|SIMDGroupMatrix|TextureCubeArray|ShaderMinLODClamp|ReadWriteTextureCubeArguments|NonZeroTextureWriteLOD|WritableArrayOfTextures|RenderTextureWrites|DynamicControlPointCount|ProgrammableSamplePositions|ASTCHDRTextureCompression|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|GFXIndirectCommandBuffers|CMPIndirectCommandBuffers|RasterOrderGroups|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
         count=$(grep -c '^PASS ' geometry.log || true)
         printf 'geometry passes = %s\n' "$count"
     else
@@ -99,7 +99,7 @@ else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
                       supportsShaderBarycentricCoordinates supportsPullModelInterpolation supportsDepthBoundsTesting supportsArgumentBuffers \
                       supportsArgumentBuffersTier2 supportsIndirectTextures supportsIndirectWritableTextures supportsBfloat16Buffers supportsSIMDGroupMatrix \
-                      supportsTextureCubeArray supportsReadWriteTextureCubeArguments supportsNonZeroTextureWriteLOD \
+                      supportsTextureCubeArray supportsShaderMinLODClamp supportsReadWriteTextureCubeArguments supportsNonZeroTextureWriteLOD \
                       supportsWritableArrayOfTextures supportsRenderTextureWrites supportsDynamicControlPointCount \
                       supportsProgrammableSamplePositions supportsASTCHDRTextureCompression \
                       supportsFunctionPointers supportsFunctionPointersFromRender supportsDynamicLibraries supportsRenderDynamicLibraries supportsBinaryArchives supportsGFXIndirectCommandBuffers supportsCMPIndirectCommandBuffers supportsRasterOrderGroups \
@@ -188,7 +188,7 @@ if [ -x ./astc_textures ]; then
     run video420 20 "$1" video420.bin
     run bc3d 192
     run edges 140 "$1" edges.bin
-    run lod 48 "$1" lod.bin
+    run lod 159 "$1" lod.bin
     run avatars 28 "$1" avatars.bin
     if [ "$1" = check ]; then
         grep '^PASS _neutral ' avatars.log

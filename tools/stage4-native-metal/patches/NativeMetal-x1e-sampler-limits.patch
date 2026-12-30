@@ -1,0 +1,85 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -22,6 +22,12 @@
+ // mip descriptors. Amplified vertex and fragment stages use the same view.
+ inline constexpr uint32_t viewSlot = 205;
+ inline constexpr uint32_t sampleSlot = 206;
++// Read-only aliases for direct/inline and argument-buffer sampler descriptors.
++// Compute uses 193..194 before the mip tables, graphics uses 207..208.
++inline constexpr uint32_t samplerSlot(bool graphics, bool heap) {
++    return (graphics ? sampleSlot : regionSlot) + 1u + unsigned(heap);
++}
++inline constexpr uint32_t computeInternalMask = 7u; // stage-in and both sampler tables
+ inline constexpr uint32_t maxViews = 8;
+ struct View {
+     uint32_t index, count, viewport, layer;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1899,7 +1899,9 @@
+         AirArgMeta internal{};
+         internal.location_index = UINT32_MAX;
+         internal.arg_name = slot == x1e_stage::viewSlot ? "__nm_view" :
+-                            slot == x1e_stage::sampleSlot ? "__nm_samples" : "__nm_patch";
++                            slot == x1e_stage::sampleSlot ? "__nm_samples" :
++                            (slot < x1e_patch::topology || slot > x1e_patch::lastSlot) ? "__nm_sampler_limit" :
++                            "__nm_patch";
+         internal.access = NM_AIR_ACCESS_READ;
+         internal.address_space = 1;
+         record_binding(NM_AIR_BIND_BUFFER_DEVICE, internal, slot);
+@@ -1907,6 +1909,19 @@
+         idx.access = ACCESS_NON_WRITEABLE;
+         idx.align_mul = bits / 8;
+         return _nir_build_load_ssbo(&b_, lanes, bits, make_bindless_handle(stage_desc_set(), slot), offset, idx);
++    }
++
++    nir_def *sample_min_lod(const PointerRef &sampler, nir_def *minimum) {
++        // Adreno's CLP modifier returns zero if the shader's minimum exceeds
++        // the sampler's maximum. Metal gives priority to the sampler range.
++        // TEX_SAMP_1.MAX_LOD is unsigned 4.8, including zero for mip_filter::none.
++        const bool heap = sampler.kind == PtrKind::GlobalAddr;
++        const auto slot = x1e_stage::samplerSlot(entry_.stage != AirStage::Compute, heap);
++        auto *index = heap ? make_clamped_tier2_slot(sampler, 4096u) : nir_imm_int(&b_, sampler.desc_slot);
++        auto *word = patch_read(slot, nir_iadd_imm(&b_, nir_imul_imm(&b_, index, 64), 4), 1, 32);
++        auto *scaled = nir_iand_imm(&b_, nir_ushr_imm(&b_, word, 8), 0xfff);
++        auto *maximum = nir_fmul_imm(&b_, nir_u2f32(&b_, scaled), 1.0f / 256.0f);
++        return nir_fmin(&b_, nir_fmax(&b_, minimum, nir_imm_float(&b_, 0.0f)), maximum);
+     }
+
+     nir_def *view_value(uint32_t offset) {
+@@ -6005,7 +6020,9 @@
+                 if ((emit_op == nir_texop_tex || emit_op == nir_texop_txb) &&
+                     entry_.stage != AirStage::Fragment) {
+                     emit_op = nir_texop_txl;
+-                    emit_lod = emit_min_lod ? emit_min_lod : nir_imm_float(&b_, 0.0f);
++                    // Compute and vertex implicit samples use LOD zero, even
++                    // with a shader minimum. Explicit gradients still clamp.
++                    emit_lod = nir_imm_float(&b_, 0.0f);
+                     emit_bias = nullptr;
+                     emit_min_lod = nullptr;
+                 }
+@@ -6019,7 +6036,10 @@
+                 if (offset_val) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_offset, offset_val));
+                 if (emit_lod) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, emit_lod));
+                 if (emit_bias) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_bias, emit_bias));
+-                if (emit_min_lod) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_min_lod, emit_min_lod));
++                if (emit_min_lod) {
++                    if (opts_.bindless) emit_min_lod = sample_min_lod(smp_ptr, emit_min_lod);
++                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_min_lod, emit_min_lod));
++                }
+                 if (ddx_val && ddy_val) {
+                     srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_ddx, ddx_val));
+                     srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_ddy, ddy_val));
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v79-x1e-cube-faces+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v80-x1e-sampler-limits+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
