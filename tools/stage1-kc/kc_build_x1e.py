@@ -118,9 +118,6 @@ def _stand_in_and_iomfb_compat(kc, image, keep, stand_ins, kext_sites, kext_targ
 module.plistlib.dumps = _compact_plist_dumps
 module.kc_native.link = recording_link
 module.stand_in = _stand_in_and_iomfb_compat
-extra_native = os.environ.get("X1E_TOUCHID_JSON")
-if extra_native and extra_native not in sys.argv:
-    sys.argv.append(extra_native)
 module.main()
 pos_args = [a for a in sys.argv[1:] if not a.startswith("-")]
 output = Path(pos_args[2])

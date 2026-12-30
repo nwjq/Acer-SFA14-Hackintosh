@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #import "AcerNativeTouchID.h"
-#include "AcerKernelAuth.h"
 #include <dispatch/dispatch.h>
 #include <signal.h>
 #include <stdio.h>
@@ -42,11 +41,7 @@ int main(int argc, char **argv) {
             uint32_t freeCount=0;
             if ([sensor performGetFreeIdentityCountCommand:console.st_uid outCount:&freeCount]) result=DEVICE;
             else {
-                struct acer_touchid_status kernel;
-                memset(&kernel,0,sizeof(kernel));
-                BOOL kernelReady=acerTouchIDKernelStatus(&kernel)==0&&kernel.ready;
-                printf("capacity=%u available=%u kernel-acm=%s\n",fingers,freeCount,
-                       kernelReady ? "ready" : "unavailable");
+                printf("capacity=%u available=%u native-authorization=unavailable\n",fingers,freeCount);
                 for (BiometricKitIdentity *ident in [sensor identitiesOfUser:console.st_uid])
                     printf("%s\t%s\n",ident.uuid.UUIDString.UTF8String,ident.name.UTF8String);
             }
