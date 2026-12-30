@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "Metrics.h"
-#include "KeyLight.h"
 #include <CoreFoundation/CFNumber.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
-#include <notify.h>
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <limits.h>
@@ -24,31 +22,6 @@ static const char lampKey[] = "debug.acer_keylight";
 
 int acerKeyboardLight(void) {
     return integer(lampKey);
-}
-
-int acerSetKeyboardLight(int on) {
-    if (on != 0 && on != 1) return EINVAL;
-    return sysctlbyname(lampKey, NULL, NULL, &on, sizeof(on)) ? errno : 0;
-}
-
-int acerRememberKeyboardLight(int on) {
-    if (on != 0 && on != 1) return EINVAL;
-    if (acerSavedLamp() == on) return 0;
-    int fd = acerLampFile(O_WRONLY);
-    if (fd < 0) return errno;
-    char c = '0' + on;
-    int error = write(fd, &c, 1) == 1 ? 0 : EIO;
-    close(fd);
-    return error;
-}
-
-int acerSelectMode(int mode) {
-    if (mode != 1 && mode != 2) return EINVAL;
-    const char *key = "debug.x1e_power_mode";
-    if (sysctlbyname(key, NULL, NULL, &mode, sizeof(mode))) return errno;
-    if (integer(key) != mode) return EIO;
-    (void)notify_post("org.x1e.power-mode"); // x1e-power changes macOS's Low Power Mode to match
-    return 0;
 }
 
 static int stringValue(const char *key, char *value, size_t capacity) {
@@ -239,33 +212,4 @@ AcerReading acerRead(AcerSampler *s, int readFan) {
         IOObjectRelease(battery);
     }
     return r;
-}
-
-// On older Acer drivers a late PWM ramp overwrites the compositor's wake
-// request with the final dimming frame. Replay only this mismatch and only
-// after the internal panel is lit. New drivers queue the request themselves.
-static int backlightValue(CFDictionaryRef diag, CFStringRef key) {
-    CFNumberRef value = CFDictionaryGetValue(diag, key);
-    int number = -1;
-    return value && CFGetTypeID(value) == CFNumberGetTypeID() &&
-           CFNumberGetValue(value, kCFNumberIntType, &number) ? number : -1;
-}
-
-void acerRestoreWakeBrightness(void) {
-    if (integer("debug.x1e_brightness") != 1) return;
-    io_service_t light = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("X1EBacklight"));
-    if (!light) return;
-    CFDictionaryRef diag = IORegistryEntryCreateCFProperty(light, CFSTR("X1EBacklightDiag"), kCFAllocatorDefault, 0);
-    if (diag && CFGetTypeID(diag) == CFDictionaryGetTypeID() &&
-        !CFDictionaryContainsKey(diag, CFSTR("ReplaysWakeRequests"))) {
-        const int level = backlightValue(diag, CFSTR("Level"));
-        const int nits = backlightValue(diag, CFSTR("LastNitsQ16"));
-        if ((level == 20 || level == 21) && nits > (5 << 16) && nits <= (500 << 16) &&
-            backlightValue(diag, CFSTR("MaxRaw")) == 2047) {
-            IORegistryEntrySetCFProperty(light, CFSTR("brightness-nits"),
-                                         CFDictionaryGetValue(diag, CFSTR("LastNitsQ16")));
-        }
-    }
-    if (diag) CFRelease(diag);
-    IOObjectRelease(light);
 }

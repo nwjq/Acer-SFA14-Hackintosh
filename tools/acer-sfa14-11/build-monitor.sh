@@ -4,7 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 src=tools/acer-sfa14-11/monitor
 driver=tools/stage1-kc/native-display
-out=build/acer-monitor
+out=${1:-build/acer-monitor}
+# Do not ship retired launch jobs left over in an incremental build.
+rm -f "$out"/{x1e-power,install-power.sh,org.x1e.power.plist}
 app="$out/宏碁控制台.app"
 contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Resources}
@@ -17,10 +19,13 @@ xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -I"$
     -c "$src/Metrics.c" -o "$out/Metrics.o"
 gpu=(-std=c++17 -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror)
 xcrun clang++ "${gpu[@]}" -c "$src/GPU.cpp" -o "$out/GPU.o"
-bash tools/acer-sfa14-11/build-power.sh "$out"
+xcrun clang -arch arm64 -mmacosx-version-min=14 -O2 -Wall -Wextra -Werror -fobjc-arc \
+    -c tools/acer-sfa14-11/helper/Client.m -o "$out/Client.o"
 xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 -O \
-    -I "$driver" -import-objc-header "$src/Metrics.h" "$src"/{Monitor,Panel,App}.swift "$out/Metrics.o" "$out/GPU.o" \
+    -I "$driver" -import-objc-header "$src/Metrics.h" "$src"/{Monitor,Panel,App}.swift "$out/Metrics.o" "$out/GPU.o" "$out/Client.o" \
     -framework IOKit -o "$contents/MacOS/AcerMonitor"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
+# Use the same xcrun environment as a standalone Helper rebuild.
+env -u SDKROOT bash tools/acer-sfa14-11/helper/build.sh "$out"
 echo "$app"

@@ -13,8 +13,7 @@ static const char path[] = "/Library/Preferences/org.x1e.gpu-curve";
 static const char requestKey[] = "debug.x1e_gpu_uv_curve";
 static const char appliedKey[] = "debug.x1e_gpu_uv_curve_applied";
 
-// launchd can coalesce file changes. Read the last complete pair on every
-// invocation. A temporary choice is valid only within its own boot session.
+// A temporary choice is valid only within its own boot session.
 struct Settings {
     uint32_t startup, live;
     uuid_t session;
@@ -35,12 +34,15 @@ int acerGPUValid(int curve) {
     return 1;
 }
 
+#ifdef ACER_POWER_SERVICE
 static int sessionID(uuid_t id) {
     uuid_string_t text = {};
     size_t n = sizeof(text);
     if (sysctlbyname("kern.bootsessionuuid", text, &n, nullptr, 0)) return errno;
     return text[sizeof(text) - 1] || uuid_parse(text, id) ? EINVAL : 0;
 }
+
+#endif
 
 static int readCurve(const char *key) {
     int value;
@@ -73,6 +75,7 @@ AcerGPU acerGPURead() {
     return state;
 }
 
+#ifdef ACER_POWER_SERVICE
 int acerGPUSet(int curve, int live, int startup) {
     if ((!live && !startup) || !acerGPUValid(curve)) return EINVAL;
     Settings data;
@@ -102,11 +105,6 @@ int acerGPUSet(int curve, int live, int startup) {
     if (!error && startup && fsync(fd)) error = errno;
     close(fd);
     return error;
-}
-
-#ifdef ACER_POWER_SERVICE
-int acerGPUWatch() {
-    return open(path, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC);
 }
 
 int acerGPUApply() {

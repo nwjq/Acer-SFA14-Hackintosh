@@ -401,6 +401,10 @@ int main(int argc, char **argv) {
     (void)argc; (void)argv;
     @autoreleasepool {
         if (geteuid()) return EPERM;
+#ifdef ACER_HELPER
+        extern void acerHelperStart(void);
+        acerHelperStart();
+#endif
         AcerTouchIDServer *server=AcerTouchIDServer.new;
         NSXPCListener *listener=[[NSXPCListener alloc] initWithMachServiceName:@"com.apple.biometrickitd"];
         dispatch_queue_t queue=dispatch_queue_create("org.unixnu.acer.touchid.xpc",DISPATCH_QUEUE_SERIAL);

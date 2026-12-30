@@ -2,6 +2,9 @@
 # Rebuild the SFA14-11 payload from a prepared DEVELOPMENT kernel on macOS.
 set -euo pipefail
 umask 077
+# The control panel needs the runtime curve interface. Voltage selection
+# stays with the saved setting. Keep the single-OPP lab build separate.
+if [[ ${X1E_GPU_UV_TEST:-0} != 1 ]]; then export ACER_GPU_UV_PRESET="${ACER_GPU_UV_PRESET:-1}"; fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 export ROOT
 cd "$ROOT"
@@ -41,7 +44,6 @@ if [[ -n "${ACER_BT_FW_DIR:-}" ]]; then
   bash tools/stage5-bt/build-bluetool-macos.sh
 fi
 mkdir -p "$out"
-bash tools/acer-sfa14-11/build-power.sh "$out"
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/check-hidpi.m -o "$out/check-hidpi"
 cp tools/macos/x1e-powerlog.sh "$out/"

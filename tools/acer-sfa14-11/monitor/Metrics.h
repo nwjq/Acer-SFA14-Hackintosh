@@ -33,7 +33,5 @@ AcerReading acerRead(AcerSampler *state, int readFan);
 int acerSelectMode(int mode);
 int acerKeyboardLight(void);
 int acerSetKeyboardLight(int on);
-int acerRememberKeyboardLight(int on);
-void acerRestoreWakeBrightness(void);
 
 #include "GPU.h"

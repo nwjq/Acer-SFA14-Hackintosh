@@ -26,6 +26,7 @@ objc=("${cc[@]}" -fobjc-arc -framework Foundation -framework IOKit)
     -framework LocalAuthentication -o "$app/Contents/MacOS/AcerUnlock"
 codesign --options runtime -fs - "$app"
 codesign --verify --strict "$app"
+if [[ ${2:-} == --agent-only ]]; then exit 0; fi
 cdhash=$(codesign -dvvv "$app" 2>&1 | sed -n 's/^CDHash=//p')
 [[ $cdhash =~ ^[a-f0-9]{40}$ ]]
 # Use the existing standalone reader, built from the same sources. No changes

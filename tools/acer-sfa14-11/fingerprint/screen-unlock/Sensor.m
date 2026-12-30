@@ -78,13 +78,22 @@
     return YES;
 }
 @end
+
+void acerStartScreenMatch(void) {
+    static Server *server;
+    static NSXPCListener *listener;
+    server = [Server new];
+    listener = [[NSXPCListener alloc] initWithMachServiceName:ACER_MATCH_SERVICE];
+    listener.delegate = server;
+    [listener resume];
+}
+
+#ifndef ACER_HELPER
 int main(void) {
     @autoreleasepool {
         if (geteuid()) return 1;
-        __attribute__((objc_precise_lifetime)) Server *server = [Server new];
-        NSXPCListener *listener = [[NSXPCListener alloc] initWithMachServiceName:ACER_MATCH_SERVICE];
-        listener.delegate = server;
-        [listener resume];
+        acerStartScreenMatch();
         dispatch_main();
     }
 }
+#endif

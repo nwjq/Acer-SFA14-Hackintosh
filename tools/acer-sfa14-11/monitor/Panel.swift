@@ -570,7 +570,7 @@ struct Panel: View {
                     }.labelsHidden().controlSize(.small).fixedSize()
                 }
                 HStack {
-                    Text("登录时打开").font(small)
+                    Text("登录时打开控制台").font(small)
                     Spacer()
                     Toggle("", isOn: Binding(get: { model.openAtLogin }, set: { _ in model.toggleLogin() }))
                         .labelsHidden().toggleStyle(.switch).controlSize(.mini)
@@ -586,7 +586,7 @@ struct Panel: View {
             }
             Spacer()
             Button { NSApp.terminate(nil) } label: {
-                Label("退出", systemImage: "power").contentShape(Rectangle())
+                Label("退出控制台", systemImage: "power").contentShape(Rectangle())
             }
         }.font(small).foregroundStyle(soft).padding(.horizontal, 4)
     }

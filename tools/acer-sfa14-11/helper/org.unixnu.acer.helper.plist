@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>org.unixnu.acer.helper</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/local/libexec/acer-helper/AcerHelper</string>
+  </array>
+  <key>MachServices</key><dict>
+    <key>com.apple.biometrickitd</key><true/>
+    <key>org.unixnu.acer.screen-match</key><true/>
+    <key>org.unixnu.acer.controls</key><true/>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>15</integer>
+</dict></plist>
