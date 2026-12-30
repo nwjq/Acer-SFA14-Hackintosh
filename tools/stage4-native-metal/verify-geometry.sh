@@ -20,7 +20,7 @@ probes=(geometry stage_input strides tessellation mesh icb copybuf gpuicb gpu_in
         argument_buffers mutable_arguments large_arguments shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
-    probes+=(astc_textures srgb packed video420 bc3d edges lod query gather avatars)
+    probes+=(astc_textures srgb packed video420 video422 bc3d edges lod query gather avatars)
     references+=(astc.bin hdr.bin etc.bin video420.bin edges.bin lod.bin query.bin gather.bin avatars.bin)
 fi
 for probe in "${probes[@]}"; do
@@ -194,6 +194,7 @@ if [ -x ./astc_textures ]; then
     fi
     run packed 70
     run video420 20 "$1" video420.bin
+    run video422 144
     run bc3d 192
     run edges 140 "$1" edges.bin
     run lod 159 "$1" lod.bin

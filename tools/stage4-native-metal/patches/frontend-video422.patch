@@ -1,0 +1,251 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -8819,6 +8819,7 @@
+     NMV2Texture *_videoY;
+     NMV2Texture *_videoUV;
+     OSType _videoFormat;
++    NMV2Texture *_packed422;               // read-only RGBA8 decode of a 4:2:2 texture, guarded by _purgeLock
+     NSUInteger _bytesPerImage;
+     NSUInteger _bufferOffset;
+     NSUInteger _baseMipLevel;
+@@ -8873,12 +8874,29 @@
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
+ - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords;
++- (NMV2Texture *)_packed422Image;
+ @end
+
+ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
+     if (!tex) return 1u;
+     if (tex->_hwSampleCount != 0u) return tex->_hwSampleCount;
+     return (tex->_desc && tex->_desc.sampleCount) ? (uint32_t)tex->_desc.sampleCount : 1u;
++}
++
++// MTLPixelFormat.h limits 4:2:2 to 2D textures with one level and an even width.
++static inline bool nm_is_packed422(__unsafe_unretained NMV2Texture *t) {
++    if (t->_nmPixelFormat != NM_FMT_GBGR422 && t->_nmPixelFormat != NM_FMT_BGRG422) return false;
++    return t->_layout == NM_LAYOUT_LINEAR && t->_desc.textureType == MTLTextureType2D &&
++           t->_desc.mipmapLevelCount <= 1 && !(t->_desc.width & 1u) && nm_v2_tex_hw_sample_count(t) == 1u;
++}
++
++// Views in the same format cover the whole surface, so they share one decode.
++static inline NMV2Texture *nm_packed422_root(NMV2Texture *t) {
++    while (NMV2Texture *parent = t->_parentTexture) {
++        if (parent->_nmPixelFormat != t->_nmPixelFormat || !nm_is_packed422(parent)) break;
++        t = parent;
++    }
++    return t;
+ }
+
+ @interface NMV2Heap : NMV2Object <MTLHeap> {
+@@ -12656,7 +12674,8 @@
+         const bool cube = _desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray;
+         const uint32_t mips = _hwDescMips ? _hwDescMips : (uint32_t)_desc.mipmapLevelCount;
+         const uint32_t count = (writable ? mips : 1u) + unsigned(cube);
+-        if (st && count && count <= x1e_mip::levels && [self _packA740Descriptor:dwords[0]]) {
++        NMV2Texture *image = nm_is_packed422(self) ? [self _packed422Image] : self;
++        if (st && count && count <= x1e_mip::levels && [image _packA740Descriptor:dwords[0]]) {
+             for (uint32_t m = 1; m < count; ++m) {
+                 if (![self _packA740DescriptorForMipLevel:m - unsigned(cube) outDwords:dwords[m]]) return MTLResourceID{0};
+             }
+@@ -14031,6 +14050,35 @@
+                                         levels:lvlRange
+                                         slices:slcRange
+                                        swizzle:swiz];
++}
++// The texture shaders read in place of a packed 4:2:2 one. nm_prepare_packed422 fills its storage.
++- (NMV2Texture *)_packed422Image {
++    NMV2_LOCK_RAW(_purgeLock) {
++        if (_packed422) return _packed422;
++    }
++    NMV2Texture *root = nm_packed422_root(self);
++    id<MTLTexture> storage = nil;
++    if (root != self) {
++        NMV2Texture *shared = [root _packed422Image];
++        storage = shared ? shared->_parentTexture : nil;
++    } else {
++        // Shared keeps it linear: command buffers on other queues may sample it while it is refilled
++        // with the same texels, which must not touch UBWC flags.
++        auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++            width:_desc.width height:_desc.height mipmapped:NO];
++        d.storageMode = MTLStorageModeShared;
++        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
++        id<MTLDevice> dev = _device;
++        storage = [dev newTextureWithDescriptor:d];
++    }
++    auto view = (NMV2Texture *)[storage newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
++    if (!view) return nil;
++    view->_gpuReadOnly = YES;
++    memcpy(view->_swizzle, _swizzle, sizeof(_swizzle));
++    NMV2_LOCK_RAW(_purgeLock) {
++        if (!_packed422) _packed422 = view;
++        return _packed422;
++    }
+ }
+ // Single-level descriptor of one mip level, for image stores (adapted from eb81bd3).
+ - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords {
+@@ -28266,6 +28314,108 @@
+     return true;
+ }
+
++static id<MTLComputePipelineState> nm_packed422_pipeline(id<MTLDevice> dev) {
++    NMV2DeviceState *st = nm_v2_state(dev);
++    NSString *key = @"nm-packed422";
++    NMV2_LOCK(st) {
++        if (id<MTLComputePipelineState> pipeline = st->_pipelineCache[key]) return pipeline;
++    }
++    NSString *source = @R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++// src holds the two bytes stored with each pixel: luma and one chroma sample,
++// Cb with the even pixel and Cr with the odd one.
++kernel void nmPacked422(texture2d<float,access::read> src [[texture(0)]],
++                        texture2d<float,access::write> dst [[texture(1)]],
++                        constant uint &lumaByte [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
++    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
++    uint2 even = uint2(p.x & ~1u, p.y);
++    uint2 odd = even + uint2(1,0);
++    uint other = p.x & 1u ? min(even.x + 2u, dst.get_width() - 2u) : max(even.x,2u) - 2u;
++    float2 a = src.read(even).rg, b = src.read(odd).rg;
++    float2 c = src.read(uint2(other,p.y)).rg, d = src.read(uint2(other+1u,p.y)).rg;
++    float2 y = (p.x & 1u) ? b : a;
++    float2 uv = lumaByte ? float2(a.x,b.x) : float2(a.y,b.y);
++    float2 neighbor = lumaByte ? float2(c.x,d.x) : float2(c.y,d.y);
++    // Reconstruct at each luma centre and round half up before filtering.
++    uint2 codes = (uint2(uv*255.f+.5f)*3u + uint2(neighbor*255.f+.5f) + 2u) >> 2;
++    float2 chroma = float2(codes) * (1.f/255.f);
++    dst.write(float4(chroma.y, lumaByte ? y.y : y.x, chroma.x, 1.f), p);
++}
++)MSL";
++    NSError *error = nil;
++    auto library = [dev newLibraryWithSource:source options:nil error:&error];
++    auto fn = [library newFunctionWithName:@"nmPacked422"];
++    auto pipe = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
++    if (pipe) {
++        NMV2_LOCK(st) { st->_pipelineCache[key] = pipe; }
++    }
++    return pipe;
++}
++
++// The Apple GPU filters 4:2:2 as (Cr, Y, Cb, 1) texels with chroma centred between the two luma samples.
++// The X1-85's 4:2:2 formats gave other chroma, also with the midpoint and linear reconstruction bits.
++// Decode to RGBA8 ahead of the encoder's reads and return the texture to bind instead. Uploads, copies
++// and CPU access keep using the packed storage. Returns nil after recording an error.
++template<typename Encoder>
++static NMV2Texture *nm_prepare_packed422(Encoder *encoder, NMV2Texture *t) {
++    constexpr bool render = __is_same(Encoder, NMV2RenderCommandEncoder);
++    NMV2CommandBuffer *cb = encoder->_cmdBuf;
++    if (!cb || !cb->_batch) return nil;
++    auto fail = [&]() -> NMV2Texture * {
++        NMV2_LOCK(cb) {
++            if (!cb->_error) cb->_error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot schedule 4:2:2 conversion");
++        }
++        return nil;
++    };
++    NMV2Texture *image = [t _packed422Image];
++    if (!image) return fail();
++    NMV2Texture *root = nm_packed422_root(t);
++    // Purged contents are undefined, there is nothing to convert.
++    if (!root->_res.token_id || [encoder->_convertedVideo containsObject:root]) return image;
++    for (NMV2Texture *p = root; p; p = p->_parentTexture) nm_v2_sync_buffer_shadow_tex(p);
++    auto pipe = nm_packed422_pipeline(cb->_device);
++    auto bytes = (NMV2Texture *)[root newTextureViewWithPixelFormat:MTLPixelFormatRG8Unorm];
++    if (!pipe || !bytes) return fail();
++    // The view inherits the source's swizzle, but the kernel needs memory order.
++    nm_v2_init_swizzle_from_channels(MTLTextureSwizzleChannelsDefault, bytes->_swizzle);
++    size_t mark = 0;
++    if constexpr (render) {
++        if (nm_v2_batch_patch_mark(cb->_batch, root->_res.token_id, 0, &mark) != NM_V2_OK || !mark) return fail();
++    } else {
++        // The nested dispatch cannot split the batch, so resolve IOSurface conflicts here.
++        std::vector<NMV2CmdPhysAccess> reads;
++        nm_v2_append_texture_accesses(reads, bytes, NO);
++        BOOL split = NO;
++        if (![cb _recordCommandAccesses:reads allowSplit:YES outDidSplit:&split]) return nil;
++        if (split) [encoder _replayDeclaredResourcesToCurrentBatch];
++        if (nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK) return fail();
++    }
++    const uint32_t lumaByte = root->_nmPixelFormat == NM_FMT_BGRG422;
++    auto cs = [NMV2ComputeCommandEncoder new];
++    cs->_cmdBuf = cb;
++    cs->_dispatchType = MTLDispatchTypeSerial;
++    cs->_csBindlessDirty = YES;
++    cs->_patchPrepass = YES;
++    [cs setComputePipelineState:pipe];
++    [cs setBytes:&lumaByte length:sizeof(lumaByte) atIndex:0];
++    [cs setTexture:bytes atIndex:0];
++    [cs setTexture:image->_parentTexture atIndex:1];
++    [cs dispatchThreadgroups:MTLSizeMake((root.width+7)/8, (root.height+7)/8, 1)
++       threadsPerThreadgroup:MTLSizeMake(8,8,1)];
++    [cs endEncoding];
++    if constexpr (render) {
++        if (nm_v2_batch_finish_patch(cb->_batch, mark) != NM_V2_OK) return fail();
++    } else {
++        if (nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK) return fail();
++        [encoder _resetComputeBatchStateOnSplit];
++    }
++    // The contents can change before the next encoder, so remember this for the current one only.
++    if (!encoder->_convertedVideo) encoder->_convertedVideo = [NSMutableSet new];
++    [encoder->_convertedVideo addObject:root];
++    return image;
++}
++
+ @implementation NMV2ComputeCommandEncoder
+ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+     nm_icb::execute(self, buffer, range);
+@@ -28717,6 +28867,7 @@
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
+     if (t->_videoY && !nm_prepare_video(self, t)) return;
++    if (nm_is_packed422(t) && !(t = nm_prepare_packed422(self, t))) return;
+     if (_boundTextures[index] == t) return;
+     _boundTextures[index] = t;
+     if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);
+@@ -28872,6 +29023,10 @@
+     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
+         NMV2Texture *t = (NMV2Texture *)resource;
+         if (t->_videoY && !nm_prepare_video(self, t)) return;
++        if (nm_is_packed422(t)) {
++            if (!(t = nm_prepare_packed422(self, t))) return;
++            resource = t;
++        }
+         if (t->_res.token_id == 0) return;
+         nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
+     } else {
+@@ -31080,6 +31235,7 @@
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
+     if (t->_videoY && !nm_prepare_video(self, t)) return;
++    if (nm_is_packed422(t) && !(t = nm_prepare_packed422(self, t))) return;
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
+@@ -31248,6 +31404,7 @@
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
+     if (t->_videoY && !nm_prepare_video(self, t)) return;
++    if (nm_is_packed422(t) && !(t = nm_prepare_packed422(self, t))) return;
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
+@@ -32623,6 +32780,7 @@
+         }
+     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
+         if (t->_videoY && !nm_prepare_video(self, t)) return;
++        if (nm_is_packed422(t) && !(t = nm_prepare_packed422(self, t))) return;
+         if (t->_res.token_id != 0) {
+             const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot ||
+                                     t->_plane1ShadowRoot || t->_iosurfaceRoot || t->_iosurface ||
+@@ -33433,7 +33591,10 @@
+     if (!cs)
+         return;
+     NMV2Texture *t = nm_v2_as_texture(texture);
+-    if (t && t->_videoY) {
++    if (t && nm_is_packed422(t)) {
++        t = nm_prepare_packed422(self, t);
++        if (!t) return;
++    } else if (t && t->_videoY) {
+         if (!nm_prepare_video(self, t))
+             return;
+         cs->_convertedVideo = _convertedVideo;
