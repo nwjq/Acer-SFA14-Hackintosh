@@ -34,7 +34,10 @@ static unsigned cases, failures;
 static void report(const char *kind, unsigned n, bool ok, double worst = 0) {
     cases++;
     failures += !ok;
-    printf("%s %u-channel %s max=%.6g\n", ok ? "PASS" : "FAIL", n, kind, worst);
+    if (n)
+        printf("%s %u-channel %s max=%.6g\n", ok ? "PASS" : "FAIL", n, kind, worst);
+    else
+        printf("%s %s\n", ok ? "PASS" : "FAIL", kind);
 }
 static double decode(double v) { return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); }
 static double encode(double v) { return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055; }
@@ -196,10 +199,10 @@ static void mip(unsigned n, MTLPixelFormat fmt) {
     report("mip", n, peak <= 2, peak);
 }
 // Compare Metal's own descriptions against the same device without the
-// two format-specific answers. Include private video and reserved slots.
+// format-specific answers. Include private video and reserved slots.
 // No textures are created for the unsupported formats.
 struct Info {
-    uint64_t label, flags, bytes, stride, components, width, height;
+    uint64_t label, flags, kind, bytes, components, width, height;
 };
 using GetInfo = Info (*)(id, MTLPixelFormat);
 @interface BaselineDevice : NSObject
@@ -227,11 +230,21 @@ static void validateFormats() {
         Info a = query(device, fmt);
         if (i == MTLPixelFormatR8Unorm_sRGB || i == MTLPixelFormatRG8Unorm_sRGB) {
             unsigned n = i == MTLPixelFormatR8Unorm_sRGB ? 1 : 2;
-            report("sRGB metadata", n, a.flags && a.bytes == n && a.stride == n);
+            report("sRGB metadata", n, a.flags && a.kind == n && a.bytes == n);
+            continue;
+        }
+        if (i == 170 || i == 172 || i == 174 || i == 176 || (i >= 178 && i <= 183)) {
+            unsigned size = (i >= 174 && i <= 179) ? 16 : 8;
+            bool color = i == 179 || i == 181 || i == 183;
+            char name[40];
+            snprintf(name, sizeof name, "ETC2/EAC metadata %u", i);
+            report(name, 0,
+                   a.flags == (color ? 0x30c05 : 0x30405) && a.bytes == size && a.components == 4 && a.width == 4 &&
+                       a.height == 1);
             continue;
         }
         Info b = query(baseline, fmt);
-        if (a.flags != b.flags || a.bytes != b.bytes || a.stride != b.stride || a.components != b.components ||
+        if (a.flags != b.flags || a.bytes != b.bytes || a.kind != b.kind || a.components != b.components ||
             a.width != b.width || a.height != b.height) {
             if (!changed)
                 fprintf(stderr, "unrelated format changed: %u\n", i);

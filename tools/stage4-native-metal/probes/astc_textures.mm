@@ -5,6 +5,7 @@
 //
 // Decodes the same ASTC blocks on both machines: all 14 block sizes in LDR and sRGB, 7 levels, 2 slices, and four ways to
 // fill the texture. Add "hdr" after the reference path to test HDR with FP16 readback instead.
+// Add "etc2" to cover all 10 ETC2/EAC encodings, including signed channels, with the same copy paths.
 // Every texel is read once and sampled once with a linear filter, and every level is copied back.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -54,7 +55,7 @@ static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> decode;
 
-static bool hdr;
+static bool hdr, etc2;
 static uint64_t seed;
 static uint64_t next() {
     uint64_t z = (seed += 0x9E3779B97F4A7C15ull);
@@ -137,47 +138,63 @@ static int channelDifference(uint32_t a, uint32_t b) {
     return worst;
 }
 
-// Direct FP16 reads must match the reference exactly. For filtering, check each GPU
+// Direct FP16 reads must match the reference exactly, except for hardware sRGB
+// conversion (up to one 8-bit step). For filtering, check each GPU
 // against bilinear interpolation at (0.3, 0.3) within the four texels. At an HDR
 // edge, a single 1/256 change in a filter weight can exceed a constant tolerance.
-struct HDRPixel { _Float16 read[4], filtered[4]; };
-static_assert(sizeof(HDRPixel) == 16);
+struct FloatPixel { _Float16 read[4], filtered[4]; };
+static_assert(sizeof(FloatPixel) == 16);
 
-static bool checkHDR(MTLPixelFormat format, Fill fill, const std::vector<Region> &regions,
+static bool checkFloat(MTLPixelFormat format, Fill fill, const std::vector<Region> &regions,
                      const void *output, const std::vector<uint32_t> &want, bool copied) {
-    const auto *pixels = static_cast<const HDRPixel *>(output);
+    const auto *pixels = static_cast<const FloatPixel *>(output);
     const _Float16 known[] = {.25f, 2.f, 8.f, 1.f};
     size_t wrong = 0, filtered = 0;
-    float worst = 0;
+    const bool srgb = format == MTLPixelFormatEAC_RGBA8_sRGB || format == MTLPixelFormatETC2_RGB8_sRGB ||
+                      format == MTLPixelFormatETC2_RGB8A1_sRGB;
+    const bool snorm = format == MTLPixelFormatEAC_R11Snorm || format == MTLPixelFormatEAC_RG11Snorm;
+    bool negative = false, positive = false;
+    float worst = 0, readError = 0, linearError = 0;
     for (const Region &r : regions) {
         // Every level and slice begins with a known, bright void extent.
-        wrong += std::memcmp(pixels[r.first].read, known, sizeof known) != 0;
+        if (hdr) wrong += std::memcmp(pixels[r.first].read, known, sizeof known) != 0;
         for (unsigned y = 0; y < r.h; ++y) for (unsigned x = 0; x < r.w; ++x) {
             const size_t i = r.first + y * r.w + x;
             const unsigned dx = x + 1 < r.w ? 1 : 0, dy = y + 1 < r.h ? r.w : 0;
-            wrong += std::memcmp(pixels[i].read, want.data() + 4 * i, sizeof known) != 0;
+            FloatPixel expected;
+            memcpy(&expected, want.data() + 4 * i, sizeof expected);
+            if (!srgb) wrong += std::memcmp(pixels[i].read, expected.read, sizeof known) != 0;
             for (unsigned c = 0; c < 4; ++c) {
                 const float p = pixels[i].read[c], q = pixels[i + dx].read[c];
                 const float s = pixels[i + dy].read[c], t = pixels[i + dx + dy].read[c];
+                negative |= p < -.25f;
+                positive |= c < 3 && p > .25f;
+                if (srgb) {
+                    float delta = std::fabs(p - expected.read[c]);
+                    readError = std::max(readError, delta);
+                    wrong += !(delta <= (c == 3 ? 0.f : 1.f / 255));
+                }
                 const float v = .49f * p + .21f * (q + s) + .09f * t;
                 const float error = std::fabs(float(pixels[i].filtered[c]) - v);
                 const float gradient = std::max(std::fabs(q - p), std::fabs(t - s))
                                      + std::max(std::fabs(s - p), std::fabs(t - q));
                 const float rounding = .001f * std::max(1.f, std::fabs(v));
+                linearError = std::max(linearError, error);
                 filtered += !(error <= rounding + gradient / 256.f);
                 if (gradient > 0) worst = std::max(worst, (error - rounding) / gradient);
             }
         }
     }
-    const bool ok = copied && !wrong && !filtered;
+    const bool ok = copied && !wrong && !filtered && (!etc2 || (positive && negative == snorm));
     if (!ok || fill == ReplaceRegion)
-        printf("%3lu %-13s %s copied=%d read_errors=%zu filter_errors=%zu max_weight_error=%g\n",
-               (unsigned long)format, kFillName[fill], ok ? "ok" : "FAIL", copied, wrong, filtered, worst);
+        printf("%3lu %-13s %s copied=%d read_errors=%zu filter_errors=%zu max_weight_error=%g direct=%g bilinear=%g\n",
+               (unsigned long)format, kFillName[fill], ok ? "ok" : "FAIL", copied, wrong, filtered, worst, readError, linearError);
     return ok;
 }
 
+template<class Storage>
 static bool run(MTLPixelFormat format, unsigned bw, unsigned bh, Fill fill, const std::vector<Region> &regions,
-                const std::vector<Block> &blocks, std::vector<uint32_t> &want, bool record) {
+                const std::vector<Storage> &blocks, std::vector<uint32_t> &want, bool record) {
     auto *d = describe(format, kWidth, kHeight, kSlices, kLevels);
     d.storageMode = fill == ReplaceRegion ? MTLStorageModeShared : MTLStorageModePrivate;
     id<MTLHeap> heap = nil;
@@ -200,7 +217,7 @@ static bool run(MTLPixelFormat format, unsigned bw, unsigned bh, Fill fill, cons
         return false;
     }
 
-    const size_t bytes = blocks.size() * sizeof(Block);
+    const size_t bytes = blocks.size() * sizeof(Storage);
     id<MTLBuffer> in = [device newBufferWithBytes:blocks.data() length:bytes options:0];
     id<MTLBuffer> back = [device newBufferWithLength:bytes options:0];
     id<MTLBuffer> out = [device newBufferWithLength:want.size() * sizeof(uint32_t) options:0];
@@ -210,12 +227,12 @@ static bool run(MTLPixelFormat format, unsigned bw, unsigned bh, Fill fill, cons
         for (const Region &r : regions)
             [t replaceRegion:MTLRegionMake2D(0, 0, r.w, r.h) mipmapLevel:r.level slice:r.slice
                    withBytes:reinterpret_cast<const uint8_t *>(blocks.data()) + r.offset
-                 bytesPerRow:r.across * sizeof(Block) bytesPerImage:r.across * r.down * sizeof(Block)];
+                 bytesPerRow:r.across * sizeof(Storage) bytesPerImage:r.across * r.down * sizeof(Storage)];
     } else {
         id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
         for (const Region &r : regions)
-            [b copyFromBuffer:in sourceOffset:r.offset sourceBytesPerRow:r.across * sizeof(Block)
-                 sourceBytesPerImage:r.across * r.down * sizeof(Block) sourceSize:MTLSizeMake(r.w, r.h, 1)
+            [b copyFromBuffer:in sourceOffset:r.offset sourceBytesPerRow:r.across * sizeof(Storage)
+                 sourceBytesPerImage:r.across * r.down * sizeof(Storage) sourceSize:MTLSizeMake(r.w, r.h, 1)
                        toTexture:upload destinationSlice:r.slice destinationLevel:r.level destinationOrigin:zero];
         if (fill == TextureCopy)
             for (const Region &r : regions)
@@ -230,8 +247,8 @@ static bool run(MTLPixelFormat format, unsigned bw, unsigned bh, Fill fill, cons
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     for (const Region &r : regions)
         [b copyFromTexture:t sourceSlice:r.slice sourceLevel:r.level sourceOrigin:zero sourceSize:MTLSizeMake(r.w, r.h, 1)
-                       toBuffer:back destinationOffset:r.offset destinationBytesPerRow:r.across * sizeof(Block)
-         destinationBytesPerImage:r.across * r.down * sizeof(Block)];
+                       toBuffer:back destinationOffset:r.offset destinationBytesPerRow:r.across * sizeof(Storage)
+         destinationBytesPerImage:r.across * r.down * sizeof(Storage)];
     [b endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -239,7 +256,7 @@ static bool run(MTLPixelFormat format, unsigned bw, unsigned bh, Fill fill, cons
     auto *got = static_cast<const uint32_t *>(out.contents);
     if (!got || !back || cb.status != MTLCommandBufferStatusCompleted) return false;
     if (record) memcpy(want.data(), got, out.length);
-    if (hdr) return checkHDR(format, fill, regions, got, want, !memcmp(back.contents, blocks.data(), bytes));
+    if (hdr || etc2) return checkFloat(format, fill, regions, got, want, !memcmp(back.contents, blocks.data(), bytes));
     size_t wrong[2] = {};
     int worst[2] = {};
     for (size_t n = 0; n < want.size(); n++) {
@@ -256,12 +273,50 @@ static bool run(MTLPixelFormat format, unsigned bw, unsigned bh, Fill fill, cons
     return ok;
 }
 
+template<class Storage>
+static int runETC2(MTLPixelFormat format, FILE *ref, bool write) {
+    std::vector<Storage> blocks;
+    std::vector<Region> regions;
+    seed = format;
+    uint32_t texels = 0;
+    for (unsigned level=0; level<kLevels; ++level) for (unsigned slice=0; slice<kSlices; ++slice) {
+        Region r = {level, slice, std::max(1u, kWidth >> level), std::max(1u, kHeight >> level)};
+        r.across = (r.w + 3) / 4;
+        r.down = (r.h + 3) / 4;
+        r.offset = blocks.size()*sizeof(Storage);
+        r.first = texels;
+        texels += r.w*r.h;
+        for (unsigned n=0; n<r.across*r.down; ++n) {
+            Storage data{};
+            for (size_t i=0; i<sizeof(Storage); i+=8) {
+                uint64_t word = next();
+                // -128 is reserved as a signed EAC base codeword.
+                if ((format == MTLPixelFormatEAC_R11Snorm || format == MTLPixelFormatEAC_RG11Snorm) &&
+                    (word & 255) == 128) ++word;
+                memcpy(reinterpret_cast<uint8_t *>(&data)+i, &word, 8);
+            }
+            blocks.push_back(data);
+        }
+        regions.push_back(r);
+    }
+    std::vector<uint32_t> want(size_t(texels)*4);
+    if (!write && fread(want.data(), sizeof(uint32_t), want.size(), ref) != want.size()) return -1;
+    int good = 0;
+    for (int fill = 0; fill < FillCount; ++fill) @autoreleasepool {
+        const bool record = write && fill == ReplaceRegion;
+        good += run(format, 4, 4, Fill(fill), regions, blocks, want, record);
+        if (record && fwrite(want.data(), sizeof(uint32_t), want.size(), ref) != want.size()) return -1;
+    }
+    return good;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     hdr = argc == 4 && !strcmp(argv[3], "hdr");
-    if (hdr) --argc;
+    etc2 = argc == 4 && !strcmp(argv[3], "etc2");
+    if (hdr || etc2) --argc;
     const bool write = argc == 3 && !strcmp(argv[1], "write");
     if (!write && (argc != 3 || strcmp(argv[1], "check"))) {
-        fprintf(stderr, "usage: %s write|check ref.bin [hdr]\n", argv[0]);
+        fprintf(stderr, "usage: %s write|check ref.bin [hdr|etc2]\n", argv[0]);
         return 2;
     }
     FILE *ref = fopen(argv[2], write ? "wb" : "rb");
@@ -270,11 +325,22 @@ int main(int argc, char **argv) { @autoreleasepool {
     queue = [device newCommandQueue];
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:kSource options:nil error:&error];
-    decode = [device newComputePipelineStateWithFunction:[library newFunctionWithName:hdr ? @"decodeHDR" : @"decode"] error:&error];
+    decode = [device newComputePipelineStateWithFunction:[library newFunctionWithName:(hdr || etc2) ? @"decodeHDR" : @"decode"] error:&error];
     if (!decode) { printf("no pipeline: %s\n", error.localizedDescription.UTF8String); return 2; }
 
     int total = 0, good = 0;
-    for (const Format &f : kFormats) for (const bool sRGB : {true, false}) {
+    if (etc2) {
+        for (auto format : {MTLPixelFormatEAC_R11Unorm, MTLPixelFormatEAC_R11Snorm, MTLPixelFormatEAC_RG11Unorm,
+                            MTLPixelFormatEAC_RG11Snorm, MTLPixelFormatEAC_RGBA8, MTLPixelFormatEAC_RGBA8_sRGB,
+                            MTLPixelFormatETC2_RGB8, MTLPixelFormatETC2_RGB8_sRGB,
+                            MTLPixelFormatETC2_RGB8A1, MTLPixelFormatETC2_RGB8A1_sRGB}) {
+            bool wide = format >= MTLPixelFormatEAC_RG11Unorm && format <= MTLPixelFormatEAC_RGBA8_sRGB;
+            int result = wide ? runETC2<Block>(format, ref, write) : runETC2<uint64_t>(format, ref, write);
+            if (result < 0) return 2;
+            good += result;
+            total += FillCount;
+        }
+    } else for (const Format &f : kFormats) for (const bool sRGB : {true, false}) {
         if (hdr && sRGB) continue;
         const MTLPixelFormat format = hdr ? f.HDR : sRGB ? f.sRGB : f.LDR;
         seed = format;
@@ -324,7 +390,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             if (record) fwrite(want.data(), sizeof(uint32_t), want.size(), ref);
         }
     }
-    if (!write && fgetc(ref) != EOF) { puts("trailing ASTC reference data"); return 2; }
+    if (!write && fgetc(ref) != EOF) { puts("trailing texture reference data"); return 2; }
     if (ferror(ref)) { perror(argv[2]); return 2; }
     if (fclose(ref)) { perror(argv[2]); return 2; }
     printf("%s %d of %d\n", good == total ? "PASS" : "FAIL", good, total);

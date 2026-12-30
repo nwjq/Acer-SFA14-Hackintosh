@@ -21,7 +21,7 @@ probes=(geometry stage_input tessellation depth_bounds barycentric interpolants 
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
     probes+=(astc_textures srgb avatars)
-    references+=(astc.bin hdr.bin avatars.bin)
+    references+=(astc.bin hdr.bin etc.bin avatars.bin)
 fi
 for probe in "${probes[@]}"; do
     flags=(-framework Foundation -framework Metal -framework IOSurface)
@@ -121,8 +121,9 @@ fi
 if [ -x ./astc_textures ]; then
     run astc_textures 112 "$1" astc.bin
     run astc_textures 56 "$1" hdr.bin hdr
+    run astc_textures 40 "$1" etc.bin etc2
     if [ "$1" = check ]; then
-        run srgb 31 --x1e
+        run srgb 41 --x1e
     else
         run srgb 27
     fi

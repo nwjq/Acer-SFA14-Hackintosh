@@ -34,6 +34,7 @@
 #                          (BSD-2-Clause-Patent) reports that family to every process
 #                        + graphics layers from patch-draw through pull-interpolation, with matching frontend patches:
 #                          patch domains, stage inputs, barycentrics, depth/stencil resolves and mip stores
+#                        + ASTC HDR and ETC2/EAC hardware texture decoding, with frontend-format-queries.patch
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -101,14 +102,17 @@ fixes=()
 for fix in astc cache-tracking linear-row-copy lrz-stale-depth; do
   fixes+=("$WORK/patches/NativeMetal-x1e-fix-$fix.patch")
 done
-# The HDR mapping extends the original ASTC hunk. Check both revisions
-# so an existing LDR-only build can upgrade without replaying the series.
+# The texture mappings extend the original ASTC hunks. Accept trees
+# prepared before either extension without replaying overlapping patches.
 hdr="$WORK/patches/NativeMetal-x1e-astc-hdr.patch"
-if ! cat "${fixes[@]}" "$hdr" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
-  if cat "${fixes[@]}" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
-    git -C src apply --whitespace=nowarn "$hdr"
+etc="$WORK/patches/NativeMetal-x1e-etc2.patch"
+if ! cat "${fixes[@]}" "$hdr" "$etc" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
+  if cat "${fixes[@]}" "$hdr" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
+    git -C src apply --whitespace=nowarn "$etc"
+  elif cat "${fixes[@]}" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
+    cat "$hdr" "$etc" | git -C src apply --whitespace=nowarn
   else
-    cat "${fixes[@]}" "$hdr" | git -C src apply --whitespace=nowarn
+    cat "${fixes[@]}" "$hdr" "$etc" | git -C src apply --whitespace=nowarn
   fi
 fi
 

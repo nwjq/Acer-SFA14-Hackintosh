@@ -1,0 +1,98 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -33396,6 +33396,85 @@
+     unsigned char update;
+ };
+
++// Metal gates some format descriptions on Apple1. Without a description
++// texture loaders quietly select linear views for sRGB masks, or reject
++// ETC2/EAC assets. Limit the compatibility answer to these queries. Never
++// report Apple1 to applications or change unrelated formats (e.g. video).
++//
++// macOS 27 uses separate supportsFamily: call sites for each format group.
++// Learn them once from Metal itself, without patching it or persisting PCs.
++namespace x1e_formats {
++struct Sites {
++    // Two 13-site sRGB groups, eight 3-site ETC2/EAC groups. Signed and
++    // unsigned EAC R share a group, as do signed and unsigned EAC RG.
++    uintptr_t addresses[2*13+8*3]{};
++    unsigned count = 0;
++    bool contains(uintptr_t address) const {
++        return std::binary_search(addresses, addresses + count, address);
++    }
++    bool add(uintptr_t address) {
++        if (!address || count == sizeof addresses / sizeof *addresses || contains(address)) return false;
++        unsigned i = count++;
++        while (i && addresses[i - 1] > address) {
++            addresses[i] = addresses[i - 1];
++            --i;
++        }
++        addresses[i] = address;
++        return true;
++    }
++};
++// Metal.framework on arm64 returns seven 64-bit words indirectly.
++struct FormatInfo {
++    uint64_t name, flags, kind, bytes, components, width, height;
++};
++using Query = FormatInfo (*)(id, MTLPixelFormat);
++}
++@interface X1EFormatProbe : NSObject {
++@public
++    x1e_formats::Sites sites;
++    bool invalid;
++}
++@end
++@implementation X1EFormatProbe
++- (BOOL)supportsFamily:(MTLGPUFamily)family {
++    if (family != MTLGPUFamilyApple1)
++        return family == MTLGPUFamilyMac2 || family == MTLGPUFamilyCommon1 ||
++               family == MTLGPUFamilyCommon2 || family == MTLGPUFamilyCommon3;
++    const void *p = __builtin_extract_return_addr(__builtin_return_address(0));
++    if (!sites.add(reinterpret_cast<uintptr_t>(p))) invalid = true;
++    return YES;
++}
++@end
++static bool x1e_format_query(const void *pc) {
++    static const auto sites = []() -> x1e_formats::Sites {
++        auto query = reinterpret_cast<x1e_formats::Query>(dlsym(RTLD_DEFAULT,"MTLPixelFormatGetInfoForDevice"));
++        if (!query || [[NSProcessInfo processInfo] operatingSystemVersion].majorVersion != 27) return {};
++        x1e_formats::Sites valid{};
++        @try {
++            auto probe = [X1EFormatProbe new];
++            auto collect = [&](MTLPixelFormat format, unsigned bytes, unsigned calls) {
++                const unsigned before = probe->sites.count;
++                auto info = query(probe, format);
++                return !probe->invalid && probe->sites.count == before + calls && info.flags && info.bytes == bytes;
++            };
++            // If the query shape changes, keep the default response for that group.
++            if (collect(MTLPixelFormatR8Unorm_sRGB, 1, 13) && collect(MTLPixelFormatRG8Unorm_sRGB, 2, 13))
++                valid = probe->sites;
++            probe->sites = valid;
++            probe->invalid = false;
++            if (collect(MTLPixelFormatEAC_R11Unorm, 8, 3) && collect(MTLPixelFormatEAC_RG11Unorm, 16, 3) &&
++                collect(MTLPixelFormatEAC_RGBA8, 16, 3) && collect(MTLPixelFormatEAC_RGBA8_sRGB, 16, 3) &&
++                collect(MTLPixelFormatETC2_RGB8, 8, 3) && collect(MTLPixelFormatETC2_RGB8_sRGB, 8, 3) &&
++                collect(MTLPixelFormatETC2_RGB8A1, 8, 3) && collect(MTLPixelFormatETC2_RGB8A1_sRGB, 8, 3))
++                valid = probe->sites;
++        } @catch (NSException *) {
++            return valid;
++        }
++        return valid;
++    }();
++    return sites.contains(reinterpret_cast<uintptr_t>(pc));
++}
++
+ @interface NMV2TargetDeviceArchitecture : NSObject
+ @end
+ @implementation NMV2TargetDeviceArchitecture
+@@ -34040,6 +34119,8 @@
+             [[fallthrough]];
+         }
+         default: {
++            if (gpuFamily == MTLGPUFamilyApple1 &&
++                x1e_format_query(__builtin_extract_return_addr(__builtin_return_address(0)))) return YES;
+             static const int sTestAppleFam = []() {
+                 const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
+                 return (e && e[0]) ? atoi(e) : 0;

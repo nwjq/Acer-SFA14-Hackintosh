@@ -1,0 +1,323 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/etc2_a740.hpp b/cpp/pm4-a740/include/pm4_a740/etc2_a740.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/include/pm4_a740/etc2_a740.hpp
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstdint>
++#include "native_metal/resource_contract.h"
++
++// ETC2 and EAC use 4x4 blocks. Use the same byte size to plan tiled
++// allocations, emit texture descriptors and select raw integer blits.
++constexpr uint32_t nm_a740_etc2_bytes(uint16_t fmt) {
++    switch (fmt) {
++        case NM_FMT_EAC_R11_UNORM:
++        case NM_FMT_EAC_R11_SNORM:
++        case NM_FMT_ETC2_RGB8:
++        case NM_FMT_ETC2_RGB8_SRGB:
++        case NM_FMT_ETC2_RGB8A1:
++        case NM_FMT_ETC2_RGB8A1_SRGB:
++            return 8;
++        case NM_FMT_EAC_RG11_UNORM:
++        case NM_FMT_EAC_RG11_SNORM:
++        case NM_FMT_EAC_RGBA8:
++        case NM_FMT_EAC_RGBA8_SRGB:
++            return 16;
++        default:
++            return 0;
++    }
++}
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -4,6 +4,7 @@
+ // and Mesa 85fda3b36405 `fd6_view.cc` + `tu_sampler.cc`.
+
+ #include "pm4_a740/astc_a740.hpp"
++#include "pm4_a740/etc2_a740.hpp"
+ #include "pm4_a740/fail_site.hpp"
+ #include "pm4_a740/descriptors_a740.h"
+ #include "pm4_a740/mesa_a740_regs.hpp"
+@@ -32,7 +33,7 @@
+         case NM_FMT_BC7_RGBA_UNORM_SRGB:
+             return true;
+         default:
+-            return nm_a740_is_astc(fmt);
++            return nm_a740_is_astc(fmt) || nm_a740_etc2_bytes(fmt);
+     }
+ }
+
+@@ -239,6 +240,34 @@
+             return true;
+         case NM_FMT_BGRG422:
+             hw_fmt = FMT6_G8R8B8R8_422_UNORM;
++            return true;
++        // Mesa fd6_format_table.c uses WZYX for all seven native ETC2 encodings.
++        case NM_FMT_EAC_R11_UNORM:
++            hw_fmt = FMT6_ETC2_R11_UNORM;
++            return true;
++        case NM_FMT_EAC_R11_SNORM:
++            hw_fmt = FMT6_ETC2_R11_SNORM;
++            return true;
++        case NM_FMT_EAC_RG11_UNORM:
++            hw_fmt = FMT6_ETC2_RG11_UNORM;
++            return true;
++        case NM_FMT_EAC_RG11_SNORM:
++            hw_fmt = FMT6_ETC2_RG11_SNORM;
++            return true;
++        case NM_FMT_EAC_RGBA8:
++        case NM_FMT_EAC_RGBA8_SRGB:
++            srgb = fmt == NM_FMT_EAC_RGBA8_SRGB;
++            hw_fmt = FMT6_ETC2_RGBA8;
++            return true;
++        case NM_FMT_ETC2_RGB8:
++        case NM_FMT_ETC2_RGB8_SRGB:
++            srgb = fmt == NM_FMT_ETC2_RGB8_SRGB;
++            hw_fmt = FMT6_ETC2_RGB8;
++            return true;
++        case NM_FMT_ETC2_RGB8A1:
++        case NM_FMT_ETC2_RGB8A1_SRGB:
++            srgb = fmt == NM_FMT_ETC2_RGB8A1_SRGB;
++            hw_fmt = FMT6_ETC2_RGB8A1;
+             return true;
+         // Desktop BC1-BC7 4x4 block-compressed formats (Mesa 85fda3b36405 fd6_format_table.c:308-329).
+         case NM_FMT_BC1_RGBA:
+@@ -413,7 +442,7 @@
+         case NM_FMT_BC6H_RGB_UFLOAT:
+         case NM_FMT_BC7_RGBA_UNORM:
+         case NM_FMT_BC7_RGBA_UNORM_SRGB:   return 16u;
+-        default:                           return nm_a740_is_astc(fmt) ? NM_A740_ASTC_BLOCK_BYTES : 0u;
++        default:                           return nm_a740_is_astc(fmt) ? NM_A740_ASTC_BLOCK_BYTES : nm_a740_etc2_bytes(fmt);
+     }
+ }
+
+@@ -452,6 +481,12 @@
+     base[2] = A6XX_TEX_Z;
+     base[3] = A6XX_TEX_W;
+     switch (fmt) {
++        case NM_FMT_EAC_R11_UNORM:
++        case NM_FMT_EAC_R11_SNORM:
++        case NM_FMT_EAC_RG11_UNORM:
++        case NM_FMT_EAC_RG11_SNORM:
++        case NM_FMT_ETC2_RGB8:
++        case NM_FMT_ETC2_RGB8_SRGB:
+         case NM_FMT_R8_UNORM:
+         case NM_FMT_R8_UNORM_SRGB:
+         case NM_FMT_R8_SNORM:
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "pm4_a740/astc_a740.hpp"
++#include "pm4_a740/etc2_a740.hpp"
+ #include "pm4_a740/fail_site.hpp"
+ #include "pm4_a740/descriptors_a740.h"
+ #include "pm4_a740/ib_writer.hpp"
+@@ -243,6 +244,10 @@
+ // block-compressed BC1-BC7 textures reinterpret each block as an uncompressed integer texel
+ // of matching byte width (8B -> RG32_UINT, 16B -> RGBA32_UINT) in block coordinates.
+ uint16_t compressed_raw_copy_format(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
++    if (const uint32_t bytes = nm_a740_etc2_bytes(fmt)) {
++        bw_out = bh_out = 4u;
++        return bytes == 8 ? NM_FMT_RG32_UINT : NM_FMT_RGBA32_UINT;
++    }
+     switch (fmt) {
+         case NM_FMT_BC1_RGBA:
+         case NM_FMT_BC1_RGBA_SRGB:
+@@ -458,6 +463,8 @@
+ }
+
+ [[maybe_unused]] uint16_t bc_raw_copy_alias_format(uint16_t fmt) {
++    if (const uint32_t bytes = nm_a740_etc2_bytes(fmt))
++        return bytes == 8 ? NM_FMT_RG32_UINT : NM_FMT_RGBA32_UINT;
+     switch (fmt) {
+         case NM_FMT_BC1_RGBA:
+         case NM_FMT_BC1_RGBA_SRGB:
+diff --git a/cpp/pm4-a740/src/ubwc_a740.cpp b/cpp/pm4-a740/src/ubwc_a740.cpp
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -4,6 +4,7 @@
+ // and golden A740 captures (`01_desktop_idle__pid169__sub1.txt:804,995`).
+
+ #include "pm4_a740/astc_a740.hpp"
++#include "pm4_a740/etc2_a740.hpp"
+ #include "pm4_a740/fail_site.hpp"
+ #include "pm4_a740/ubwc_a740.h"
+ #include "pm4_a740/mesa_a740_regs.hpp"
+@@ -68,7 +69,7 @@
+         case NM_FMT_BC7_RGBA_UNORM_SRGB:
+             return true;
+         default:
+-            return nm_a740_is_astc(fmt);
++            return nm_a740_is_astc(fmt) || nm_a740_etc2_bytes(fmt);
+     }
+ }
+
+@@ -143,7 +144,7 @@
+         case NM_FMT_BC6H_RGB_UFLOAT:
+         case NM_FMT_BC7_RGBA_UNORM:
+         case NM_FMT_BC7_RGBA_UNORM_SRGB:    return 16u;
+-        default:                            return nm_a740_is_astc(fmt) ? NM_A740_ASTC_BLOCK_BYTES : 0u;
++        default:                            return nm_a740_is_astc(fmt) ? NM_A740_ASTC_BLOCK_BYTES : nm_a740_etc2_bytes(fmt);
+     }
+ }
+
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -352,6 +352,12 @@
+         || pixel_format == PixelFormat::Rgba16Sint as u16
+         || pixel_format == PixelFormat::Rgba16Float as u16
+         || pixel_format == PixelFormat::Bc1Rgba as u16
++        || pixel_format == PixelFormat::EacR11Unorm as u16
++        || pixel_format == PixelFormat::EacR11Snorm as u16
++        || pixel_format == PixelFormat::Etc2Rgb8 as u16
++        || pixel_format == PixelFormat::Etc2Rgb8Srgb as u16
++        || pixel_format == PixelFormat::Etc2Rgb8a1 as u16
++        || pixel_format == PixelFormat::Etc2Rgb8a1Srgb as u16
+         || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
+         || pixel_format == PixelFormat::Bc4RUnorm as u16
+         || pixel_format == PixelFormat::Bc4RSnorm as u16
+@@ -361,6 +367,10 @@
+         || pixel_format == PixelFormat::Rgba32Sint as u16
+         || pixel_format == PixelFormat::Rgba32Float as u16
+         || pixel_format == PixelFormat::Bc2Rgba as u16
++        || pixel_format == PixelFormat::EacRg11Unorm as u16
++        || pixel_format == PixelFormat::EacRg11Snorm as u16
++        || pixel_format == PixelFormat::EacRgba8 as u16
++        || pixel_format == PixelFormat::EacRgba8Srgb as u16
+         || pixel_format == PixelFormat::Bc2RgbaSrgb as u16
+         || pixel_format == PixelFormat::Bc3Rgba as u16
+         || pixel_format == PixelFormat::Bc3RgbaSrgb as u16
+@@ -1280,16 +1290,27 @@
+ /// - Uncompressed formats: `(1, 1, bytes_per_pixel(fmt))`
+ /// - `BC1` / `BC4`: `(4, 4, 8)`
+ /// - `BC2` / `BC3` / `BC5` / `BC6H` / `BC7`: `(4, 4, 16)`
++/// - ETC2 RGB/RGB8A1 and EAC R: `(4, 4, 8)`. EAC RG and RGBA: `(4, 4, 16)`.
+ /// - ASTC LDR / sRGB: `(4..=12, 4..=12, 16)`
+ /// - `None`, multi-plane YCbCr, or unknown formats: `(0, 0, 0)`.
+ pub const fn format_block_info(pixel_format: u16) -> (u32, u32, u32) {
+     if pixel_format == PixelFormat::Bc1Rgba as u16
++        || pixel_format == PixelFormat::EacR11Unorm as u16
++        || pixel_format == PixelFormat::EacR11Snorm as u16
++        || pixel_format == PixelFormat::Etc2Rgb8 as u16
++        || pixel_format == PixelFormat::Etc2Rgb8Srgb as u16
++        || pixel_format == PixelFormat::Etc2Rgb8a1 as u16
++        || pixel_format == PixelFormat::Etc2Rgb8a1Srgb as u16
+         || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
+         || pixel_format == PixelFormat::Bc4RUnorm as u16
+         || pixel_format == PixelFormat::Bc4RSnorm as u16
+     {
+         (4, 4, 8)
+     } else if pixel_format == PixelFormat::Bc2Rgba as u16
++        || pixel_format == PixelFormat::EacRg11Unorm as u16
++        || pixel_format == PixelFormat::EacRg11Snorm as u16
++        || pixel_format == PixelFormat::EacRgba8 as u16
++        || pixel_format == PixelFormat::EacRgba8Srgb as u16
+         || pixel_format == PixelFormat::Bc2RgbaSrgb as u16
+         || pixel_format == PixelFormat::Bc3Rgba as u16
+         || pixel_format == PixelFormat::Bc3RgbaSrgb as u16
+@@ -1313,7 +1334,7 @@
+     }
+ }
+
+-/// Returns `true` for block-compressed formats (`BC1..BC7`, ASTC).
++/// Returns `true` for block-compressed formats (`BC1..BC7`, ETC2, EAC, ASTC).
+ pub const fn is_compressed_format(pixel_format: u16) -> bool {
+     let (bw, bh, bpb) = format_block_info(pixel_format);
+     bpb > 0 && (bw > 1 || bh > 1)
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -9148,6 +9148,8 @@
+         151 => PixelFormat::Bc6hRgbUfloat as u16,       // MTLPixelFormatBC6H_RGBUfloat
+         152 => PixelFormat::Bc7RgbaUnorm as u16,        // MTLPixelFormatBC7_RGBAUnorm
+         153 => PixelFormat::Bc7RgbaUnormSrgb as u16,    // MTLPixelFormatBC7_RGBAUnorm_sRGB
++        // ETC2 and EAC share the Metal numbering. Four reserved slots are not formats.
++        170 | 172 | 174 | 176 | 178..=183 => mtl_fmt as u16,
+         // MTLPixelFormatASTC_*_sRGB and _LDR, under the same numbers.
+         186..=218 if metal_plan::astc_block_dims(mtl_fmt as u16).is_some() => mtl_fmt as u16,
+         // X1-85 decodes HDR endpoints natively. The ASTC block carries the profile.
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -145,6 +145,16 @@
+     NM_FMT_BC6H_RGB_UFLOAT        = 151,
+     NM_FMT_BC7_RGBA_UNORM         = 152,
+     NM_FMT_BC7_RGBA_UNORM_SRGB    = 153,
++    NM_FMT_EAC_R11_UNORM          = 170,
++    NM_FMT_EAC_R11_SNORM          = 172,
++    NM_FMT_EAC_RG11_UNORM         = 174,
++    NM_FMT_EAC_RG11_SNORM         = 176,
++    NM_FMT_EAC_RGBA8              = 178,
++    NM_FMT_EAC_RGBA8_SRGB         = 179,
++    NM_FMT_ETC2_RGB8              = 180,
++    NM_FMT_ETC2_RGB8_SRGB         = 181,
++    NM_FMT_ETC2_RGB8A1            = 182,
++    NM_FMT_ETC2_RGB8A1_SRGB       = 183,
+     NM_FMT_ASTC_4X4_SRGB          = 186,
+     NM_FMT_ASTC_5X4_SRGB          = 187,
+     NM_FMT_ASTC_5X5_SRGB          = 188,
+diff --git a/schema/resource_contract.schema b/schema/resource_contract.schema
+--- a/schema/resource_contract.schema
++++ b/schema/resource_contract.schema
+@@ -150,6 +150,16 @@
+         "BC6H_RGB_UFLOAT": 151,
+         "BC7_RGBA_UNORM": 152,
+         "BC7_RGBA_UNORM_SRGB": 153,
++        "EAC_R11_UNORM": 170,
++        "EAC_R11_SNORM": 172,
++        "EAC_RG11_UNORM": 174,
++        "EAC_RG11_SNORM": 176,
++        "EAC_RGBA8": 178,
++        "EAC_RGBA8_SRGB": 179,
++        "ETC2_RGB8": 180,
++        "ETC2_RGB8_SRGB": 181,
++        "ETC2_RGB8A1": 182,
++        "ETC2_RGB8A1_SRGB": 183,
+         "ASTC_4X4_SRGB": 186,
+         "ASTC_5X4_SRGB": 187,
+         "ASTC_5X5_SRGB": 188,
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -159,6 +159,16 @@
+     Bc6hRgbUfloat = 151,
+     Bc7RgbaUnorm = 152,
+     Bc7RgbaUnormSrgb = 153,
++    EacR11Unorm = 170,
++    EacR11Snorm = 172,
++    EacRg11Unorm = 174,
++    EacRg11Snorm = 176,
++    EacRgba8 = 178,
++    EacRgba8Srgb = 179,
++    Etc2Rgb8 = 180,
++    Etc2Rgb8Srgb = 181,
++    Etc2Rgb8a1 = 182,
++    Etc2Rgb8a1Srgb = 183,
+     Astc4x4Srgb = 186,
+     Astc5x4Srgb = 187,
+     Astc5x5Srgb = 188,
+diff --git a/schema/tests/schema_layout_test.cpp b/schema/tests/schema_layout_test.cpp
+--- a/schema/tests/schema_layout_test.cpp
++++ b/schema/tests/schema_layout_test.cpp
+@@ -262,6 +262,16 @@
+     static_assert(NM_FMT_BC6H_RGB_UFLOAT == 151, "NM_FMT_BC6H_RGB_UFLOAT == 151");
+     static_assert(NM_FMT_BC7_RGBA_UNORM == 152, "NM_FMT_BC7_RGBA_UNORM == 152");
+     static_assert(NM_FMT_BC7_RGBA_UNORM_SRGB == 153, "NM_FMT_BC7_RGBA_UNORM_SRGB == 153");
++    static_assert(NM_FMT_EAC_R11_UNORM == 170, "NM_FMT_EAC_R11_UNORM == 170");
++    static_assert(NM_FMT_EAC_R11_SNORM == 172, "NM_FMT_EAC_R11_SNORM == 172");
++    static_assert(NM_FMT_EAC_RG11_UNORM == 174, "NM_FMT_EAC_RG11_UNORM == 174");
++    static_assert(NM_FMT_EAC_RG11_SNORM == 176, "NM_FMT_EAC_RG11_SNORM == 176");
++    static_assert(NM_FMT_EAC_RGBA8 == 178, "NM_FMT_EAC_RGBA8 == 178");
++    static_assert(NM_FMT_EAC_RGBA8_SRGB == 179, "NM_FMT_EAC_RGBA8_SRGB == 179");
++    static_assert(NM_FMT_ETC2_RGB8 == 180, "NM_FMT_ETC2_RGB8 == 180");
++    static_assert(NM_FMT_ETC2_RGB8_SRGB == 181, "NM_FMT_ETC2_RGB8_SRGB == 181");
++    static_assert(NM_FMT_ETC2_RGB8A1 == 182, "NM_FMT_ETC2_RGB8A1 == 182");
++    static_assert(NM_FMT_ETC2_RGB8A1_SRGB == 183, "NM_FMT_ETC2_RGB8A1_SRGB == 183");
+
+     // Verify backward compatibility with ABI v1.0 batches (abi_minor = 0 <= 1)
+     auto v10 = build_valid_batch(7);
