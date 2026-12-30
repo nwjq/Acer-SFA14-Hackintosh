@@ -1,0 +1,102 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9625,7 +9625,7 @@
+ @public
+     MTLRenderPipelineDescriptor *_extendableDescriptor;
+     MTLRenderPipelineDescriptor *_icbSource;
+-    NMV2RenderPipelineState *_icbVariant;
++    NMV2RenderPipelineState *_icbVariant, *_icbPatchVariant;
+     BOOL _allowsIndirect;
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+@@ -10556,6 +10556,7 @@
+     NSUInteger _pointOffset;
+     NSUInteger _patchIndexOffset;
+     BOOL _drawingPatches;
++    NSUInteger _icbPatchOffset; // byte offset to parameters, or zero for regular patch draws
+     float _boundMin, _boundMax;
+     float _depthBias;
+     float _depthSlopeScale;
+@@ -25772,7 +25773,7 @@
+         auto b = nm_icb::backing(list);
+         if (!b) return nm_icb::fail(_cmdBuf, @"missing GPU command storage");
+         if (range.length) [self fillBuffer:b range:nm_icb::bytes(list, range) value:0];
+-        if (nm_icb::indexed(list)) nm_icb::edit(_cmdBuf, list, range);
++        if (nm_icb::indexed(list) || nm_icb::patches(list)) nm_icb::edit(_cmdBuf, list, range);
+         return;
+     }
+     nm_icb::edit(_cmdBuf, list, range);
+@@ -25792,7 +25793,7 @@
+             return nm_icb::fail(_cmdBuf, @"incompatible GPU command storage");
+         if (src->_barriers->load(std::memory_order_relaxed))
+             dst->_barriers->store(true, std::memory_order_relaxed);
+-        if (nm_icb::indexed(src)) nm_icb::edit(_cmdBuf, dst, dstRange, nm_icb::snapshot(_cmdBuf, src, range));
++        if (nm_icb::indexed(src) || nm_icb::patches(src)) nm_icb::edit(_cmdBuf, dst, dstRange, nm_icb::snapshot(_cmdBuf, src, range));
+         const auto span = nm_icb::bytes(src, range);
+         if (span.length) [self copyFromBuffer:a sourceOffset:span.location toBuffer:b
+                          destinationOffset:nm_icb::bytes(dst, dstRange).location size:span.length];
+@@ -31771,14 +31772,14 @@
+                 __unsafe_unretained NMV2TransientBO *data = nil;
+                 uint64_t offset = 0;
+                 auto bindParameters = [&]() -> bool {
+-                    if (_patchArguments) return bind(x1e_patch::parameters, _patchArguments, 16);
++                    if (_patchArguments) return bind(x1e_patch::parameters, _patchArguments, _icbPatchOffset ?: 16);
+                     if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, &_patchDraw, sizeof(_patchDraw), 64, &data, &offset) ||
+                         !data) return false;
+                     return nm_a740_pack_buffer_descriptor(data->_res.gpu_va + offset, sizeof(_patchDraw),
+                                                           slotPtr(x1e_patch::parameters)) == NM_EMIT_OK;
+                 };
+                 if (!bind(x1e_patch::topology, nm_v2_as_buffer(_pipeline->_patchTable), 0) ||
+-                    !bind(x1e_patch::factors, nm_v2_as_buffer(_patchFactors), _patchOffset) ||
++                    (!_icbPatchOffset && !bind(x1e_patch::factors, nm_v2_as_buffer(_patchFactors), _patchOffset)) ||
+                     (_patchIndices && !bind(x1e_patch::indices, _patchIndices, _patchIndexOffset)) ||
+                     (_pointIndices && !bind(x1e_patch::controlIndices, _pointIndices, _pointOffset)) ||
+                     !bindParameters()) {
+@@ -39838,7 +39839,8 @@
+                                        fsPreloaded);
+     uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
+
+-    const bool icb = objc_getAssociatedObject(descriptor, &nm_icb::bindingKey) != nil;
++    const uint32_t icbMode = [objc_getAssociatedObject(descriptor, &nm_icb::bindingKey) unsignedIntValue];
++    const bool icb = icbMode != 0;
+ #if NM_V2_HAS_AIR_COMPILER
+     auto fnHasAirSource = [](NMV2Function *fn) -> BOOL {
+         if (!fn) return NO;
+@@ -39858,12 +39860,12 @@
+     }
+     x1e_stage::Layout patchLayout{};
+     patchLayout.amplification = maxViews > 1;
+-    if (icb) {
+-        if (!vsHasAirSource || vsFn.patchType != MTLPatchTypeNone) {
+-            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"indirect bindings require vertex AIR");
+-            return nil;
+-        }
+-        patchLayout.icbBindings = 1;
++    if (icb && !vsHasAirSource) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"indirect bindings require vertex AIR");
++        return nil;
++    }
++    patchLayout.icbBindings = icbMode;
++    if (icb && vsFn.patchType == MTLPatchTypeNone) {
+         auto desc = descriptor.vertexDescriptor;
+         for (NSUInteger i = 0; desc && i < 31; ++i) {
+             auto a = desc.attributes[i];
+@@ -40392,7 +40394,7 @@
+     }
+     static const char kHexDigits[] = "0123456789abcdef";
+     char keyBuf[35];
+-    keyBuf[0] = icb ? 'b' : (descriptor.supportIndirectCommandBuffers ? 'i' : 'g');
++    keyBuf[0] = icb ? ('0' + icbMode) : (descriptor.supportIndirectCommandBuffers ? 'i' : 'g');
+     keyBuf[1] = 'r'; keyBuf[2] = ':';
+     for (size_t i = 0; i < 16u; ++i) {
+         keyBuf[3u + i * 2u] = kHexDigits[(cacheDigest[i] >> 4u) & 0xFu];
+@@ -41069,7 +41071,7 @@
+ - (BOOL)supportsTessellation { return YES; }
+ - (BOOL)supportsIndirectTessellation { return YES; }
+ - (BOOL)supportsIndirectStageInRegion { return YES; }
+-- (BOOL)supportsGFXIndirectCommandBuffers { return NO; }
++- (BOOL)supportsGFXIndirectCommandBuffers { return YES; }
+ - (BOOL)supportsCMPIndirectCommandBuffers { return YES; }
+ - (BOOL)supports3DBCTextures { return YES; }
+ - (BOOL)supportsBinaryLibraries { return NO; }
