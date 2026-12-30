@@ -177,6 +177,22 @@ int main()
         }
         frames(7200, 400, saver); assert(highest <= 7);
     }
+    // A missed frame raises the saver ceiling only while the animation needs it.
+    {
+        FrameClock clock;
+        const uint32_t at[3] = {7, 7, 7}, run[3] = {};
+        auto tick = [&](uint32_t late, bool active = true, uint32_t load = 95, uint32_t mode = saver) {
+            const uint32_t peak[3] = {load, 0, 0};
+            return clock.step(mode, khz, at, peak, run, active, active, 8 * ms, late);
+        };
+        assert(tick(0) == 7 && tick(1) == 8);
+        for (unsigned i = 0; i < 37; ++i) assert(tick(1) == 8);
+        assert(tick(1) == 7 && tick(2) == 8);
+        assert(!tick(2, false) && tick(2) == 7);
+        assert(tick(3, true, 95, normal) == 9 && tick(3) == 7);
+        for (unsigned i = 0; i < 20; ++i) tick(3, true, 5);
+        assert(tick(4, true, 5) == cpuFloor);
+    }
     // Only a stream at every beat can be late. 60, 30 and 25 frames a second, a pause and a second frame within a beat are not.
     {
         FrameBeat beat;

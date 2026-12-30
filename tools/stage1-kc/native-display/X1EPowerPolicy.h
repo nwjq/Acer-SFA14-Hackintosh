@@ -151,11 +151,21 @@ struct FrameClock {
     static constexpr uint32_t longUs = 100000;
     uint32_t used[samples] = {}, at = 0, margin = 140, low = 3, high = 9;
     uint64_t restNs = memoryNs;
+    uint32_t lastLate = 0;
+    uint64_t recoveryNs = 0;
 
     // The level for all clusters, 0 without frames. animation: frames keep coming, frame: there was one since the last call.
     uint32_t step(uint32_t mode, const uint32_t khz[13], const uint32_t current[3], const uint32_t peak[3],
-                  const uint32_t runUs[3], bool animation, bool frame, uint64_t elapsedNs)
+                  const uint32_t runUs[3], bool animation, bool frame, uint64_t elapsedNs, uint32_t lateFrames = 0)
     {
+        // A missed refresh in a fast desktop animation can mean that the
+        // 2.19 GHz saver ceiling is too low. Allow one more step while the
+        // same animation recovers. Demand, load and thermal caps still apply.
+        if (mode != saver || !animation) recoveryNs = 0;
+        else if (lateFrames != lastLate) recoveryNs = CpuBudget::burst;
+        else recoveryNs = elapsedNs < recoveryNs ? recoveryNs - elapsedNs : 0;
+        lastLate = lateFrames;
+
         if (!animation) {
             if (restNs >= memoryNs) return 0;
             restNs += elapsedNs;
@@ -174,7 +184,8 @@ struct FrameClock {
         for (uint32_t u : used)
             if (most < u) most = u;
         const uint64_t need = (uint64_t)most * margin / 100u;
-        const uint32_t top = mode == saver && high > 7u ? 7u : high;
+        const uint32_t saverTop = recoveryNs ? 8u : 7u;
+        const uint32_t top = mode == saver && high > saverTop ? saverTop : high;
         uint32_t level = mode == saver ? cpuFloor : low;
         while (level < top && khz[level] < need) ++level;
         return level;

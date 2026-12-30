@@ -2517,7 +2517,9 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             frameClock.low = gX1ELabPace[0] >> 8 ? gX1ELabPace[0] >> 8 & 0xfu : 3u;
             frameClock.high = gX1ELabPace[0] >> 8 ? gX1ELabPace[0] >> 12 & 0xfu : 9u;
 #endif
-            uint32_t frameL = mode ? frameClock.step(mode, kX1EOppKhz, nextL, maxU, saturatedUs, animBoost, uiActive, elapsedNs) : 0u;
+            const uint32_t late = __atomic_load_n(&gX1EFramesLate, __ATOMIC_RELAXED);
+            uint32_t frameL = mode ? frameClock.step(mode, kX1EOppKhz, nextL, maxU, saturatedUs, animBoost, uiActive,
+                                                     elapsedNs, late) : 0u;
 #if X1E_POWER_LAB
             if (gX1ELabPace[0] == 1u) frameL = 0u;
 #endif
