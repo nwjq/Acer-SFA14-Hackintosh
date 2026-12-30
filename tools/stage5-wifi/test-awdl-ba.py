@@ -25,7 +25,12 @@ mock = r"""
 #define NW_AWDL_HWDP_MAX_PEERS 2
 #define NW_AWDL_BA_RX_Q_SLOTS 8
 #define READ_ONCE(value) (value)
-""" + extract("struct nw_awdl_hwdp_peer {", "struct nw_awdl_rx_dedup {") + r"""
+#define NW_AWDL_DATA_RX_DEDUP_SLOTS 2
+enum { NW_AWDL_DP_BA_REQUEST, NW_AWDL_DP_BA_AMPDU, NW_AWDL_DP_BA_RETRIES, NW_AWDL_DP_BA_DECLINE };
+enum { NW_AWDL_DP_BA_REQUEST_OFF, NW_AWDL_DP_BA_REQUEST_ONCE, NW_AWDL_DP_BA_REQUEST_REPEAT };
+static unsigned ba_request = NW_AWDL_DP_BA_REQUEST_REPEAT;
+static unsigned nw_awdl_get_dp_ba(unsigned which) { return which == NW_AWDL_DP_BA_RETRIES ? 0 : 1; }
+""" + extract("struct nw_awdl_hwdp_peer {", "struct nw_awdl_eth_slot {") + r"""
 struct nw_awdl_runtime {
     struct { bool enabled; uint8_t self_mac[6]; uint16_t action_seq; } proto;
     struct nw_awdl_hwdp_peer hwdp_peers[2];
@@ -33,7 +38,11 @@ struct nw_awdl_runtime {
     uint32_t ba_rx_count, ba_rx_tail, ba_rx_head, hwdp_bw_mhz;
     uint64_t hwdp_coex_hold_until_ms;
     uint8_t ba_next_token;
-    bool tx_kick;
+    bool tx_kick, hwdp_active;
+    uint64_t ba_decline_ms;
+    unsigned ba_decline_n;
+    uint8_t ba_decline[NW_AWDL_BA_RX_Q_SLOTS][33];
+    struct nw_awdl_rx_dedup rx_dedup[NW_AWDL_DATA_RX_DEDUP_SLOTS];
 };
 static struct nw_awdl_runtime runtime, *g_awdl_rt = &runtime;
 static struct { unsigned peers, ba_resp_rx, ba_req_rx, ba_resp_tx, ba_req_tx; } g_awdl_dp_stats;
@@ -63,11 +72,12 @@ struct nw_awdl_hw_dp_ops {
     __typeof__(&ensure) ensure_peer;
     __typeof__(&setup) setup_rx_ba;
     __typeof__(&transmit) tx_mgmt;
+    int (*tune_peer)(void *, const uint8_t *, int, uint32_t);
 };
 """ + extract("int nw_awdl_ba_rx_hook(", "int nw_awdl_bridge_is_active(") + extract(
     "static size_t awdl_build_addba_action(", "void nw_awdl_bridge_step("
 ) + r"""
-static const struct nw_awdl_hw_dp_ops ops = {ensure, setup, transmit};
+static const struct nw_awdl_hw_dp_ops ops = {ensure, setup, transmit, NULL};
 static void drain(void) {
     awdl_hwdp_drain_ba_events(&runtime, &ops, NULL);
     assert(!g_awdl_lock && !runtime.ba_rx_count);
@@ -95,10 +105,16 @@ int main(void) {
     assert(!runtime.ba_rx_count);
     nw_awdl_ba_rx_hook(frame, 33, 5745);
     assert(runtime.hwdp_coex_hold_until_ms == 4100);
+    // Before bulk transfer, decline a new agreement on the management path.
+    drain();
+    assert(runtime.ba_decline_n == 1 && runtime.ba_decline[0][27] == 37 && !setups);
+    assert(runtime.ba_decline[0][22] == 0xf0 && runtime.ba_decline[0][23] == 0xff);
+    runtime.hwdp_active = true;
+    nw_awdl_ba_rx_hook(frame, 33, 5745);
     failure = -1;
     drain();
     struct nw_awdl_hwdp_peer *slot = &runtime.hwdp_peers[0];
-    assert(last[27] == 37 && !slot->ba_rx_ok && last[22] == 0xf0 && last[23] == 0xff);
+    assert(last[27] == 37 && !slot->ba_rx_ok && last[22] == 0 && last[23] == 0);
     failure = 0;
     for (int index = 0; index < 2; ++index) {
         nw_awdl_ba_rx_hook(frame, 33, 5745);
@@ -109,6 +125,10 @@ int main(void) {
     uint8_t missing[6] = {2, 5};
     request(missing);
     assert(!g_awdl_dp_stats.ba_req_tx);
+    ba_request = NW_AWDL_DP_BA_REQUEST_OFF;
+    request(peer);
+    assert(!g_awdl_dp_stats.ba_req_tx);
+    ba_request = NW_AWDL_DP_BA_REQUEST_ONCE;
     runtime.ba_next_token = 255;
     request(peer);
     assert(slot->ba_tx_token == 1 && last[26] == 1);
@@ -116,6 +136,9 @@ int main(void) {
     request(peer);
     assert(g_awdl_dp_stats.ba_req_tx == 1);
     ++clock_ms;
+    request(peer);
+    assert(g_awdl_dp_stats.ba_req_tx == 1);
+    ba_request = NW_AWDL_DP_BA_REQUEST_REPEAT;
     request(peer);
     assert(g_awdl_dp_stats.ba_req_tx == 2 && slot->ba_tx_token == 2);
     for (int attempt = 0; attempt < 5; ++attempt) {

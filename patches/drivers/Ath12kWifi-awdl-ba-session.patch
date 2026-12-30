@@ -1,6 +1,6 @@
 --- a/src/nw_awdl_bridge.c
 +++ b/src/nw_awdl_bridge.c
-@@ -152,6 +152,9 @@
+@@ -241,6 +241,9 @@
    uint8_t ba_tx_sent;
    uint8_t ba_tx_ok;
    uint8_t ba_rx_ok;
@@ -10,7 +10,7 @@
    uint8_t kickout_pending;
    uint8_t mac[6];
    uint64_t ba_tx_last_ms;
-@@ -162,7 +165,9 @@
+@@ -251,7 +254,9 @@
    uint8_t action;
    uint8_t token;
    uint8_t tid;
@@ -21,7 +21,7 @@
    uint16_t win_sz;
    uint16_t ssn;
    uint8_t sa[6];
-@@ -283,6 +288,7 @@
+@@ -449,6 +454,7 @@
    uint64_t last_mgmt_rx_ms;
    struct nw_awdl_hwdp_peer hwdp_peers[NW_AWDL_HWDP_MAX_PEERS];
    uint32_t ba_rx_head, ba_rx_tail, ba_rx_count;
@@ -29,7 +29,7 @@
    struct nw_awdl_ba_rx_event ba_rx_q[NW_AWDL_BA_RX_Q_SLOTS];
  
    /* Bounded raw Action Frame TX ring (populated by nw_wifi_awdl_tx_action) */
-@@ -926,20 +932,31 @@
+@@ -1094,20 +1100,31 @@
      return 0;
    }
    uint8_t act = frame[25];
@@ -61,7 +61,21 @@
      }
      memcpy(ev->sa, frame + 10u, 6u);
      memcpy(ev->bssid, frame + 16u, 6u);
-@@ -1755,13 +1772,16 @@
+@@ -1466,12 +1483,12 @@
+   lx_shared_spin_lock(&g_awdl_lock);
+   rt->hwdp_await_ms = 0u;
+   rt->hwdp_stall_reset = false;
+-  lx_shared_spin_unlock(&g_awdl_lock);
+   rt->hwdp_active = false;
+   rt->hwdp_freq_mhz = 0u;
+   rt->hwdp_bw_mhz = 0u;
+   rt->hwdp_deaf_ms = 0u;
+   memset(rt->hwdp_peers, 0, sizeof(rt->hwdp_peers));
++  lx_shared_spin_unlock(&g_awdl_lock);
+   __atomic_store_n(&g_awdl_dp_stats.vdev_active, 0u, __ATOMIC_RELAXED);
+   __atomic_store_n(&g_awdl_dp_stats.peers, 0u, __ATOMIC_RELAXED);
+   rt->rx_filter_mode = -1;
+@@ -2454,13 +2471,16 @@
  
  static size_t awdl_build_addba_action(uint8_t out[33], const uint8_t da[6], const uint8_t sa[6],
                                        const uint8_t bssid[6], uint8_t action, uint8_t token,
@@ -77,9 +91,9 @@
 +  out[22] = (uint8_t)(mgmt_seq << 4);
 +  out[23] = (uint8_t)(mgmt_seq >> 4);
    out[24] = 3u;     /* WLAN_CATEGORY_BACK */
-   out[25] = action; /* 0=ADDBA Request, 1=ADDBA Response */
-   out[26] = token;
-@@ -1792,20 +1812,27 @@
+   out[25] = action; /* 0=ADDBA Request, 1=ADDBA Response, 2=DELBA from the recipient */
+   if (action == 2u) {
+@@ -2496,22 +2516,29 @@
  
  static int awdl_hwdp_ensure_peer(struct nw_awdl_runtime *rt, const struct nw_awdl_hw_dp_ops *dp_ops,
                                   void *dp_ctx, const uint8_t mac[6], bool is_vht80, uint8_t nss) {
@@ -100,6 +114,8 @@
 +  lx_shared_spin_unlock(&g_awdl_lock);
    int rc = dp_ops->ensure_peer(dp_ctx, mac, (int)want_vht, want_nss);
    if (rc != 0) return rc;
+   const uint32_t ampdu = nw_awdl_get_dp_ba(NW_AWDL_DP_BA_AMPDU), retries = nw_awdl_get_dp_ba(NW_AWDL_DP_BA_RETRIES);
+   if ((ampdu == 0u || retries != 0u) && dp_ops->tune_peer) (void)dp_ops->tune_peer(dp_ctx, mac, (int)ampdu, retries);
 +  lx_shared_spin_lock(&g_awdl_lock);
 +  idx = awdl_hwdp_find_peer(rt, mac);
    if (idx < 0) {
@@ -110,7 +126,7 @@
          break;
        }
      }
-@@ -1821,7 +1848,9 @@
+@@ -2527,7 +2554,9 @@
      }
      __atomic_store_n(&g_awdl_dp_stats.peers, cnt, __ATOMIC_RELAXED);
    }
@@ -120,8 +136,8 @@
 +  return rc;
  }
  
- static void awdl_hwdp_drain_ba_events(struct nw_awdl_runtime *rt, const struct nw_awdl_hw_dp_ops *dp_ops,
-@@ -1837,33 +1866,64 @@
+ /* The sequence number after the last TID 0 frame from mac, if there was one. */
+@@ -2556,46 +2585,76 @@
      ev = rt->ba_rx_q[rt->ba_rx_head];
      rt->ba_rx_head = (rt->ba_rx_head + 1u) % NW_AWDL_BA_RX_Q_SLOTS;
      rt->ba_rx_count--;
@@ -146,6 +162,19 @@
 -            if (pidx >= 0) rt->hwdp_peers[pidx].ba_rx_ok = 1u;
 -          }
 -        }
+-      } else if (!rt->hwdp_active && nw_awdl_get_dp_ba(NW_AWDL_DP_BA_DECLINE) != 0u && (ev.sa[0] & 1u) == 0u) {
+-        lx_shared_spin_lock(&g_awdl_lock);
+-        if (rt->ba_decline_n < NW_AWDL_BA_RX_Q_SLOTS) {
+-          uint8_t *resp = rt->ba_decline[rt->ba_decline_n++];
+-          uint16_t mseq = rt->proto.action_seq++ & 0xfffu;
+-          (void)awdl_build_addba_action(resp, ev.sa, self_mac, ev.bssid, 1u, ev.token, 37u /* request declined */,
+-                                        ev.tid, ev.win_sz, 0u);
+-          resp[22] = (uint8_t)((mseq << 4) & 0xffu);
+-          resp[23] = (uint8_t)(mseq >> 4);
+-          rt->ba_decline_ms = lx_now_ms();
+-          rt->tx_kick = true;
+-        }
+-        lx_shared_spin_unlock(&g_awdl_lock);
 -      }
 -    } else if (ev.action == 1u) {
 +    uint64_t now = lx_now_ms();
@@ -170,6 +199,18 @@
 +    }
 +    memcpy(self_mac, rt->proto.self_mac, 6u);
 +    uint16_t action_seq = rt->proto.action_seq++ & 0xfffu;
++    if (!rt->hwdp_active) {
++      if (nw_awdl_get_dp_ba(NW_AWDL_DP_BA_DECLINE) && !(ev.sa[0] & 1u) &&
++          rt->ba_decline_n < NW_AWDL_BA_RX_Q_SLOTS) {
++        uint8_t *resp = rt->ba_decline[rt->ba_decline_n++];
++        (void)awdl_build_addba_action(resp, ev.sa, self_mac, ev.bssid, 1u, ev.token, 37u,
++                                      ev.tid, ev.win_sz, 0u, action_seq);
++        rt->ba_decline_ms = now;
++        rt->tx_kick = true;
++      }
++      lx_shared_spin_unlock(&g_awdl_lock);
++      continue;
++    }
 +    lx_shared_spin_unlock(&g_awdl_lock);
 +    __atomic_add_fetch(&g_awdl_dp_stats.ba_req_rx, 1u, __ATOMIC_RELAXED);
 +    if (!dp_ops || !dp_ops->tx_mgmt || (ev.sa[0] & 1u)) continue;
@@ -211,16 +252,7 @@
    }
  }
  
-@@ -1926,8 +1986,5 @@
-     }
-   }
- 
--  /* 2b. Drain pending BlockAck Request/Response events safely on worker thread. */
--  awdl_hwdp_drain_ba_events(rt, READ_ONCE(g_awdl_dp_ops), READ_ONCE(g_awdl_dp_ctx));
--
-   /* 3. Drain captured AWDL Data frames to host awdl0 netif callback. */
-   unsigned drained_rx = 0u;
-@@ -2337,7 +2394,9 @@
+@@ -3119,7 +3178,9 @@
      lx_shared_spin_unlock(&g_awdl_lock);
  
      if (rt->hwdp_active && (rt->hwdp_freq_mhz < 4000u) != (dp_freq < 4000u)) {
@@ -230,9 +262,9 @@
      }
  
      int dp_rc = dp_ops->sync_vdev ? dp_ops->sync_vdev(dp_ctx, self_mac, dp_freq, dp_bw) : -EOPNOTSUPP;
-@@ -2345,12 +2404,12 @@
-       if (!rt->hwdp_active || rt->hwdp_freq_mhz != dp_freq) {
-         rt->hwdp_last_switch_ms = now_ms;
+@@ -3139,12 +3200,12 @@
+         rt->hwdp_stats_next_ms = now_ms + NW_AWDL_FW_STATS_MS;
+         (void)dp_ops->request_stats(dp_ctx, ++rt->hwdp_stats_id);
        }
 -      rt->hwdp_active = true;
 -      rt->hwdp_freq_mhz = dp_freq;
@@ -246,7 +278,7 @@
          if (dp_freq >= 5180u) {
            lock5 = rt->proto.xfer_lock_until_ms > now_ms || escalated || has_tx_data;
            for (size_t i = 0u; !lock5 && i < NW_AWDL_MAX_PEERS; i++) {
-@@ -2377,13 +2436,7 @@
+@@ -3171,13 +3232,7 @@
          lx_shared_spin_lock(&g_awdl_lock);
          if (rt->hwdp_peers[i].used && rt->hwdp_peers[i].kickout_pending) {
            memcpy(kmac, rt->hwdp_peers[i].mac, 6u);
@@ -261,15 +293,7 @@
            do_reset = true;
          }
          lx_shared_spin_unlock(&g_awdl_lock);
-@@ -2398,6 +2451,7 @@
-         (void)awdl_hwdp_ensure_peer(rt, dp_ops, dp_ctx, sync_peers[i].mac,
-                                     sync_peers[i].is_vht80, sync_peers[i].nss);
-       }
-+      awdl_hwdp_drain_ba_events(rt, dp_ops, dp_ctx);
-       /* HWDP 锁驻 5 GHz 时射频根本不去 ch6：不再按 idle_chanseq 里的 ch6 上报 2.4 GHz 共存，
-        * 否则 X1EBtH4 会把 sharingd 的 BLE 扫描从 75% 无谓压到 10%，拖慢 AirDrop 发现（2026-12-10 分析）。 */
-       awdl_notify_bt_coex((coex.radio_enabled && !coex.sleeping && dp_freq < 4000u) ? ch6_active : 0);
-@@ -2500,31 +2554,42 @@
+@@ -3296,30 +3351,41 @@
            if (is_uc) {
              if (!dp_ops->tx_data) continue;
              (void)awdl_hwdp_ensure_peer(rt, dp_ops, dp_ctx, da, dp_bw >= 80u, 2u);
@@ -278,20 +302,24 @@
              bool on_action_ok_chan = !(coex.connected && coex.home_freq_mhz >= 5180u &&
                                         dp_freq == coex.home_freq_mhz);
              uint64_t ba_now_ms = step_us / 1000ULL;
--            uint32_t ba_retry_gap_ms = (rt->hwdp_peers[pidx].ba_tx_sent < 3u) ? 300u
--                                     : ((rt->hwdp_peers[pidx].ba_tx_sent < 6u) ? 1500u : 4000u);
--            bool need_ba_req = (pidx >= 0 && dp_ops->tx_mgmt &&
--                                (!rt->hwdp_peers[pidx].ba_tx_sent ||
--                                 (!rt->hwdp_peers[pidx].ba_tx_ok && on_action_ok_chan &&
+-            const uint8_t ba_sent = pidx >= 0 ? rt->hwdp_peers[pidx].ba_tx_sent : 0u;
+-            uint32_t ba_retry_gap_ms = (ba_sent < 3u) ? 300u : ((ba_sent < 6u) ? 1500u : 4000u);
+-            bool need_ba_req = (pidx >= 0 && dp_ops->tx_mgmt && ba_request != NW_AWDL_DP_BA_REQUEST_OFF &&
+-                                (!ba_sent ||
+-                                 (ba_request == NW_AWDL_DP_BA_REQUEST_REPEAT &&
+-                                  !rt->hwdp_peers[pidx].ba_tx_ok && on_action_ok_chan &&
 -                                  ba_now_ms >= rt->hwdp_peers[pidx].ba_tx_last_ms &&
 -                                  (ba_now_ms - rt->hwdp_peers[pidx].ba_tx_last_ms) >= ba_retry_gap_ms)));
 +            struct nw_awdl_hwdp_peer *peer = pidx < 0 ? NULL : &rt->hwdp_peers[pidx];
 +            uint32_t ba_backoff_ms = (peer && peer->ba_attempts < 3u) ? 300u
 +                                   : ((peer && peer->ba_attempts < 6u) ? 1500u : 4000u);
 +            bool need_ba_req = peer && !peer->kickout_pending && dp_ops->tx_mgmt &&
-+                               !peer->ba_tx_ok &&
++                               ba_request != NW_AWDL_DP_BA_REQUEST_OFF && !peer->ba_tx_ok &&
++                (!peer->ba_tx_sent || ba_request == NW_AWDL_DP_BA_REQUEST_REPEAT) &&
 +                               (!peer->ba_attempts || (on_action_ok_chan && ba_now_ms >= peer->ba_attempt_ms &&
 +                                ba_now_ms - peer->ba_attempt_ms >= ba_backoff_ms));
++            const bool reset_rx = need_ba_req && !peer->ba_tx_sent && !peer->ba_rx_ok;
++            uint16_t del_seq = reset_rx ? (rt->proto.action_seq++ & 0xfffu) : 0u;
 +            uint16_t mgmt_seq = 0u;
 +            uint8_t token = 0u;
 +            if (need_ba_req) {
@@ -302,6 +330,25 @@
 +              token = rt->ba_next_token;
 +            }
 +            lx_shared_spin_unlock(&g_awdl_lock);
+             /* The peer keeps the block ack agreement it had with us before this data path and goes on sending aggregates of
+              * 64 frames, while the new receive queue has a window of one frame that starts at 0: the hardware drops most of
+              * them (measured). Give the queue that window, from the peer's place on; the window alone does not help. And a
+              * request that came before the data path was declined, after which the peer sends no aggregates at all (measured,
+              * 3 MB/s): end the agreement, it asks for a new one at once. */
+-            if (need_ba_req && !ba_sent && !rt->hwdp_peers[pidx].ba_rx_ok) {
++            if (reset_rx) {
+               uint8_t del[33];
+-              uint16_t ssn = 0u, mseq = rt->proto.action_seq++ & 0xfffu;
++              uint16_t ssn = 0u;
+               size_t dl = awdl_build_addba_action(del, da, self_mac, nw_awdl_default_bssid, 2u, 0u,
+-                                                  38u /* no such agreement */, 0u, 0u, 0u);
+-              del[22] = (uint8_t)((mseq << 4) & 0xffu);
+-              del[23] = (uint8_t)(mseq >> 4);
++                                                  38u /* no such agreement */, 0u, 0u, 0u, del_seq);
+               (void)dp_ops->tx_mgmt(dp_ctx, del, dl, 0);
+               if (dp_ops->setup_rx_ba && awdl_rx_next_seq(rt, da, &ssn))
+                 (void)dp_ops->setup_rx_ba(dp_ctx, da, 0u, 64u, ssn);
+@@ -3327,17 +3393,17 @@
              if (need_ba_req) {
                uint8_t req[33];
                size_t rlen = awdl_build_addba_action(req, da, self_mac, nw_awdl_default_bssid,
@@ -329,20 +376,7 @@
                  __atomic_add_fetch(&g_awdl_dp_stats.ba_req_tx, 1u, __ATOMIC_RELAXED);
                }
              }
-@@ -2585,10 +2650,12 @@
-   }
-   if (rt->hwdp_active) {
-     if (dp_ops && dp_ops->teardown) dp_ops->teardown(dp_ctx);
-+    lx_shared_spin_lock(&g_awdl_lock);
-     rt->hwdp_active = false;
-     rt->hwdp_freq_mhz = 0u;
-     rt->hwdp_bw_mhz = 0u;
-     memset(rt->hwdp_peers, 0, sizeof(rt->hwdp_peers));
-+    lx_shared_spin_unlock(&g_awdl_lock);
-     __atomic_store_n(&g_awdl_dp_stats.vdev_active, 0u, __ATOMIC_RELAXED);
-     __atomic_store_n(&g_awdl_dp_stats.peers, 0u, __ATOMIC_RELAXED);
-     rt->rx_filter_mode = -1;
-@@ -2990,7 +3057,7 @@
+@@ -3949,7 +4015,7 @@
    uint64_t now_ms = lx_now_ms();
    lx_shared_spin_lock(&g_awdl_lock);
    bool rx_or_ctrl = g_awdl_cfg.dirty || g_awdl_cfg.sleep_quiesced ||
@@ -351,7 +385,7 @@
                      rt->scan_ev_foreign || rt->scan_ev_complete ||
                      nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0;
    bool tx_kick = rt->tx_kick;
-@@ -3016,7 +3083,7 @@
+@@ -3979,7 +4045,7 @@
    bool pending = g_awdl_cfg.dirty || g_awdl_cfg.sleep_quiesced;
    struct nw_awdl_runtime *rt = g_awdl_rt;
    if (!pending && rt) {

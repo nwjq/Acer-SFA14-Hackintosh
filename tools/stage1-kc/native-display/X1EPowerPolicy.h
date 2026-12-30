@@ -216,19 +216,32 @@ struct GpuCompute {
     }
 };
 
-// A 30 fps film can occupy a large fraction of one 10 ms tick while
-// leaving the next two ticks idle. Measure over several complete frames.
+// A quiet display with no recent swaps can be waiting for a compute
+// dispatch. Ring 1 is shared with the browser, so still require a burst.
+inline bool gpuComputeBurst(uint32_t mode, bool video, uint64_t sinceSwapNs,
+                            uint64_t submits, uint32_t loadPct, uint32_t busyPct)
+{
+    if (submits >= 4 && (!mode || loadPct >= 25u)) return true;
+    if (submits && loadPct >= 55u) return true;
+    return mode && !video && sinceSwapNs >= 70000000ULL && submits >= 4 && busyPct >= 45u;
+}
+
 struct GpuBudget {
     uint64_t elapsed = 0, busy = 0, frames = 0;
+    uint32_t filmWindows = 0;
     bool light = false, steady = false, saturated = false;
 
     uint32_t limit(uint32_t mode, bool input, bool video, uint64_t swaps,
-                   uint64_t dtNs, uint64_t busyNs, uint32_t maxOpp)
+                   uint64_t dtNs, uint64_t busyNs, uint32_t maxOpp, bool compute = false)
     {
-        if (!mode || input || !dtNs || dtNs > 50000000ULL) {
+        if (!mode || compute || !dtNs || dtNs > 50000000ULL) {
             *this = {};
             return maxOpp;
         }
+        // Two low-load windows identify hardware playback. Input gets
+        // the usual desktop floor immediately. Keep the evidence across
+        // a short overlay, but never apply it to unrelated work.
+        if (!video) filmWindows = 0;
         const bool full = busyNs * 100 >= dtNs * 70;
         if (full && saturated) {
             *this = {};
@@ -244,9 +257,15 @@ struct GpuBudget {
             const bool paced = (video || frames >= 2) && frames * 1000000000ULL <= 72u * elapsed;
             light = paced && busy * 100 <= elapsed * (light ? 28u : 17u);
             steady = paced && busy * 100 <= elapsed * (steady ? 43u : 34u);
+            if (video && paced && busy * 100 <= elapsed * (filmWindows >= 2 ? 18u : 10u)) {
+                if (filmWindows < 4u) ++filmWindows;
+            } else if (filmWindows) {
+                filmWindows = filmWindows > 2 ? filmWindows - 2 : 0;
+            }
             elapsed = busy = frames = 0;
         }
-        if (!steady) return maxOpp;
+        if (input || !steady) return maxOpp;
+        if (filmWindows >= 2 && light && !full) return maxOpp < 2u ? maxOpp : 2u; // 390 MHz
         const uint32_t cap = mode == saver ? (light ? 3u : 4u) : (light ? 4u : 6u);
         return cap < maxOpp ? cap : maxOpp;
     }

@@ -62,6 +62,25 @@ int main()
         gpu.limit(normal, false, false, 1, 10000000, 2000000, 11);
     assert(tick(31) == 11);
     constexpr uint64_t ms = CpuBudget::ms;
+    // A decoder and occasional UI frames share the same 160 ms windows.
+    gpu = {};
+    for (unsigned i = 0; i < 64; ++i) tick(6);
+    assert(tick(6) == 2 && tick(6, true, false, 1) == 1);
+    assert(tick(6, true, true) == 11 && tick(6) == 2);
+    assert(tick(6, true, false, 8, saver) == 2);
+    assert(tick(6, false) != 2);
+    for (unsigned i = 0; i < 64; ++i) tick(5);
+    assert(gpu.limit(normal, false, true, 0, 10*ms, ms, 11, true) == 11);
+    for (unsigned i = 0; i < 64; ++i) tick(5);
+    assert(tick(92) != 2 && tick(95) == 11);
+    for (unsigned i = 0; i < 64; ++i) tick(5);
+    for (unsigned i = 0; i < 16; ++i)
+        gpu.limit(normal, false, true, 1, 10*ms, ms, 11);
+    assert(tick(5) == 11);
+    assert(gpuComputeBurst(normal, false, 70*ms, 4, 15, 45));
+    assert(!gpuComputeBurst(normal, false, 69*ms, 4, 15, 45));
+    assert(!gpuComputeBurst(normal, true, 80*ms, 4, 15, 45));
+    assert(!gpuComputeBurst(legacy, false, 80*ms, 1, 10, 50));
     GpuCompute compute;
     auto calc = [&](bool submitted, unsigned pct, unsigned maxOpp = 11, uint32_t mode = saver) {
         return compute.limit(mode, submitted, pct, 10 * ms, maxOpp);

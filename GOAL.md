@@ -1,16 +1,16 @@
 # 宏碁 SFA14-11 · 上游更新
 
-**进行中，2026 年 12 月 30 日。** 前两批已部署到宏碁，见[第一批](docs/zh-CN/acer-sfa14-11.md#batch-1)和[第二批](docs/zh-CN/acer-sfa14-11.md#batch-2)实测。
+**2026 年 12 月 30 日，三批均已合入并装机。** 宏碁当前使用 m703、配套 Metal 插件和 X1EAudio 2.1。按批次查看[触控、图形与网络文件系统](docs/zh-CN/acer-sfa14-11.md#batch-1)、[耳机与 USB-C](docs/zh-CN/acer-sfa14-11.md#batch-2)、[GPU 与隔空投送](docs/zh-CN/acer-sfa14-11.md#batch-3)的实测范围。
 
 [目录与实机对照](docs/zh-CN/acer-workspace.md) · [实测记录](docs/zh-CN/acer-sfa14-11.md) · [长期验收清单](MILESTONES.md) · [开发约定](AGENTS.md)
 
 ## 进度和验收
 
-| 批次 | 范围 | 当前进度 | 集中验证 |
-|---|---|---|---|
-| 1 | 触控板、Metal 渲染修正、ASTC、SMB/NFS | m701 和配套 Metal 已安装。触控板手感和真实 NAS 互通待体验 | 触摸停顿和拖动，Dock 缩放和网页重绘，ASTC 纹理显示，SMB 与 NFS 各自的挂载读写 |
-| 2 | 耳机驱动、USB-C 上电时序 | m702 和音频插件 2.1 已安装。空插座、内置音频和定时唤醒通过，待实插耳麦与外屏 | 耳机插拔与扬声器切换，外屏冷启动、热插拔、睡醒后的画面和供电 |
-| 3 | GPU 调频、AirDrop | 已定位候选实现 | 同画面下的流畅度与功耗，播放中操作界面的频率变化，双向传输和同时联网 |
+| 批次 | 实际验证 | 尚未覆盖 |
+|---|---|---|
+| 1 · m701 | 触控板停顿及枚举通过。Metal 随机画面 64/64、ASTC 112/112、纹理拷贝 128/128。SMB、NFSv3 均通过本机挂载读写 | 真人拖动、Dock 和网页观感、外部 NAS 互通 |
+| 2 · m702 | WCD9385 芯片响应正常，内置音频和睡醒正常。PS8830 上电时序通过主机模拟，实机仅接电源 | 真实耳麦插拔与切换，外屏冷启动、热插拔及睡醒 |
+| 3 · m703 | 视频与界面混合时平均频率降至约 410 MHz，未测出节电。系统分享面板可发现对端，AWDL 双向各 64 MiB 校验通过，Wi-Fi 同时联网 | 访达完整收发、首次配对、长期续航 |
 
 ## 候选来源
 
@@ -18,7 +18,7 @@
 - 第二批对照同机型的 [WCD9385 耳机补丁](https://github.com/wsztdd-ui/hackintosh-sfa14-x1e/blob/562f1d113e3ffad428ab7494ca3c0c764451c7d8/patches/0023a-sfa14-11-wcd9385-headphone-full.patch)与 Linux 的 PS883x [上电延时](https://github.com/torvalds/linux/commit/1f9d65e06cab8736476b144401bf67db85e920c8)、[连接状态清理](https://github.com/torvalds/linux/commit/640d4a56958f9ff49ec2b1bba4f7f88dd1eedef8)。
 - 第三批对照一加的[负载分类](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/c457af4a146a926ff89837d91d87a1f9b753f421)、[视频与界面混合负载](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/3b47a26e7951103e2ed6e8d33bb5f15270974c6d)及 [AirDrop 与 Wi-Fi 共存 #120](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/120)。
 
-## 交付
+## 工作方式
 
 沿用一个工作区和一条分支。每批先合入兼容改动，再集中构建、验证，能在同一次开机完成的项目一起验。每项记录是否采用、是否已装机、实测结果和遗留问题。阶段成果提交后推送，三批结束交一份汇总报告。
 
