@@ -1,0 +1,97 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10454,6 +10454,7 @@
+     __unsafe_unretained NMV2Buffer *_boundBuffers[kNMV2MaxComputeBufferSlots];
+     __unsafe_unretained NMV2TransientBO *_boundTransientBuffers[kNMV2MaxComputeBufferSlots];
+     uint64_t _boundOffsets[kNMV2MaxComputeBufferSlots];
++    uint32_t _stageStrides[kNMV2MaxComputeBufferSlots];
+     uint64_t _boundSizes[kNMV2MaxComputeBufferSlots];
+     __unsafe_unretained NMV2Texture *_boundTextures[kNMV2MaxTextureSlots];
+     __unsafe_unretained NMV2SamplerState *_boundSamplers[kNMV2MaxSamplerSlots];
+@@ -28229,6 +28230,48 @@
+     _cmdBuf->_hasGpuCommands = YES;
+     return YES;
+ }
++// Compute stage inputs fetch their stride from the dispatch, not the
++// pipeline. Updating only the stride must also invalidate cached bindings.
++- (void)_setStageStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    if (index >= kNMV2MaxComputeBufferSlots) return;
++    if (stride == MTLAttributeStrideStatic) stride = 0;
++    if (stride > UINT32_MAX) {
++        if (_cmdBuf) NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
++                @"compute attribute stride exceeds addressable range");
++        }
++        return;
++    }
++    if (_stageStrides[index] != stride) {
++        _stageStrides[index] = (uint32_t)stride;
++        _csDirtyBufMask |= 1u << index;
++    }
++}
++- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
++  attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    [self setBuffer:buffer offset:offset atIndex:index];
++    [self _setStageStride:stride atIndex:index];
++}
++- (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    [self setBufferOffset:offset atIndex:index];
++    [self _setStageStride:stride atIndex:index];
++}
++- (void)setBytes:(const void *)bytes length:(NSUInteger)length
++ attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    [self setBytes:bytes length:length atIndex:index];
++    [self _setStageStride:stride atIndex:index];
++}
++- (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
++           offsets:(const NSUInteger [__nonnull])offsets
++  attributeStrides:(const NSUInteger [__nonnull])strides
++         withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; ++i) {
++        [self setBuffer:buffers ? buffers[i] : nil
++                 offset:offsets ? offsets[i] : 0
++        attributeStride:strides ? strides[i] : MTLAttributeStrideStatic
++                atIndex:range.location + i];
++    }
++}
+ - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+     if (index >= kNMV2MaxComputeBufferSlots) return;
+     static const bool sLogCsBuf = (getenv("NATIVE_METAL_LOG_CS_SLOTS") != nullptr && getenv("NATIVE_METAL_LOG_CS_SLOTS")[0] == '1');
+@@ -29157,6 +29200,10 @@
+         const bool sizedTable = _pipeline->_stageLayout && _pipeline->_usesBufferVaTable;
+         const size_t tableBytes = sizedTable ? sizeof(addresses) : sizeof(addresses.address);
+         if (_pipeline->_usesBufferVaTable) memset(&addresses, 0, tableBytes);
++        if (sizedTable) {
++            static_assert(sizeof(_stageStrides) <= sizeof(addresses.strides));
++            memcpy(addresses.strides, _stageStrides, sizeof(_stageStrides));
++        }
+         auto &slotVAs = addresses.address;
+         auto pushRef = [&](const NmV2ResourceInfo &r, uint8_t isWrite) {
+             if (r.token_id == 0) return;
+@@ -39305,6 +39352,7 @@
+             nm_stage_format(f, kind, bits, lanes);
+             const auto step = b.stepFunction;
+             const bool constant = step == MTLStepFunctionConstant;
++            const bool dynamic = b.stride == MTLBufferLayoutStrideDynamic;
+             const bool indexed = step == MTLStepFunctionThreadPositionInGridXIndexed ||
+                                  step == MTLStepFunctionThreadPositionInGridYIndexed;
+             const bool y = step == MTLStepFunctionThreadPositionInGridY ||
+@@ -39312,14 +39360,14 @@
+             if (!bits || !b || (!constant && !indexed && !y && step != MTLStepFunctionThreadPositionInGridX) ||
+                 (!constant && (!b.stepRate || b.stepRate > UINT32_MAX || !b.stride)) ||
+                 (indexed && (stage.indexBufferIndex >= 31 || stage.indexType > MTLIndexTypeUInt32)) ||
+-                b.stride > UINT32_MAX || attr.offset > UINT32_MAX ||
+-                (b.stride | attr.offset) % (bits / 8)) {
++                (!dynamic && b.stride >= UINT32_MAX) || attr.offset > UINT32_MAX ||
++                ((dynamic ? 0 : b.stride) | attr.offset) % (bits / 8)) {
+                 if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                     [NSString stringWithFormat:@"unsupported stage input %@[%lu] format=%lu stride=%lu step=%lu rate=%lu offset=%lu",
+                         descriptor.computeFunction.name, i, attr.format, b.stride, b.stepFunction, b.stepRate, attr.offset]);
+                 return nil;
+             }
+-            layout.attr[i] = {(uint32_t)slot, (uint32_t)b.stride, (uint32_t)attr.offset,
++            layout.attr[i] = {(uint32_t)slot, dynamic ? x1e_stage::dynamicStride : (uint32_t)b.stride, (uint32_t)attr.offset,
+                               bits, lanes, (uint32_t)y, constant ? 0u : (uint32_t)b.stepRate,
+                               indexed ? (stage.indexType == MTLIndexTypeUInt32 ? 32u : 16u) : 0u, kind};
+             if (indexed) layout.indexSlot = (uint32_t)stage.indexBufferIndex;

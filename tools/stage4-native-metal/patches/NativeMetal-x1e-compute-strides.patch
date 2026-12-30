@@ -1,0 +1,83 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1659,7 +1659,22 @@
+         } else {
+             elem = stage_element(*layout, a);
+         }
+-        nir_def *off = nir_iadd_imm(&b_, nir_imul_imm(&b_, elem, a.stride), a.offset);
++        nir_def *off;
++        if (!patchElement && a.rate && a.stride == x1e_stage::dynamicStride) {
++            uses_buffer_va_table_ = true;
++            struct _nir_load_ubo_indices ubo{};
++            ubo.align_mul = 4;
++            ubo.range = sizeof(x1e_stage::AddressTable);
++            auto *stride = _nir_build_load_ubo(&b_, 1, 32, make_bindless_handle(stage_desc_set(), 31),
++                nir_imm_int(&b_, offsetof(x1e_stage::AddressTable, strides) + a.slot * 4), ubo);
++            auto *product = nir_imul(&b_, elem, stride);
++            auto *high = nir_umul_high(&b_, elem, stride);
++            auto *valid = nir_iand(&b_, nir_ieq_imm(&b_, high, 0),
++                nir_uge(&b_, nir_imm_int(&b_, UINT32_MAX - a.offset), product));
++            off = nir_bcsel(&b_, valid, nir_iadd_imm(&b_, product, a.offset), nir_imm_int(&b_, -1));
++        } else {
++            off = nir_iadd_imm(&b_, nir_imul_imm(&b_, elem, a.stride), a.offset);
++        }
+         const bool packed = a.kind == Kind::S1010102 || a.kind == Kind::U1010102 ||
+                             a.kind == Kind::RG11B10 || a.kind == Kind::RGB9E5;
+         nir_def *v = stage_fetch(a.slot, off, packed ? 1u : a.lanes, a.bits);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -19,7 +19,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v67-x1e-gradients+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v68-x1e-compute-strides+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -26,11 +26,13 @@
+ struct View {
+     uint32_t index, count, viewport, layer;
+ };
++inline constexpr uint32_t dynamicStride = UINT32_MAX;
+ struct AddressTable {
+     uint64_t address[32];
+     uint32_t bytes[32];
++    uint32_t strides[32];
+ };
+-static_assert(sizeof(AddressTable) == 384);
++static_assert(sizeof(AddressTable) == 512);
+
+ struct Attribute {
+     uint32_t slot, stride, offset, bits, lanes, axis, rate, indexBits;
+diff --git a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+--- a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
++++ b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+@@ -615,17 +615,17 @@
+                     cs->_boundBuffers[i] = parent->_boundBuffers[i];
+                     cs->_boundTransientBuffers[i] = parent->_boundTransientBuffers[i];
+                     cs->_boundOffsets[i] = parent->_boundOffsets[i];
++                    cs->_stageStrides[i] = parent->_stageStrides[i];
+                     cs->_boundSizes[i] = parent->_boundSizes[i];
+                     cs->_boundInlineBytes[i] = parent->_boundInlineBytes[i];
+                     cs->_boundVFTs[i] = parent->_boundVFTs[i];
+                 }
+             } else
+                 for (auto &b : r.kernel) {
+-                    if (b.stride != NSNotFound) {
+-                        fail(cb, @"dynamic ICB kernel stride unavailable");
+-                        return;
+-                    }
+-                    [cs setBuffer:b.buffer offset:b.offset atIndex:b.index];
++                    if (b.stride == NSNotFound)
++                        [cs setBuffer:b.buffer offset:b.offset atIndex:b.index];
++                    else
++                        [cs setBuffer:b.buffer offset:b.offset attributeStride:b.stride atIndex:b.index];
+                 }
+             for (auto [i, length] : r.threadgroup) {
+                 if (i >= desc.maxKernelThreadgroupMemoryBindCount || i >= kNMV2MaxComputeBufferSlots) {
