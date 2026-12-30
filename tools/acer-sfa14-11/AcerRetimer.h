@@ -11,7 +11,8 @@ namespace acer_retimer {
 // SPMI slave << 8 | peripheral. Output level is bit 7 of register 0x44.
 constexpr uint16_t reset = 0x191, v33 = 0x192, v18 = 0x98f, v115 = 0x58f;
 constexpr uint16_t pins[] = {reset, v33, v18, v115};
-constexpr uint32_t railMs = 5, bootMs = 60, dischargeMs = 20;
+// PS8830 wake sequence, matching Linux ps883x 1f9d65e06cab and 640d4a56958f.
+constexpr uint32_t railMs = 5, vddioMs = 20, bootMs = 60, disconnectMs = 10, dischargeMs = 20;
 
 struct Power {
     bool off = false, bad = false;
@@ -29,10 +30,17 @@ struct Power {
         io.pause(railMs);
         ok = io.set(v115, true) && ok;
         ok = io.set(v18, true) && ok;
-        io.pause(railMs);
+        io.pause(vddioMs);
         ok = io.set(reset, true) && ok;
         io.pause(bootMs);
         return ok;
+    }
+
+    template<class IO> bool restore(IO &io)
+    {
+        if (!rails(io, true) || !io.configure(false)) return false;
+        io.pause(disconnectMs);
+        return io.configure(true);
     }
 
     template<class IO> bool set(IO &io, bool on)
@@ -52,7 +60,7 @@ struct Power {
                 (void)rails(io, false);
                 io.pause(dischargeMs);
             }
-            if (rails(io, true) && io.configure()) {
+            if (restore(io)) {
                 off = false;
                 ++ons;
                 return true;
@@ -91,7 +99,7 @@ struct IO {
     void pause(unsigned ms) { IOSleep(ms); }
     // USB 3, with the lanes the way the PHY has them. The DisplayPort path
     // programs its own mode afterwards.
-    bool configure()
+    bool configure(bool connected)
     {
         using namespace x1e_typec_dp;
         volatile uint8_t *gcc = nullptr, *i2c = nullptr;
@@ -106,7 +114,7 @@ struct IO {
         KernMmioCtx context{i2c};
         MmioOps io{&context, kernRd32, kernWr32, kernDelayUs};
         uint8_t want[3] = {}, got[3] = {}, first = 0;
-        ps8830Encode(x1e_usb_phy::gPorts[0].swapped, 1, 0, 0, false, want);
+        if (connected) ps8830Encode(x1e_usb_phy::gPorts[0].swapped, 1, 0, 0, false, want);
         int rc = 0;
         for (uint8_t i = 0; i < 3u && !rc; ++i) {
             const uint8_t packet[2] = {i, want[i]};

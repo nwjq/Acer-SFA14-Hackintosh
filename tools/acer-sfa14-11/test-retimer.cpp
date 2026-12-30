@@ -10,6 +10,7 @@ struct Board {
     std::map<uint16_t, bool> level{{reset, true}, {v33, true}, {v18, true}, {v115, true}};
     unsigned clock = 0, resetAt = 0, railAt = 0, configs = 0, failConfig = 0, failSet = 0;
     bool configured = true;
+    unsigned vddioAt = 0, clearedAt = 0, clears = 0;
 
     bool high(uint16_t pin) { return level.at(pin); }
     bool set(uint16_t pin, bool on)
@@ -19,18 +20,22 @@ struct Board {
         if (pin != reset) assert(!level[reset] || level[pin] == on);
         if (on && (pin == v18 || pin == v115)) assert(level[v33] && clock - railAt >= railMs);
         if (on && pin == v33) railAt = clock;
-        if (on && pin == reset) { assert(level[v33] && level[v18] && level[v115]); resetAt = clock; }
+        if (on && pin == v18) vddioAt = clock;
+        if (on && pin == reset) { assert(clock - vddioAt >= 20); assert(level[v33] && level[v18] && level[v115]); resetAt = clock; }
         if (!on) configured = false;
         level[pin] = on;
         return true;
     }
     void pause(unsigned ms) { clock += ms; }
-    bool configure()
+    bool configure(bool connected)
     {
         assert(level[reset] && clock - resetAt >= bootMs);
+        if (!connected) { clearedAt = clock; ++clears; }
+        else assert(clearedAt >= resetAt + 60 && clock - clearedAt >= 10);
         ++configs;
         if (failConfig) { --failConfig; return false; }
-        return configured = true;
+        configured = connected;
+        return true;
     }
     bool all(bool on) const
     {
@@ -46,7 +51,7 @@ int main()
     assert(p.set(io, true) && !io.configs);
     for (unsigned n = 1; n <= 4; ++n) {
         assert(p.set(io, false) && p.off && io.all(false) && p.set(io, false) && p.offs == n);
-        assert(p.set(io, true) && !p.off && io.all(true) && io.configured && p.ons == n && !p.retries);
+        assert(p.set(io, true) && !p.off && io.all(true) && io.configured && p.ons == n && !p.retries && io.clears == n);
     }
     // One bad start is retried from cold. Two leave it powered for good.
     io.failConfig = 1;

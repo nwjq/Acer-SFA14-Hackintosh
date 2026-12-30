@@ -4947,6 +4947,20 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_status, CTLTYPE_STRING | CTLFLAG_RD 
             nullptr, 0, x1eAlsStatusSysctl, "A",
             "X1E 5.16: AMS TCS3701 HID Ambient Light Sensor status");
 
+#ifdef ACER_WCD9385
+static int x1eHpJackSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const auto *jack = x1e_audio::gJack;
+    if (!jack) return SYSCTL_OUT(req, "disabled", sizeof("disabled"));
+    char status[sizeof(jack->text)];
+    memcpy(status, jack->text, sizeof(status));
+    status[sizeof(status) - 1] = 0;
+    return SYSCTL_OUT(req, status, strlen(status) + 1);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hp_jack, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eHpJackSysctl, "A", "WCD9385 headset and SoundWire status");
+#endif
+
 static int x1eAudioStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -5778,6 +5792,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_sns_status);
     sysctl_register_oid(&sysctl__debug_x1e_als_status);
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
+#ifdef ACER_WCD9385
+    sysctl_register_oid(&sysctl__debug_x1e_hp_jack);
+#endif
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
     sysctl_register_oid(&sysctl__debug_x1e_audio_sync);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);

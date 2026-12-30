@@ -1,10 +1,11 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -32,7 +32,11 @@
+@@ -32,7 +32,12 @@
  #include "DroidVMVirtioGpu.h"
  #include "X1EDpuTiming.h"
  #include "X1EEdpAux.h"
 -#include "X1ETypecDp.h"
++#define ACER_WCD9385 1
 +#include "AcerDp.h"
 +#include "AcerBattery.h"
 +#include "AcerSplash.h"

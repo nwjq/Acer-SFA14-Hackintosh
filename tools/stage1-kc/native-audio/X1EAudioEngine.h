@@ -47,6 +47,8 @@ extern void x1eAudioGlinkPoll();
 // Forward declarations for IOService / IOUserClient
 class X1EAudio;
 class X1EAudioUserClient;
+#include "X1EHeadset.h"
+#include "X1EJackDelay.h"
 
 namespace x1e_audio {
 
@@ -538,6 +540,7 @@ static inline void onGlinkRx(const uint8_t *data, uint32_t len)
     IOLockUnlock(gEng.lock);
 }
 
+static bool jackFast(uint32_t &us);
 // The AudioReach worker owns the GPR token space and response queue. The
 // system power handler only posts requests and waits for a bounded reply.
 static AudioClocks gClocks;
@@ -580,6 +583,8 @@ static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot
         }
         const uint32_t leftUs = (uint32_t)(deadline - now) * 1000u;
         uint64_t absDl = 0;
+        uint32_t us;
+        if (jackFast(us) && us < pollUs) pollUs = us;
         clock_interval_to_deadline(leftUs < pollUs ? leftUs : pollUs, kMicrosecondScale, &absDl);
         IOLockSleepDeadline(gEng.lock, &gEng.rxHead, absDl, THREAD_ABORTSAFE);
         IOLockUnlock(gEng.lock);
@@ -587,6 +592,10 @@ static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot
 }
 
 static bool handlePeriodAnswer(const X1EArAnswer &answer);
+static bool jackBusy();
+static void jackFill();
+static bool jackAnswer(const X1EArAnswer &a);
+static void jackShare();
 
 static bool sendCmdWait(const uint8_t *pkt, uint32_t len, uint32_t expectOp, uint32_t *outVal = nullptr,
                         uint32_t timeoutMs = 1200u, uint32_t pollUs = 3000u)
@@ -1481,6 +1490,7 @@ static void fillPeriods()
     }
     while (gEng.micRunning && gEng.capture.count < kInFlight && submitCapPeriod(gEng.capAsked))
         ++gEng.capAsked;
+    jackFill();
 }
 
 static void startOutputPath()
@@ -1623,7 +1633,9 @@ static bool askPathDelay(uint32_t from, uint32_t to, uint32_t &us)
 
 static bool handlePeriodAnswer(const X1EArAnswer &answer)
 {
-    if (answer.opcode == X1E_AR_OP_WRITE_DONE) {
+    if (jackAnswer(answer)) {
+        // headphone jack
+    } else if (answer.opcode == X1E_AR_OP_WRITE_DONE) {
         if (!gEng.spkRunning || !gEng.playback.finish(answer.token))
             return true;
         if (answer.status || answer.address != kDspDmaAddr + (answer.token % kSlots) * kDspOutPeriodBytes) {
@@ -1687,6 +1699,7 @@ static bool allocSharedRings()
     if (gEng.spkGraphOk) st |= X1EAudioOutputReady;
     if (gEng.micGraphOk) st |= X1EAudioInputReady;
     gEng.ctl->state = st;
+    jackShare();
     return true;
 }
 
@@ -1777,6 +1790,570 @@ static bool runStepGraphsAndServe()
     return true;
 }
 
+// ---- Headphone jack step 3: own output and own microphone next to the speakers and the built-in microphones ----
+// The chip is started once after the sound engine serves macOS and stays on; the socket is asked 4 times a second.
+struct JackHw {
+    MmioMap map[x1e_jack::kBlocks];
+    SwrMaster bus[2];
+    bool quiet;
+    bool ready() {
+        return gEng.stage == 70 && (gEng.prmMask & 7u) == 7u && (gEng.railMask & 1u) && gEng.vaMap.va && x1eAudioGlinkIsUp();
+    }
+    bool vote(uint32_t id) {
+        uint8_t pkt[X1E_GPR_MAX_PACKET];
+        uint32_t st = 0xFFu;
+        const bool ok = sendCmdWait(pkt, x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token, id, 19200000u, 1u),
+                                    X1E_AR_OP_PRM_REQUEST, &st);
+        if (!ok || !quiet) IOLog("[sfa14-hp] clock %#x: %s (status %#x)\n", id, ok ? "on" : "refused", st);
+        return ok;
+    }
+    bool open(x1e_jack::Block b) {
+        if (b == x1e_jack::kRxBus || b == x1e_jack::kTxBus) return bus[b - x1e_jack::kRxBus].mmio.open(x1e_jack::kPhys[b], x1e_jack::kSize[b]);
+        return map[b].open(x1e_jack::kPhys[b], x1e_jack::kSize[b]);
+    }
+    uintptr_t va(x1e_jack::Block b) { return b >= x1e_jack::kRxBus ? bus[b - x1e_jack::kRxBus].mmio.va : map[b].va; }
+    uint32_t rd(x1e_jack::Block b, uint32_t off) { return rd32(va(b), off); }
+    void wr(x1e_jack::Block b, uint32_t off, uint32_t v) { wr32(va(b), off, v); }
+    bool busUp(x1e_jack::Block b) { return bus[b - x1e_jack::kRxBus].bringUp(x1e_jack::kPhys[b], 300u, 750u); }
+    bool busRead(x1e_jack::Block b, uint8_t dev, uint16_t reg, uint8_t *v) { return bus[b - x1e_jack::kRxBus].readReg(dev, reg, v); }
+    bool busWrite(x1e_jack::Block b, uint8_t dev, uint16_t reg, uint8_t v) { return bus[b - x1e_jack::kRxBus].writeReg(dev, reg, v); }
+    bool bankSwitch(x1e_jack::Block b) { return bus[b - x1e_jack::kRxBus].bankSwitch(); }
+    uint32_t codecVersion() { return ((rd32(gEng.vaMap.va, 0xC0u) & 0xFFu) << 8) | ((rd32(gEng.vaMap.va, 0xC8u) >> 4) & 0xFu); }
+    void us(uint32_t n) { IODelay(n); }
+    void ms(uint32_t n) { // keeps the sound processor fed while waiting
+        if (!gEng.spkRunning && !gEng.micRunning && !jackBusy()) { IOSleep(n); return; }
+        for (const uint64_t end = nowMs() + n + 1u; nowMs() < end;) {
+            X1EArAnswer a;
+            if (popAnswer(a, 5u)) handlePeriodAnswer(a);
+            else fillPeriods();
+        }
+    }
+    void say(const char *t) { // on the disk before the next step, so a freeze shows where it happened
+        IOLog("[sfa14-hp] %s\n", t);
+        if (quiet) return;
+        ms(20);
+    }
+};
+
+enum JackState : uint32_t { kJackOff = 0, kJackReady = 1, kJackParked = 2 };
+struct JackPath { uint32_t running, sent, done, errors; uint64_t next; AudioPeriods<kSlots> periods; x1e_jack::Anchor anchor; };
+struct JackCtx {
+    JackHw hw;
+    x1e_jack::Result res;
+    x1e_jack::Amp amp;
+    x1e_jack::PlugState plug;
+    uint32_t state, tries, graphs;     // graphs: bit0 output open, bit1 microphone open, bit2 tried
+    uint64_t startMs, pollMs, quietSince;
+    uint32_t suspendedClocks;
+    JackPath out, in;
+    uint64_t capPos;
+    uint32_t logged;
+    uint32_t outNonzero;
+    int32_t inPeak;
+    uint32_t inCount, inNonzero;               // since the last look
+    uint32_t micWas[3];                        // microphone block registers before they were set
+    uint32_t way, scan, scanned, wayNz[14];    // way in use; scan: 0 = no, else step + 1; scanned: this start already
+    int32_t wayPeak[14];
+    uint64_t scanMs, micMs;
+    uint32_t mode;                             // delay in use, see X1EJackDelay.h
+    int32_t lead, age;                         // largest seen since the last look: read ahead, arrived behind (frames)
+    uint32_t late, dry, slips, gapUs;          // blocks macOS had not finished; pauses of headphones and microphone; longest time without a look
+    uint64_t outPos, lookAt, steadyMs;         // steadyMs: counting starts again then, the first moments are never even
+    uint32_t missBase, lines;
+    uint32_t pings, heard, noise;              // round trip: ticks to go, ticks heard, loudest sample just before
+    uint64_t pingPos, pingNext;
+    int32_t loop[8];
+    char text[1400];
+};
+static JackCtx *gJack = nullptr;
+static IOBufferMemoryDescriptor *gJackOutDesc = nullptr, *gJackInDesc = nullptr;
+static int16_t *gJackOut = nullptr, *gJackIn = nullptr;
+static X1EAudioJack *gJackShared = nullptr;
+#ifdef ACER_WCD9385
+static uint32_t gHpEnable = 1;
+#else
+static constexpr uint32_t gHpEnable = 0;
+#endif
+static constexpr uint32_t kJackOutOffset = 32u * 1024u;              // speakers use the first 30720 bytes
+static constexpr uint32_t kJackInOffset  = kCapOffset + 32u * 1024u; // built-in microphones use the first 15360 bytes there
+static constexpr uint32_t kJackInBytes   = kPeriodFrames * 2u;       // one channel
+static_assert(kSlots * kDspOutPeriodBytes <= kJackOutOffset && kJackOutOffset + kSlots * kOutPeriodBytes <= kCapOffset, "DMA");
+static_assert(kSlots * kInPeriodBytes <= 32u * 1024u && kJackInOffset + kSlots * kJackInBytes <= kDspDmaBytes, "DMA");
+static_assert(sizeof(X1EAudioControl) <= X1E_AUDIO_DIAG_OFFSET && X1E_AUDIO_DIAG_OFFSET + sizeof(X1EAudioDiag) <= X1E_AUDIO_JACK_OFFSET &&
+              X1E_AUDIO_JACK_OFFSET + sizeof(X1EAudioJack) <= 4096u, "shared page");
+typedef x1e_jack::Phones<JackHw> JackPhones;
+typedef x1e_jack::Plug<JackHw> JackPlug;
+typedef x1e_jack::Mic<JackHw> JackMic;
+
+static void jackForget() { JackCtx &c = *gJack; c.lead = c.age = 0; c.late = c.dry = c.slips = c.gapUs = 0u; c.lookAt = 0;
+    c.missBase = reinterpret_cast<const X1EAudioDiag *>(reinterpret_cast<const uint8_t *>(gEng.ctl) + X1E_AUDIO_DIAG_OFFSET)->in_misses; }
+static bool jackFast(uint32_t &us)
+{
+    if (!gJack || !(gJack->out.running || gJack->in.running)) return false;
+    us = x1e_jack::pollUs(x1e_jack::kDelay[gJack->mode]);
+    return us < 3000u;
+}
+static void jackDelay(uint32_t mode)
+{
+    gJack->mode = mode;
+    jackForget();
+    gJackShared->out_offset = x1e_jack::kDelay[mode].out;
+    gJackShared->in_offset = x1e_jack::kDelay[mode].in;
+}
+
+static void jackShare() // next to the other shared rings; without memory there simply is no jack
+{
+    if (gJack || !gEng.ctl) return;
+    if (!gHpEnable) return;
+    const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
+    gJackOutDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kRingFrames * kOutCh * 2u, 4096u);
+    gJackInDesc  = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kRingFrames * 2u, 4096u);
+    JackCtx *c = static_cast<JackCtx *>(IOMallocZeroData(sizeof(JackCtx)));
+    if (!gJackOutDesc || !gJackInDesc || !c) {
+        if (c) IOFreeData(c, sizeof(JackCtx));
+        if (gJackOutDesc) { gJackOutDesc->release(); gJackOutDesc = nullptr; }
+        if (gJackInDesc) { gJackInDesc->release(); gJackInDesc = nullptr; }
+        return;
+    }
+    gJackOut = static_cast<int16_t *>(gJackOutDesc->getBytesNoCopy());
+    gJackIn  = static_cast<int16_t *>(gJackInDesc->getBytesNoCopy());
+    memset(gJackOut, 0, kRingFrames * kOutCh * 2u);
+    memset(gJackIn, 0, kRingFrames * 2u);
+    gJackShared = reinterpret_cast<X1EAudioJack *>(reinterpret_cast<uint8_t *>(gEng.ctl) + X1E_AUDIO_JACK_OFFSET);
+    gJackShared->version = X1E_AUDIO_JACK_VERSION;
+    gJack = c;
+    jackDelay(5u);                                   // level 83: tested with ticks, tones and FarPlay
+    __atomic_store_n(&gJackShared->magic, X1E_AUDIO_JACK_MAGIC, __ATOMIC_RELEASE);
+}
+
+static void jackStopAll();
+static bool jackBusy() { return gJack && (gJack->out.running || gJack->in.running); }
+
+static void jackText(const char *what)
+{
+    JackCtx &c = *gJack;
+    static const uint16_t kReg[] = { 0x3014u, 0x3015u, 0x3017u, 0x3018u, 0x3019u, 0x3023u, 0x305Bu, 0x3120u, 0x3121u, 0x3122u, 0x3125u, 0x3126u, // socket
+                                     0x346Eu, 0x346Fu, 0x3470u, 0x300Fu, 0x3408u, 0x3409u, 0x3410u, 0x3457u, 0x3008u, 0x3009u, 0x30D3u, 0x30D6u };
+    static const char *const kPlug[] = { "nothing", "headphones", "headset" };
+    char t[sizeof(c.text)];
+    size_t n = (size_t)snprintf(t, sizeof(t), "%s plug=%s mic=%dmV raw=%u tries=%u events=%u state=%u graphs=%u bad=%u gain=%u starts=%u "
+                                "out(run=%u wr=%u/%u err=%u nz=%u) in(run=%u rd=%u/%u err=%u peak=%d)", what, kPlug[c.plug.type % 3u], c.plug.mv, c.plug.raw,
+                                c.plug.tries, c.plug.events, c.state, c.graphs, c.amp.bad, c.amp.gain, c.tries, c.out.running, c.out.sent, c.out.done,
+                                c.out.errors, c.outNonzero, c.in.running, c.in.sent, c.in.done, c.in.errors, c.inPeak);
+    if (n < sizeof(t))
+        n += (size_t)snprintf(t + n, sizeof(t) - n, " delay(mode=%u out=%u in=%u lead=%d age=%d late=%u dry=%u slips=%u gap=%uus)", c.mode, gJackShared->out_offset, gJackShared->in_offset,
+                              c.lead, c.age, c.late, c.dry, c.slips, c.gapUs);
+    if (c.state == kJackReady) {
+        for (uint32_t i = 0; i < sizeof(kReg) / sizeof(kReg[0]) && n < sizeof(t); i++) {
+            uint8_t v = 0;
+            const bool ok = c.hw.busRead(x1e_jack::kTxBus, c.amp.tx, kReg[i], &v);
+            n += (size_t)snprintf(t + n, sizeof(t) - n, ok ? " %x=%02x" : " %x=?%02x", kReg[i], v);
+        }
+        if (n < sizeof(t))
+            n += (size_t)snprintf(t + n, sizeof(t) - n, " rx=%x/%x tx=%x/%x/%x/%x/%x rxbus=%x/%x/%x txbus=%x/%x/%x st=%x sw=%u/%u to=%u/%u",
+                c.hw.rd(x1e_jack::kRxMacro, 0x400u), c.hw.rd(x1e_jack::kRxMacro, 0x400u + c.amp.stride),
+                c.hw.rd(x1e_jack::kTxMacro, 0x100u), c.hw.rd(x1e_jack::kTxMacro, 0x104u), c.hw.rd(x1e_jack::kTxMacro, 0x400u),
+                c.hw.rd(x1e_jack::kTxMacro, 0x404u), c.hw.rd(x1e_jack::kTxMacro, 0x40Cu),
+                c.hw.rd(x1e_jack::kRxBus, 0x104Cu), c.hw.rd(x1e_jack::kRxBus, 0x1124u), c.hw.rd(x1e_jack::kRxBus, 0x1164u),
+                c.hw.rd(x1e_jack::kTxBus, 0x104Cu), c.hw.rd(x1e_jack::kTxBus, 0x1224u), c.hw.rd(x1e_jack::kTxBus, 0x1264u),
+                c.hw.rd(x1e_jack::kTxBus, 0x1090u), c.hw.bus[0].bankSwitches, c.hw.bus[1].bankSwitches,
+                c.hw.bus[0].rdTimeouts, c.hw.bus[1].rdTimeouts);
+    }
+    memcpy(c.text, t, sizeof(t));
+    IOLog("[sfa14-hp] %s\n", t);
+}
+
+static void jackNumbers()
+{
+    JackCtx &c = *gJack;
+    const x1e_jack::Delay &d = x1e_jack::kDelay[c.mode];
+    const X1EAudioDiag *g = reinterpret_cast<const X1EAudioDiag *>(reinterpret_cast<const uint8_t *>(gEng.ctl) + X1E_AUDIO_DIAG_OFFSET);
+    int32_t v[8];
+    const uint32_t n = c.heard > 8u ? 8u : c.heard;
+    for (uint32_t i = 0; i < n; i++) { uint32_t k = i; for (; k && v[k - 1u] > c.loop[i]; k--) v[k] = v[k - 1u]; v[k] = c.loop[i]; }
+    snprintf(c.text, sizeof(c.text), "NUMBERS level=%u blocks=%ux%u out=%u in=%u run=%u/%u done=%u/%u err=%u/%u lead=%d age=%d late=%u dry=%u slips=%u gap=%uus misses=%u "
+             "loop(heard=%u low=%d mid=%d high=%d noise=%u)", c.mode + 78u, d.depth, d.period, d.out, d.in, c.out.running, c.in.running, c.out.done, c.in.done,
+             c.out.errors, c.in.errors, c.lead, c.age, c.late, c.dry, c.slips, c.gapUs, (uint32_t)g->in_misses - c.missBase, n, n ? v[0] : 0, n ? v[n / 2u] : 0, n ? v[n - 1u] : 0, c.noise);
+    IOLog("[sfa14-hp] %s\n", c.text);
+    jackForget();
+}
+
+// What macOS sees: every change gets a new number, the plug-in makes devices appear and disappear from it
+static void jackPublish()
+{
+    uint32_t type = gJack->state == kJackReady ? gJack->plug.type : 0u;
+    if (type == x1e_jack::kHeadset && !(gJack->graphs & 2u)) type = x1e_jack::kHeadphones;
+    if (gJackShared->plug == type) return;
+    __atomic_store_n(&gJackShared->plug, type, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gJackShared->plug_seq, 1u, __ATOMIC_ACQ_REL);
+}
+
+static bool jackGraphCmd(uint32_t op, bool mic)
+{
+    uint8_t pkt[X1E_GPR_MAX_PACKET];
+    const uint32_t stream = mic ? X1E_AR_SG_HSMIC_STREAM : X1E_AR_SG_PHONES_STREAM, device = mic ? X1E_AR_SG_HSMIC : X1E_AR_SG_PHONES;
+    const uint32_t first = op == X1E_AR_OP_GRAPH_STOP ? stream : device, second = first == stream ? device : stream;
+    return sendCmdWait(pkt, x1e_ar_graph_cmd(pkt, sizeof(pkt), kGprPort, ++gEng.token, op, first), op) &&
+           sendCmdWait(pkt, x1e_ar_graph_cmd(pkt, sizeof(pkt), kGprPort, ++gEng.token, op, second), op);
+}
+
+static void jackGraphs()
+{
+    if (gJack->graphs) return;
+    uint8_t pkt[X1E_GPR_MAX_PACKET];
+    const X1EArFormat f = { kRate, 16u, 2u }, mono = { kRate, 16u, 1u };
+    const bool out =
+        sendCmdWait(pkt, x1e_ar_open_phones_device(pkt, sizeof(pkt), kGprPort, ++gEng.token), X1E_AR_OP_GRAPH_OPEN) &&
+        sendCmdWait(pkt, x1e_ar_config_phones_device(pkt, sizeof(pkt), kGprPort, ++gEng.token, &f, 0x3u), X1E_AR_OP_SET_CFG) &&
+        sendCmdWait(pkt, x1e_ar_open_phones_stream(pkt, sizeof(pkt), kGprPort, ++gEng.token), X1E_AR_OP_GRAPH_OPEN) &&
+        sendCmdWait(pkt, x1e_ar_config_phones_stream(pkt, sizeof(pkt), kGprPort, ++gEng.token, &f), X1E_AR_OP_SET_CFG) &&
+        sendCmdWait(pkt, x1e_ar_config_phones_shmem(pkt, sizeof(pkt), kGprPort, ++gEng.token, &f), X1E_AR_OP_SET_CFG);
+    IOLog("[sfa14-hp] sound processor, headphones: %s (last status %#x)\n", out ? "ready" : "refused", gEng.lastGprSt);
+    const bool in =
+        sendCmdWait(pkt, x1e_ar_open_hsmic_device(pkt, sizeof(pkt), kGprPort, ++gEng.token), X1E_AR_OP_GRAPH_OPEN) &&
+        sendCmdWait(pkt, x1e_ar_config_hsmic_device(pkt, sizeof(pkt), kGprPort, ++gEng.token, &mono, 0x1u), X1E_AR_OP_SET_CFG) &&
+        sendCmdWait(pkt, x1e_ar_open_hsmic_stream(pkt, sizeof(pkt), kGprPort, ++gEng.token), X1E_AR_OP_GRAPH_OPEN) &&
+        sendCmdWait(pkt, x1e_ar_config_hsmic_stream(pkt, sizeof(pkt), kGprPort, ++gEng.token, &mono), X1E_AR_OP_SET_CFG);
+    IOLog("[sfa14-hp] sound processor, headset microphone: %s (last status %#x)\n", in ? "ready" : "refused", gEng.lastGprSt);
+    gJack->graphs = 4u | (out ? 1u : 0u) | (in ? 2u : 0u);
+}
+
+// ---- data: called from fillPeriods() and handlePeriodAnswer() ----
+static void jackFill()
+{
+    if (!gJack || !gEng.dmaVa) return;
+    uint8_t pkt[X1E_GPR_MAX_PACKET];
+    JackCtx &c = *gJack;
+    const x1e_jack::Delay &d = x1e_jack::kDelay[c.mode];
+    const uint32_t P = d.period;
+    if (c.out.running || c.in.running) {
+        const uint64_t t = mach_absolute_time();
+        if (c.lookAt) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(t - c.lookAt, &ns);
+            if (ns / 1000u > c.gapUs) c.gapUs = (uint32_t)(ns / 1000u);
+        }
+        c.lookAt = t;
+    } else c.lookAt = 0;
+    for (JackPath &o = c.out; o.running && o.periods.count < d.depth && o.periods.available((uint32_t)o.next); o.next++, c.outPos += P) {
+        const uint32_t slot = (uint32_t)(o.next % kSlots), at = (uint32_t)(c.outPos % kRingFrames), bytes = P * kOutCh * 2u;
+        int16_t *dst = reinterpret_cast<int16_t *>(gEng.dmaVa + kJackOutOffset + slot * kOutPeriodBytes);
+        const uint64_t end = c.outPos + P, have = __atomic_load_n(&gJackShared->out_written, __ATOMIC_ACQUIRE), at0 = framesNow();
+        if ((int64_t)(end - at0) > c.lead) c.lead = (int32_t)(end - at0);
+        if (have < end && have + P > at0) c.late++; // macOS is playing but this block was not finished
+        uint32_t any = 0;
+        for (uint32_t i = 0; i < P; i++) {
+            const int16_t *src = gJackOut + 2u * ((at + i) % kRingFrames);
+            dst[2u * i] = src[0]; dst[2u * i + 1u] = src[1];
+            any |= (uint32_t)(uint16_t)(src[0] | src[1]);
+        }
+        if (c.pings && c.in.running && !c.pingPos && c.in.anchor.settled && c.capPos >= c.pingNext) { // a 1 ms tick, far below full volume
+            for (uint32_t i = 0; i < P && i < 48u; i++) dst[2u * i] = dst[2u * i + 1u] = i < 24u ? 3000 : -3000;
+            c.pingPos = c.outPos;
+        }
+        cacheClean(dst, bytes);
+        const uint32_t len = x1e_ar_write_phones(pkt, sizeof(pkt), kGprPort, (uint32_t)o.next,
+                                                 kDspDmaAddr + kJackOutOffset + slot * kOutPeriodBytes, gEng.memHandle, bytes);
+        if (!len || !x1eAudioGlinkSend(pkt, len)) break;
+        for (uint32_t i = 0; i < P; i++) {
+            int16_t *used = gJackOut + 2u * ((at + i) % kRingFrames);
+            used[0] = used[1] = 0;
+        }
+        if (any) c.outNonzero++;
+        o.sent++;
+        o.periods.submit((uint32_t)o.next);
+    }
+    for (JackPath &n = c.in; n.running && n.periods.count < kInFlight && n.periods.available((uint32_t)n.next); n.next++) {
+        const uint32_t slot = (uint32_t)(n.next % kSlots);
+        const uint32_t len = x1e_ar_read_hsmic(pkt, sizeof(pkt), kGprPort, (uint32_t)n.next,
+                                               kDspDmaAddr + kJackInOffset + slot * kJackInBytes, gEng.memHandle, P * 2u);
+        if (!len || !x1eAudioGlinkSend(pkt, len)) break;
+        n.sent++;
+        n.periods.submit((uint32_t)n.next);
+    }
+}
+
+// Round trip, for one recorded sample at capPos: the tick played at pingPos comes back through the microphone
+static void jackHear(uint32_t v)
+{
+    JackCtx &c = *gJack;
+    if (!c.pingPos) { if (c.capPos + 2400u >= c.pingNext && v > c.noise) c.noise = v; return; }
+    const int64_t d = (int64_t)(c.capPos - c.pingPos);
+    if (d < -480) return;
+    const bool heard = v > (c.noise * 3u > 300u ? c.noise * 3u : 300u);
+    if (!heard && d < 9600) return;
+    if (heard && c.heard < 8u) c.loop[c.heard++] = (int32_t)d;
+    c.pings--; c.pingPos = 0; c.noise = 0; c.pingNext = c.capPos + 12000u;
+}
+
+// The buffer address tells whose answer it is. False: not ours
+static bool jackAnswer(const X1EArAnswer &a)
+{
+    if (!gJack) return false;
+    const uint32_t slot = a.token % kSlots;
+    const uint64_t outAt = kDspDmaAddr + kJackOutOffset, inAt = kDspDmaAddr + kJackInOffset;
+    if (a.opcode == X1E_AR_OP_WRITE_DONE && a.address >= outAt && a.address < outAt + kSlots * kOutPeriodBytes) {
+        JackPath &o = gJack->out;
+        if (!o.running || !o.periods.finish(a.token)) return true;
+        JackCtx &c = *gJack;
+        const uint32_t P = x1e_jack::kDelay[c.mode].period;
+        int64_t by = 0;
+        // answers that stay later than before: the sound processor had nothing to play for that long. Skip it, or the delay would stay
+        if (o.anchor.step((int64_t)(framesNow() - c.outPos), o.anchor.settled ? P / 4u : INT32_MAX, by)) {
+            if (by > 0) c.dry++;
+            for (int64_t i = 0; i < by && i < (int64_t)kRingFrames; i++) {
+                int16_t *skip = gJackOut + 2u * ((c.outPos + (uint64_t)i) % kRingFrames);
+                skip[0] = skip[1] = 0;
+            }
+            c.outPos += (uint64_t)by;
+        } else if (!o.anchor.n && !o.anchor.settled) { o.anchor.ref = o.anchor.low; o.anchor.settled = true; }
+        if (a.status || a.address != outAt + slot * kOutPeriodBytes) o.errors++;
+        else o.done++;
+        return true;
+    }
+    if (a.opcode == X1E_AR_OP_READ_DONE && a.address >= inAt && a.address < inAt + kSlots * kJackInBytes) {
+        JackPath &n = gJack->in;
+        if (!n.running || !n.periods.finish(a.token)) return true;
+        if (a.status || a.address != inAt + slot * kJackInBytes || !a.data_bytes || a.data_bytes > kJackInBytes || (a.data_bytes & 1u)) {
+            n.errors++;
+            return true;
+        }
+        n.done++;
+        const int16_t *src = reinterpret_cast<const int16_t *>(gEng.dmaVa + kJackInOffset + slot * kJackInBytes);
+        const int64_t age = (int64_t)(framesNow() - gJack->capPos);
+        if (n.anchor.settled && age > gJack->age) gJack->age = (int32_t)age;
+        cacheInvalidate(src, kJackInBytes);
+        for (uint32_t i = 0; i < a.data_bytes / 2u; i++) {
+            const int32_t v = src[i] < 0 ? -src[i] : src[i];
+            if (v > gJack->inPeak) gJack->inPeak = v;
+            gJack->inCount++;
+            if (v) gJack->inNonzero++;
+            if (gJack->pings) jackHear((uint32_t)v);
+            gJackIn[gJack->capPos++ % kRingFrames] = src[i];
+        }
+        // the newest sample is "now" at the quickest of 64 deliveries; later again: recordings were lost
+        int64_t by = 0;
+        const bool was = n.anchor.settled;
+        if (n.anchor.step((int64_t)(framesNow() - gJack->capPos), was ? x1e_jack::kDelay[gJack->mode].period / 2u : 6, by)) {
+            if (was) gJack->slips++;
+            for (int64_t i = 0; i < by && i < (int64_t)kRingFrames; i++) gJackIn[(gJack->capPos + (uint64_t)i) % kRingFrames] = 0;
+            gJack->capPos += (uint64_t)by;
+        }
+        if (!n.anchor.n) n.anchor.settled = true;
+        __atomic_store_n(&gJackShared->in_written, gJack->capPos, __ATOMIC_RELEASE);
+        return true;
+    }
+    return false;
+}
+
+// ---- start, stop, trouble ----
+static bool releaseJackClocks()
+{
+    if (!gJack) return true;
+    JackCtx &c = *gJack;
+    // Return the two additional RX votes before releasing the shared clocks.
+    for (unsigned bit = 2; bit; bit >>= 1) {
+        if (!(c.res.clk & bit)) continue;
+        uint8_t pkt[X1E_GPR_MAX_PACKET];
+        uint32_t len = x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
+                                         bit == 1u ? 0x312u : 0x313u, 0, 1u);
+        if (sendCmdWait(pkt, len, X1E_AR_OP_PRM_RELEASE, nullptr, 35u, 80u)) c.res.clk &= ~bit;
+    }
+    return c.res.clk == 0;
+}
+
+static void jackDown(const char *why, uint32_t next) // chip into reset, speakers and built-in microphones carry on
+{
+    JackCtx &c = *gJack;
+    JackPhones p{ c.hw, c.amp };
+    if (next == kJackOff) c.hw.quiet = false;
+    if (c.state == kJackReady) jackText(why);
+    else IOLog("[sfa14-hp] %s (step %d, bad %u)\n", why, c.res.step, c.amp.bad);
+    if (c.res.step > 1) p.kill();
+    c.amp.ready = false;
+    c.state = next;
+    c.plug.type = 0u;
+    jackPublish();
+    const bool out = c.out.running, in = c.in.running;
+    c.out.running = c.in.running = 0u;
+    if (out) (void)jackGraphCmd(X1E_AR_OP_GRAPH_STOP, false);
+    if (in) (void)jackGraphCmd(X1E_AR_OP_GRAPH_STOP, true);
+    memset(gJackOut, 0, kRingFrames * kOutCh * 2u);
+    c.hw.bus[0].stopped = c.hw.bus[1].stopped = false;
+    (void)releaseJackClocks();
+    c.startMs = nowMs() + 10000u;
+    jackText(why);
+}
+
+static void jackUp()
+{
+    JackCtx &c = *gJack;
+    c.tries++;
+    if (!releaseJackClocks()) { c.startMs = nowMs() + 10000u; return; }
+    c.amp = {};
+    c.plug = {};
+    c.amp.gain = x1e_jack::kGainQuietest;
+    JackPhones p{ c.hw, c.amp };
+    JackPlug d{ p, c.plug };
+    JackMic m{ p, d };
+    if (!x1e_jack::powerUp(c.hw, c.res)) { jackDown("FAILED chip did not answer", kJackOff); return; }
+    c.micWas[0] = c.hw.rd(x1e_jack::kTxMacro, 0x0D0u); c.micWas[1] = c.hw.rd(x1e_jack::kTxMacro, 0x0D4u);
+    c.micWas[2] = c.hw.rd(x1e_jack::kTxMacro, 0x42Cu);
+    if (!p.init(c.res) || !m.init()) { jackDown("FAILED chip setup", kJackOff); return; }
+    p.louder(100);                                   // fixed at the limit, the volume control of macOS works below it
+    if (!p.gainIsSafe() || c.amp.gain != x1e_jack::kGainLoudest) { jackDown("FAILED volume not confirmed", kJackOff); return; }
+    jackGraphs();
+    if (!(c.graphs & 1u)) { jackDown("FAILED sound processor path", kJackParked); return; }
+    if (!d.init()) { jackDown("FAILED plug detection setup", kJackOff); return; }
+    c.state = kJackReady;
+    c.hw.quiet = true;                               // the first start is on the disk step by step
+    c.pollMs = 0;
+    jackText("READY");
+}
+
+static void jackStart(bool mic)
+{
+    JackCtx &c = *gJack;
+    JackPath &w = mic ? c.in : c.out;
+    JackPhones p{ c.hw, c.amp };
+    JackPlug d{ p, c.plug };
+    JackMic m{ p, d };
+    if (!jackGraphCmd(X1E_AR_OP_GRAPH_PREPARE, mic) || !jackGraphCmd(X1E_AR_OP_GRAPH_START, mic)) {
+        (void)jackGraphCmd(X1E_AR_OP_GRAPH_STOP, mic);
+        jackDown(mic ? "FAILED microphone, sound processor start" : "FAILED headphones, sound processor start", kJackOff);
+        return;
+    }
+    w.periods = {};
+    w.anchor = {};
+    if (mic) { c.capPos = framesNow(); c.pingPos = 0; }
+    else c.outPos = framesNow();                     // w.next only numbers the blocks and never goes back
+    w.running = 1u;
+    c.steadyMs = nowMs() + 1500u;
+    fillPeriods();
+    if (mic ? !m.start() || (c.way && !m.use(c.way)) : !p.start()) { jackDown(mic ? "FAILED microphone start" : "FAILED headphone start", kJackOff); return; }
+    __atomic_or_fetch(&gJackShared->state, mic ? 2u : 1u, __ATOMIC_ACQ_REL);
+    if (mic) { c.micMs = nowMs(); c.inPeak = 0; c.inCount = c.inNonzero = 0u; c.scan = 0u; }
+    if (c.logged++ < 12u) jackText(mic ? "MIC-ON" : "SOUND-ON"); // later ones would only push the interesting lines out of the log
+}
+
+static void jackStop(bool mic)
+{
+    JackCtx &c = *gJack;
+    JackPath &w = mic ? c.in : c.out;
+    JackPhones p{ c.hw, c.amp };
+    JackPlug d{ p, c.plug };
+    JackMic m{ p, d };
+    if (!c.steadyMs && c.lines++ < 60u) jackNumbers(); // how it went, without the first moments
+    if (c.logged++ < 12u) jackText(mic ? "MIC-OFF" : "SOUND-OFF"); // numbers of the time that ends here
+    __atomic_and_fetch(&gJackShared->state, mic ? ~2u : ~1u, __ATOMIC_ACQ_REL);
+    if (mic ? !m.stop() : !p.stop()) { jackDown(mic ? "FAILED microphone stop" : "FAILED headphone stop", kJackOff); return; }
+    w.running = 0u;
+    w.periods = {};
+    if (!mic) memset(gJackOut, 0, kRingFrames * kOutCh * 2u);
+    (void)jackGraphCmd(X1E_AR_OP_GRAPH_STOP, mic);
+}
+
+static void jackStopAll()
+{
+    if (!gJack || gJack->state != kJackReady) return;
+    if (gJack->out.running) jackStop(false);
+    if (gJack->in.running) jackStop(true);
+}
+
+// Microphone block and converter as they are now, and what every way of listening gave
+static void jackMicText(const char *what)
+{
+    JackCtx &c = *gJack;
+    static const uint16_t kMacro[] = { 0x000u, 0x004u, 0x008u, 0x080u, 0x088u, 0x090u, 0x0C0u, 0x0C4u, 0x0D0u, 0x0D4u, 0x100u, 0x104u,
+                                       0x400u, 0x404u, 0x408u, 0x40Cu, 0x418u, 0x42Cu };
+    static const uint16_t kChip[] = { 0x3001u, 0x300Eu, 0x300Fu, 0x3023u, 0x3127u, 0x3405u, 0x3406u, 0x3407u, 0x3408u, 0x3409u, 0x3410u,
+                                      0x3417u, 0x3457u, 0x345Au, 0x34D0u, 0x34D1u, 0x34D2u };
+    char t[sizeof(c.text)];
+    size_t n = (size_t)snprintf(t, sizeof(t), "%s way=%u was=%x/%x/%x run=%u rd=%u now(peak=%d nz=%u/%u) ways", what, c.way, c.micWas[0], c.micWas[1],
+                                c.micWas[2], c.in.running, c.in.done, c.inPeak, c.inNonzero, c.inCount);
+    for (uint32_t i = 0; i < JackMic::kWays && n < sizeof(t); i++) n += (size_t)snprintf(t + n, sizeof(t) - n, " %u:%d/%u", i, c.wayPeak[i], c.wayNz[i]);
+    if (n < sizeof(t)) n += (size_t)snprintf(t + n, sizeof(t) - n, " macro");
+    if (n < sizeof(t)) n += (size_t)snprintf(t + n, sizeof(t) - n, " va=%x/%x/%x/%x irq=%x ports=%x", rd32(gEng.vaMap.va, 0xD0u), rd32(gEng.vaMap.va, 0xD4u),
+                                         rd32(gEng.vaMap.va, 0xD8u), rd32(gEng.vaMap.va, 0x08u), c.hw.rd(x1e_jack::kTxBus, 0x5000u), c.hw.rd(x1e_jack::kTxBus, 0x100u));
+    for (uint32_t i = 0; i < sizeof(kMacro) / 2u && n < sizeof(t); i++)
+        n += (size_t)snprintf(t + n, sizeof(t) - n, " %x=%x", kMacro[i], c.hw.rd(x1e_jack::kTxMacro, kMacro[i]));
+    if (n < sizeof(t)) n += (size_t)snprintf(t + n, sizeof(t) - n, " chip");
+    for (uint32_t i = 0; i < sizeof(kChip) / 2u && n < sizeof(t); i++) {
+        uint8_t v = 0;
+        const bool ok = c.hw.busRead(x1e_jack::kTxBus, c.amp.tx, kChip[i], &v);
+        n += (size_t)snprintf(t + n, sizeof(t) - n, ok ? " %x=%02x" : " %x=?%02x", kChip[i], v);
+    }
+    memcpy(c.text, t, sizeof(t));
+    c.text[sizeof(c.text) - 1u] = 0;
+    IOLog("[sfa14-hp] %s\n", t);
+}
+
+// Only zeros 2 s after the start: listen in every way for 0.9 s, keep the liveliest one. Once per start of the chip
+static void jackScan(uint64_t now)
+{
+    JackCtx &c = *gJack;
+    if (!c.in.running) { c.scan = 0u; return; }
+    JackPhones p{ c.hw, c.amp };
+    JackPlug d{ p, c.plug };
+    JackMic m{ p, d };
+    if (!c.scan) {
+        if (c.scanned) return;
+        if (now < c.micMs + 1500u) { c.inCount = c.inNonzero = 0u; c.inPeak = 0; return; } // switching on makes a short thump
+        if (now < c.micMs + 2000u) return;
+        if (c.inNonzero || c.inCount < 12000u) { if (c.inNonzero) { c.scanned = 1u; jackMicText("MIC-ALIVE"); } return; }
+        c.scanned = 1u; c.scan = 1u;
+        IOLog("[sfa14-hp] microphone gives only zeros, trying other ways\n");
+    } else if (now < c.scanMs) {
+        if (now < c.scanMs - 200u) c.inCount = c.inNonzero = 0u, c.inPeak = 0; // the first 700 ms are the switching itself
+        return;
+    } else {
+        const uint32_t i = c.scan - 1u;
+        c.wayPeak[i] = c.inPeak; c.wayNz[i] = c.inCount ? uint32_t(uint64_t(c.inNonzero) * 100u / c.inCount) : 0u;
+        c.scan++;
+    }
+    if (c.scan <= JackMic::kWays) {
+        (void)m.use(c.scan - 1u);
+        c.scanMs = now + 900u;
+        return;
+    }
+    uint32_t best = 0u;
+    for (uint32_t i = 1; i < JackMic::kWays; i++) if (c.wayNz[i] > c.wayNz[best]) best = i;
+    c.way = best;
+    (void)m.use(best);
+    c.scan = 0u;
+    jackMicText(c.wayNz[best] ? "MIC-FOUND" : "MIC-SILENT");
+}
+
+static void jackService() // from the worker loop
+{
+    if (!gJack || gEng.stage != 70) return;
+    JackCtx &c = *gJack;
+    const uint64_t now = nowMs();
+    if (c.state == kJackOff && c.tries < 4u) {
+        if (!c.startMs) c.startMs = now + 2000u;
+        // starting takes a moment, so prefer silence, but do not wait for ever
+        if (now >= c.startMs && ((!gEng.spkRunning && !gEng.micRunning) || now >= c.startMs + 20000u)) jackUp();
+    }
+    if (c.state == kJackReady && now >= c.pollMs) {
+        c.pollMs = now + 250u;
+        JackPhones p{ c.hw, c.amp };
+        JackPlug d{ p, c.plug };
+        if (d.poll()) {
+            jackPublish();
+            jackText(c.plug.type ? "PLUGGED" : "UNPLUGGED");
+        } else if (c.plug.failed >= 8u) {
+            jackDown("FAILED chip stopped answering", kJackOff);
+        }
+    }
+    if (c.steadyMs && now >= c.steadyMs) { c.steadyMs = 0; jackForget(); }
+    if (c.state != kJackReady) return;
+    const uint32_t hal = __atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE);
+    const bool out = (hal & 4u) && gJackShared->plug, in = (hal & 8u) && gJackShared->plug == x1e_jack::kHeadset;
+    if (out != (c.out.running != 0u)) { if (out) jackStart(false); else jackStop(false); }
+    if (c.state == kJackReady && in != (c.in.running != 0u)) { if (in) jackStart(true); else jackStop(true); }
+    if (c.state == kJackReady) jackScan(now);
+}
+
 static bool audioDemand()
 {
     return __atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) || __atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) ||
@@ -1793,6 +2370,60 @@ static bool voteClock(unsigned c, uint32_t hz, uint32_t attr)
     return sendCmdWait(pkt, len, hz ? X1E_AR_OP_PRM_REQUEST : X1E_AR_OP_PRM_RELEASE, nullptr, 35u, 80u);
 }
 
+// The WCD9385 latches insertion/removal until acknowledged. Keep its
+// detector configured through clock stop, so silence does not force a
+// disconnect/re-enumeration or keep CX and the crystal on continuously.
+static bool stopJackLinks()
+{
+    if (!gJack) return true;
+    JackCtx &c = *gJack;
+    if (c.state == kJackReady) {
+        for (unsigned i = 0; i < 2; ++i) {
+            SwrMaster &bus = c.hw.bus[i];
+            if (bus.stopped) continue;
+            bus.stopped = true;
+            if (!stopSoundWire(bus)) return false;
+            x1e_jack::set(c.hw, i ? x1e_jack::kTxMacro : x1e_jack::kRxMacro, i ? 0x008u : 0x108u, 1u, 0u);
+        }
+        c.suspendedClocks = c.res.clk;
+    }
+    return releaseJackClocks();
+}
+
+static bool startJackLinks()
+{
+    if (!gJack || gJack->state != kJackReady) return true;
+    JackCtx &c = *gJack;
+    for (unsigned bit = 1; bit <= 2; bit <<= 1) {
+        if (!(c.suspendedClocks & bit) || (c.res.clk & bit)) continue;
+        if (!c.hw.vote(bit == 1 ? 0x312u : 0x313u)) return false;
+        c.res.clk |= bit;
+    }
+    c.suspendedClocks = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        SwrMaster &bus = c.hw.bus[i];
+        if (!bus.stopped) continue;
+        x1e_jack::set(c.hw, i ? x1e_jack::kTxMacro : x1e_jack::kRxMacro, i ? 0x008u : 0x108u, 1u, 1u);
+        if (!startSoundWire(bus)) return false;
+        bus.stopped = false;
+    }
+    c.pollMs = 0;
+    return true;
+}
+
+static void resetJackState()
+{
+    if (!gJack) return;
+    JackCtx &c = *gJack;
+    c.state = kJackOff;
+    c.graphs = c.tries = c.res.clk = c.suspendedClocks = 0;
+    c.hw.bus[0].stopped = c.hw.bus[1].stopped = false;
+    c.out.running = c.in.running = 0;
+    c.startMs = nowMs();
+    c.plug = {};
+    jackPublish();
+}
+
 // The processor is about to start anew with other firmware. Whatever the old one holds for us ends with it, so stop what
 // plays and give the clocks back while it is there to take them.
 static void leaveProcessor()
@@ -1803,6 +2434,11 @@ static void leaveProcessor()
     stopOutputPath();
     stopInputPath();
     if (!gClocks.pending) {
+        if (gJack && gJack->state == kJackReady) {
+            jackStopAll();
+            jackDown("RESET", kJackOff);
+        }
+        (void)releaseJackClocks();
         stopSpeakerBuses();
         (void)gClocks.release(gEng.prmMask, voteClock);
     }
@@ -1831,6 +2467,7 @@ static bool returnToProcessor()
     gEng.speakersActive = false;
     if (gEng.ctl) __atomic_and_fetch(&gEng.ctl->state, ~(X1EAudioOutputRunning | X1EAudioInputRunning), __ATOMIC_ACQ_REL);
     gClocks = {};
+    resetJackState();
     gEng.swr0.stopped = gEng.swr2.stopped = false;
     for (unsigned tries = 0; !runStepPrm(); ++tries) {
         if (!up || tries == 5u) return false;
@@ -1868,24 +2505,36 @@ static void handleStandby()
         return;
     }
 
-    const bool busy = gEng.spkRunning || gEng.micRunning || gEng.speakersActive ||
+    const bool busy = jackBusy() || gEng.spkRunning || gEng.micRunning || gEng.speakersActive ||
                       __atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) ||
                       __atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) ||
                       __atomic_load_n(&gEng.stepReq, __ATOMIC_ACQUIRE) ||
                       __atomic_load_n(&gEng.doutState, __ATOMIC_ACQUIRE);
     bool ok = false;
     if (cmd == 1 && !busy && x1eAudioGlinkIsUp()) {
-        if (!gClocks.pending) stopSpeakerBuses();
-        ok = gClocks.release(gEng.prmMask, voteClock);
+        if (!gClocks.pending && stopJackLinks()) {
+            stopSpeakerBuses();
+            ok = gClocks.release(gEng.prmMask, voteClock);
+        }
     }
     if (cmd == 2 && x1eAudioGlinkIsUp())
         ok = gClocks.restore(voteClock);
-    if (!gClocks.pending) startSpeakerBuses(); // also when the release was refused
+    if (!gClocks.pending) { // also when the release was refused
+        startSpeakerBuses();
+        if (!startJackLinks()) {
+            // Do not touch a bus with an unconfirmed clock. Reset via GPIO.
+            gJack->hw.wr(x1e_jack::kPin191, 4u, 0u);
+            gJack->state = kJackOff;
+            gJack->res.step = 1;
+            jackDown("FAILED link restart", kJackOff);
+        }
+    }
 
     IOLockLock(gEng.lock);
     if (cmd == 1) {
         gPm.released = gClocks.pending;
         gPm.offMs = (uint32_t)(nowMs() - start);
+        if (!ok && gJack) gJack->quietSince = 0;
         if (busy) ++gPm.busy;
         else if (ok) ++gPm.entries;
         else ++gPm.errors;
@@ -1906,6 +2555,16 @@ static void handleStandby()
         if (gPm.idle && audioDemand()) {
             __atomic_store_n(&gPm.request, 2u, __ATOMIC_RELEASE);
             break;
+        }
+        // Only timed idle can poll. System sleep clears idle under this
+        // lock, including when it finds the links already parked.
+        if (gPm.idle && gJack && gJack->state == kJackReady && cmd != 2u) {
+            uint64_t limit;
+            clock_interval_to_deadline(1200u, kMillisecondScale, &limit);
+            if (IOLockSleepDeadline(gEng.lock, &gEng.rxHead, limit, THREAD_UNINT) == THREAD_TIMED_OUT &&
+                gPm.idle && !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE))
+                __atomic_store_n(&gPm.request, 2u, __ATOMIC_RELEASE);
+            continue;
         }
         IOLockSleep(gEng.lock, &gEng.rxHead, THREAD_UNINT);
         if (cmd == 2 && !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE) &&
@@ -2005,6 +2664,7 @@ static void workerThread(void *, wait_result_t)
             cancelDout();
             stopOutputPath();
             stopInputPath();
+            jackStopAll();
             continue;
         }
         if (sreq == 61u) {
@@ -2058,12 +2718,37 @@ static void workerThread(void *, wait_result_t)
         if ((want & 2u) && !gEng.micRunning) startInputPath();
         else if (!(want & 2u) && (gEng.micRunning || gEng.micSupplied)) stopInputPath();
 
+        jackService();
+
         X1EArAnswer answer;
         // No queued periods or probes. HAL, diagnostics, sleep and GPR
         // callbacks all signal rxHead. Recheck under the lock they wake
         // to avoid a lost start between the last period and this wait.
-        const bool playing = gEng.spkRunning || gEng.micRunning;
+        const bool playing = gEng.spkRunning || gEng.micRunning || jackBusy();
+        if (gJack && (playing || want || audioDemand())) gJack->quietSince = 0;
         if (gEng.stage == 70 && !playing && !want) {
+            // MBHC reports over SoundWire TX. Poll the socket from the audio worker
+            // while awake, never while LPASS is parked for system sleep.
+            if (gJack && (gJack->state == kJackReady ||
+                          (gJack->state == kJackOff && gJack->tries < 4u))) {
+                IOLockLock(gEng.lock);
+                if (gEng.rxHead == gEng.rxTail && !audioDemand() &&
+                    !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
+                    if (!gJack->quietSince) gJack->quietSince = now;
+                    if (gJack->state == kJackReady && !gJack->plug.failed &&
+                        now - gJack->quietSince >= 5000u && gPm.errors <= 3u) {
+                        gPm.idle = true;
+                        __atomic_store_n(&gPm.request, 1u, __ATOMIC_RELEASE);
+                    } else {
+                        uint64_t until;
+                        clock_interval_to_deadline(250u, kMillisecondScale, &until);
+                        IOLockSleepDeadline(gEng.lock, &gEng.rxHead, until, THREAD_UNINT);
+                    }
+                }
+                const bool empty = gEng.rxHead == gEng.rxTail;
+                IOLockUnlock(gEng.lock);
+                if (empty) continue;
+            }
             IOLockLock(gEng.lock);
             if (gEng.rxHead == gEng.rxTail) {
                 if (!__atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) &&
@@ -2153,6 +2838,9 @@ static inline void startIfEnabled()
     uint32_t mode = 1u;
     (void)PE_parse_boot_argn("x1e-audio", &mode, sizeof(mode));
     if (mode == 0u) return;
+#ifdef ACER_WCD9385
+    (void)PE_parse_boot_argn("x1e-hp", &gHpEnable, sizeof(gHpEnable));
+#endif
     gEng.bootMode = (int32_t)mode;
     gEng.lock = IOLockAlloc();
     if (!gEng.lock) return;
@@ -2185,6 +2873,8 @@ public:
         if (type == X1EAudioMemoryControl) d = x1e_audio::gEng.ctlDesc;
         else if (type == X1EAudioMemoryOutput) d = x1e_audio::gEng.outDesc;
         else if (type == X1EAudioMemoryInput) d = x1e_audio::gEng.inDesc;
+        else if (type == X1EAudioMemoryJackOutput && x1e_audio::gJack) d = x1e_audio::gJackOutDesc;
+        else if (type == X1EAudioMemoryJackInput && x1e_audio::gJack) d = x1e_audio::gJackInDesc;
         if (!d) return kIOReturnNoMemory;
         d->retain();
         *memory = d;
@@ -2198,6 +2888,10 @@ public:
         case X1EAudioStopOutput:  __atomic_and_fetch(&x1e_audio::gEng.halWant, ~1u, __ATOMIC_ACQ_REL); break;
         case X1EAudioStartInput:  __atomic_or_fetch(&x1e_audio::gEng.halWant, 2u, __ATOMIC_ACQ_REL); break;
         case X1EAudioStopInput:   __atomic_and_fetch(&x1e_audio::gEng.halWant, ~2u, __ATOMIC_ACQ_REL); break;
+        case X1EAudioStartJackOutput: __atomic_or_fetch(&x1e_audio::gEng.halWant, 4u, __ATOMIC_ACQ_REL); break;
+        case X1EAudioStopJackOutput:  __atomic_and_fetch(&x1e_audio::gEng.halWant, ~4u, __ATOMIC_ACQ_REL); break;
+        case X1EAudioStartJackInput:  __atomic_or_fetch(&x1e_audio::gEng.halWant, 8u, __ATOMIC_ACQ_REL); break;
+        case X1EAudioStopJackInput:   __atomic_and_fetch(&x1e_audio::gEng.halWant, ~8u, __ATOMIC_ACQ_REL); break;
         default: return kIOReturnBadArgument;
         }
         if (x1e_audio::gEng.lock) {

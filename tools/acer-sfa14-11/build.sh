@@ -97,6 +97,10 @@ clang -std=c11 -c "$display/QcomGlink.c" -o "$out/test-glink.o"
 clang++ -std=c++17 -I"$display" tools/acer-sfa14-11/test-adsp-standby.cpp "$out/test-glink.o" -o "$out/test-adsp-standby"
 "$out/test-adsp-standby"
 audio=tools/stage1-kc/native-audio
+for test in hp_delay hp_jack; do
+    clang++ -std=c++17 "$audio/test_$test.cpp" -o "$out/test-$test"
+    "$out/test-$test"
+done
 clang++ -std=c++17 "$audio/test_audio_standby.cpp" -o "$out/test-audio-standby"
 "$out/test-audio-standby"
 clang++ -std=c++17 "$audio/test_audio_link.cpp" -o "$out/test-audio-link"
