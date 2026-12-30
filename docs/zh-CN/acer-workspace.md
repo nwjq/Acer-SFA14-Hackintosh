@@ -19,7 +19,7 @@
 
 ## 宏碁上实际用到什么
 
-2026 年 12 月 30 日核对，macOS 27.3（26C62），日常和备用启动镜像均为 [m703](acer-sfa14-11.md#batch-3)，Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.1。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
+2026 年 12 月 30 日核对，macOS 27.3（26C62），日常和备用启动镜像均为 [m704](acer-sfa14-11.md#dp-retry)，Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.1。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
 
 | 功能 | 主要源码 | 宏碁上的位置和启动方式 |
 |---|---|---|
@@ -27,7 +27,7 @@
 | CPU 和 GPU 实时调频 | [native-display/](../../tools/stage1-kc/native-display/)、[native-gpu/](../../tools/stage1-kc/native-gpu/) 与机型补丁 | 内核驱动执行，Helper 同步电源模式和 GPU 曲线 |
 | 图形渲染 | [stage4-native-metal/](../../tools/stage4-native-metal/) 和 `native-gpu/` | `/Library/GPUBundles/NativeAdrenoMetalV2.bundle` 配合内核 GPU 驱动 |
 | 声音、视频与计算 | `native-audio/`、`native-video/`、`native-cdsp/`、`tools/cdsp-npu/` 和机型安装脚本 | [音频插件 2.1](acer-sfa14-11.md#batch-2) `/Library/Audio/Plug-Ins/HAL/X1EAudio.driver`，另有视频编码、NPU 等服务。DSP 固件从 `/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/` 加载 |
-| 无线、蓝牙、外屏 | `native-wifi/`、`native-bt/`、[stage5-wifi/](../../tools/stage5-wifi/)、[stage5-bt/](../../tools/stage5-bt/)、`install-dp.sh` | 内核驱动配合 `/usr/local/libexec/` 中的 `x1e-wpa_supplicant`、`x1e-bluetool`、`x1e-dp0d` |
+| 无线、蓝牙、外屏 | `native-wifi/`、`native-bt/`、[stage5-wifi/](../../tools/stage5-wifi/)、[stage5-bt/](../../tools/stage5-bt/)、`install-dp.sh` | 内核驱动配合 `/usr/local/libexec/` 中的 `x1e-wpa_supplicant`、`x1e-bluetool`、[`x1e-dp0d`](acer-sfa14-11.md#dp-retry) |
 | 内置摄像头 | `native-usb/`、`AcerUvc*.h` | 内置 USB 摄像头走 UVC。`stage5-camera/` 是另一套相机方案 |
 | 控制台界面 | [monitor/](../../tools/acer-sfa14-11/monitor/) | `/Applications/宏碁控制台.app` 中的 `AcerMonitor`。可单独退出 |
 | 系统后台 | [helper/](../../tools/acer-sfa14-11/helper/)、`power.c` | 包内 `Contents/Library/LaunchServices/AcerHelper`。开机启动，负责模式、GPU 曲线、键盘灯、指纹管理和匹配 |

@@ -25,12 +25,12 @@ enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining,
                 savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, narrowLink, wakePulse,
                 wakePulseLost, asleep, afterSleep, emptyAdapter,
                 adapterUnplugged, silent, wakeAfterTimeout, screensOff, screensOffUnplugged, screensOffFirst,
-                slowMonitor };
+                slowMonitor, unplugDuringTimeout };
 static struct {
     enum Scenario scenario;
     int tick, policy, port, changes, armed, heartbeat;
     int starts, releases, probes, attempts, activations, retrains, mode, checks;
-    int recoveries;
+    int recoveries, trainingPauses;
 } sim;
 
 static unsigned simulatedSleep(unsigned seconds)
@@ -87,6 +87,7 @@ static unsigned simulatedSleep(unsigned seconds)
 static int simulatedDelay(unsigned microseconds)
 {
     assert((sim.armed || sim.scenario == afterSleep) && sim.heartbeat == 20 && microseconds > 0);
+    if (microseconds == 200000) ++sim.trainingPauses;
     return 0;
 }
 
@@ -139,8 +140,18 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
             break;
         case 4:
             ++sim.attempts;
+            if (sim.scenario == unplugDuringTimeout) {
+                sim.port = 0;
+                ++sim.changes;
+                errno = ETIMEDOUT;
+                return -1;
+            }
             if (sim.scenario == failTraining) { errno = EIO; return -1; }
-            if (sim.scenario == asleep && sim.attempts < 9) { errno = EAGAIN; return -1; }
+            if (sim.scenario == asleep && sim.attempts < 9) {
+                assert(sim.trainingPauses == sim.attempts - 1);
+                errno = ETIMEDOUT;
+                return -1;
+            }
             if (sim.scenario == changeDuringTraining && sim.attempts == 1) sim.changes += 2;
             break;
         case 5:
@@ -244,6 +255,8 @@ int main(void)
     assert(sim.starts == 4 && sim.probes == 80 && sim.releases == 4 && !sim.activations);
     simulate(changeDuringTraining);
     assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 1);
+    simulate(unplugDuringTimeout);
+    assert(sim.attempts == 1 && sim.releases == 1 && !sim.activations);
     simulate(manual);
     assert(!sim.starts);
     simulate(otherOwner);
@@ -280,6 +293,7 @@ int main(void)
     assert(sim.starts == 1 && sim.activations == 3 && !sim.releases && sim.checks == 4 && sim.port == 257);
     simulate(asleep);           // it answers in the end, the port is not let go in between
     assert(sim.starts == 1 && sim.probes == 1 && sim.attempts == 9 && !sim.releases && sim.activations == 1);
+    assert(sim.trainingPauses == 8 && monitorNotReady(EAGAIN) && !monitorNotReady(EIO));
     simulate(afterSleep);       // the hardware timer is taken
     assert(sim.starts == 1 && sim.activations == 1 && !sim.releases);
     simulate(emptyAdapter);     // looked at a few times, not started, and used as soon as a monitor is there

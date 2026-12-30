@@ -5261,7 +5261,10 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
             gX1EDisplay->setProperty("X1EDp0Status", dbuf);
         }
     }
-    return err;
+    // XNU replays the entire sysctl on EAGAIN (kern_newsysctl.c).
+    // Let dp0d wait, check for unplug and enforce its attempt budget
+    // between AUX transactions instead of looping inside the kernel.
+    return err == EAGAIN ? ETIMEDOUT : err;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eDp0CtrlSysctl, "I",

@@ -102,6 +102,11 @@ static bool probe(int attempts, int orientation, int policy, int changes)
     return passed;
 }
 
+static bool monitorNotReady(int error)
+{
+    return error == ETIMEDOUT || error == EAGAIN;
+}
+
 // A monitor that sleeps does not answer while it wakes up. That takes it a few seconds, and it goes back to sleep when the
 // link is given up before. One that answers while the link does not come up has a poor cable, and there is no use in waiting.
 static bool train(int rate, int attempts, int orientation, int policy, int changes)
@@ -114,7 +119,7 @@ static bool train(int rate, int attempts, int orientation, int policy, int chang
             fprintf(stderr, "dp0 trained, attempt %d\n", attempt);
             return true;
         }
-        if (errno != EAGAIN) ++refused;
+        if (!monitorNotReady(errno)) ++refused;
     }
     report(rate);
     return false;
@@ -249,7 +254,7 @@ int main(void)
                         managed = false;
                         connected = 0;
                     }
-                } else if (lost >= (failure == EAGAIN ? 5 : 2)) {
+                } else if (lost >= (monitorNotReady(failure) ? 5 : 2)) {
                     lost = 0;
                     managed = guardedChange(orientation, policy, changes, connectAgain);
                     if (!managed) connected = 0;
