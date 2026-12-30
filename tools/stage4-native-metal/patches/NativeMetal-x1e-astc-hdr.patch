@@ -1,0 +1,37 @@
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -9148,8 +9148,12 @@
+         151 => PixelFormat::Bc6hRgbUfloat as u16,       // MTLPixelFormatBC6H_RGBUfloat
+         152 => PixelFormat::Bc7RgbaUnorm as u16,        // MTLPixelFormatBC7_RGBAUnorm
+         153 => PixelFormat::Bc7RgbaUnormSrgb as u16,    // MTLPixelFormatBC7_RGBAUnorm_sRGB
+-        // MTLPixelFormatASTC_*_sRGB and _LDR, under the same numbers. The HDR block modes need an Adreno 750.
++        // MTLPixelFormatASTC_*_sRGB and _LDR, under the same numbers.
+         186..=218 if metal_plan::astc_block_dims(mtl_fmt as u16).is_some() => mtl_fmt as u16,
++        // X1-85 decodes HDR endpoints natively. The ASTC block carries the profile.
++        // Like Mesa fd6, use the matching linear descriptor and block layout.
++        // Keep the caller's HDR pixelFormat in the Metal texture descriptor.
++        222..=236 if metal_plan::astc_block_dims((mtl_fmt - 18) as u16).is_some() => (mtl_fmt - 18) as u16,
+         240 => PixelFormat::Gbgr422 as u16,             // MTLPixelFormatGBGR422 ('yuvs' / YUYV)
+         241 => PixelFormat::Bgrg422 as u16,             // MTLPixelFormatBGRG422 ('2vuy' / UYVY)
+         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
+@@ -10490,6 +10494,19 @@
+             );
+         }
+         nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn x1e_astc_hdr_formats() {
++        for fmt in 222..=236 {
++            let mapped = nm_v2_map_mtl_pixel_format(fmt);
++            if fmt == 227 {
++                assert_eq!(mapped, 0);
++            } else {
++                assert_eq!(mapped, (fmt - 18) as u16);
++                assert!(metal_plan::astc_block_dims(mapped).is_some());
++            }
++        }
+     }
+
+     #[test]

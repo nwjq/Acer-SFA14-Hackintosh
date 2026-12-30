@@ -101,8 +101,15 @@ fixes=()
 for fix in astc cache-tracking linear-row-copy lrz-stale-depth; do
   fixes+=("$WORK/patches/NativeMetal-x1e-fix-$fix.patch")
 done
-if ! cat "${fixes[@]}" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
-  cat "${fixes[@]}" | git -C src apply --whitespace=nowarn
+# The HDR mapping extends the original ASTC hunk. Check both revisions
+# so an existing LDR-only build can upgrade without replaying the series.
+hdr="$WORK/patches/NativeMetal-x1e-astc-hdr.patch"
+if ! cat "${fixes[@]}" "$hdr" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
+  if cat "${fixes[@]}" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
+    git -C src apply --whitespace=nowarn "$hdr"
+  else
+    cat "${fixes[@]}" "$hdr" | git -C src apply --whitespace=nowarn
+  fi
 fi
 
 # Later geometry changes touch earlier hunks. Find the last fully applied

@@ -3,8 +3,13 @@
 # Run on an Apple GPU Mac with the macOS 27 SDK. Pass the command that
 # executes a shell string on the X1E, e.g. bash verify-geometry.sh ssh acer
 set -euo pipefail
+extended=0
+if [ "${1:-}" = --all ]; then
+    extended=1
+    shift
+fi
 if [ "$#" -eq 0 ]; then
-    echo 'usage: bash verify-geometry.sh ssh HOST' >&2
+    echo 'usage: bash verify-geometry.sh [--all] ssh HOST' >&2
     exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd)
@@ -13,6 +18,11 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 probes=(geometry stage_input tessellation depth_bounds barycentric interpolants multisample mip_stores mip_writes_threadgroup
         argument_buffers shader_results command_buffers)
+references=(geometry.bin tessellation.bin)
+if [ "$extended" = 1 ]; then
+    probes+=(astc_textures)
+    references+=(astc.bin hdr.bin)
+fi
 for probe in "${probes[@]}"; do
     xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal -framework IOSurface \
         "$here/probes/$probe.mm" -o "$probe"
@@ -39,6 +49,7 @@ run() {
             /^Passed [0-9]+ failed 0$/ {n=$2}
             /^[0-9]+ cases,? 0 fail(ed|ures)$/ {n=$1}
             /^failures=0\/[0-9]+$/ {split($0,a,"/"); n=a[2]}
+            /^PASS [0-9]+ of [0-9]+$/ && $2 == $4 {n=$2}
             END {print n+0}
         ' "$probe.log")
     fi
@@ -103,10 +114,14 @@ if [ "$1" = check ]; then
               nonuniform-loop-exit-index nonuniform-texture-write argbuf-buffer-per-thread
     run_cases command_buffers argbuf-texture-array argbuf-handle-from-memory argbuf-gpuHandle
 fi
+if [ -x ./astc_textures ]; then
+    run astc_textures 112 "$1" astc.bin
+    run astc_textures 56 "$1" hdr.bin hdr
+fi
 printf 'Passed %d cases (%s)\n' "$total" "$1"
 SCRIPT
 bash run write
-COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run geometry.bin tessellation.bin |
+COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run "${references[@]}" |
     "$@" 'set -eu
         work=$(mktemp -d "${TMPDIR:-/tmp}/metal-check.XXXXXXXX")
         trap '\''rm -rf -- "$work"'\'' EXIT
