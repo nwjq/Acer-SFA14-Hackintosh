@@ -60,7 +60,12 @@ enum {
     Index16 = 1024,
     Index32 = 2048,
     Single = 4096,
-    Dynamic = 8192
+    Dynamic = 8192,
+    Indirect = 16384,
+    Empty = 32768,
+    Batch = 65536,
+    Repeat = 131072,
+    Compute = 262144
 };
 static id<MTLLibrary> patchLib(bool quad, bool top) {
     auto code =
@@ -225,9 +230,51 @@ static void render(const Case &t) {
             for (unsigned j = 0; j < n; j++)
                 v[j] = (t.flags & Multi) ? float(1 + (i + 2 * inst) % 7) : t.factors[j];
         }
+    if (t.flags & Batch) {
+        // The largest factor is in the last lane of the second iteration.
+        auto v = (__fp16 *)((uint8_t *)factor.contents + stride);
+        for (unsigned i = 0; i < 64; i++)
+            for (unsigned j = 0; j < n; j++)
+                v[i * n + j] = i == 63 ? 6 : 2;
+    }
     uint32_t indices[] = {0, 0, 5, 4, 0};
     auto idx = [dev newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
     auto cb = [queue commandBuffer];
+    id<MTLBuffer> indirect = nil;
+    bool multi = t.flags & Multi, remap = t.flags & Remap;
+    const unsigned patches = t.flags & Batch ? 64 : (multi ? 2 : 1);
+    if (t.flags & Compute) {
+        auto generator = library(@"#include <metal_stdlib>\nusing namespace metal;"
+                                  "kernel void fill(device half *h [[buffer(0)]], device uint *args "
+                                  "[[buffer(1)]],uint i [[thread_position_in_grid]]){"
+                                  "h[i]=half(2+(i%5));if(i==0){args[0]=2;args[1]=2;args[2]=1;args[3]=2;}}");
+        auto fn = [generator newFunctionWithName:@"fill"];
+        auto pipe = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+        if (!pipe) {
+            NSLog(@"factor generator %@", err);
+            if (reference && !writing)
+                fseek(reference, sizeof(Image), SEEK_CUR);
+            report(t.name, false);
+            return;
+        }
+        indirect = [dev newBufferWithLength:128 options:MTLResourceStorageModePrivate];
+        factor = [dev newBufferWithLength:5 * stride options:MTLResourceStorageModePrivate];
+        auto ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:pipe];
+        [ce setBuffer:factor offset:stride atIndex:0];
+        [ce setBuffer:indirect offset:32 atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [ce endEncoding];
+    } else if (t.flags & Indirect) {
+        // GPU-written arguments at a nonzero offset in a private resource.
+        MTLDrawPatchIndirectArguments args = {(t.flags & Empty) ? 0u : patches, multi ? 2u : 1u, multi ? 1u : 0u,
+                                              multi ? 2u : 0u};
+        auto src = [dev newBufferWithBytes:&args length:sizeof(args) options:MTLResourceStorageModeShared];
+        indirect = [dev newBufferWithLength:128 options:MTLResourceStorageModePrivate];
+        auto blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:src sourceOffset:0 toBuffer:indirect destinationOffset:32 size:sizeof(args)];
+        [blit endEncoding];
+    }
     auto e = [cb renderCommandEncoderWithDescriptor:pass];
     [e setRenderPipelineState:p];
     [e setTessellationFactorBuffer:factor offset:stride instanceStride:(t.flags & Strided) ? stride : 0];
@@ -242,13 +289,47 @@ static void render(const Case &t) {
             unsigned a = i - 27;
             [e setVertexBytes:&a length:4 atIndex:i];
         }
-    bool multi = t.flags & Multi, remap = t.flags & Remap;
     id<MTLBuffer> cpIndex = t.flags & Points ? bindPoints(e, t.flags) : nil;
     unsigned count = (t.flags & Dynamic) ? 5 : (t.quad ? 4 : 3);
-    if (cpIndex)
+    if (t.flags & Repeat) {
+        [e drawPatches:count
+                        patchStart:0
+                        patchCount:1
+                  patchIndexBuffer:nil
+            patchIndexBufferOffset:0
+                     instanceCount:1
+                      baseInstance:2];
+        [e drawPatches:count
+                  patchIndexBuffer:nil
+            patchIndexBufferOffset:0
+                    indirectBuffer:indirect
+              indirectBufferOffset:32];
+        [e drawPatches:count
+                        patchStart:3
+                        patchCount:1
+                  patchIndexBuffer:nil
+            patchIndexBufferOffset:0
+                     instanceCount:1
+                      baseInstance:2];
+    }
+    if (indirect && cpIndex)
+        [e drawIndexedPatches:count
+                         patchIndexBuffer:remap ? idx : nil
+                   patchIndexBufferOffset:remap ? 4 : 0
+                  controlPointIndexBuffer:cpIndex
+            controlPointIndexBufferOffset:8
+                           indirectBuffer:indirect
+                     indirectBufferOffset:32];
+    else if (indirect)
+        [e drawPatches:count
+                  patchIndexBuffer:remap ? idx : nil
+            patchIndexBufferOffset:remap ? 4 : 0
+                    indirectBuffer:indirect
+              indirectBufferOffset:32];
+    else if (cpIndex)
         [e drawIndexedPatches:count
                                patchStart:multi ? 1 : 0
-                               patchCount:multi ? 2 : 1
+                               patchCount:patches
                          patchIndexBuffer:remap ? idx : nil
                    patchIndexBufferOffset:remap ? 4 : 0
                   controlPointIndexBuffer:cpIndex
@@ -258,7 +339,7 @@ static void render(const Case &t) {
     else
         [e drawPatches:count
                         patchStart:multi ? 1 : 0
-                        patchCount:multi ? 2 : 1
+                        patchCount:patches
                   patchIndexBuffer:remap ? idx : nil
             patchIndexBufferOffset:remap ? 4 : 0
                      instanceCount:multi ? 2 : 1
@@ -363,7 +444,37 @@ int main(int argc, char **argv) {
             {"tri-point-multi32", 0, P, {0}, Points | Multi | Remap | Index32},
             {"quad-point-multi16", 1, I, {0}, Points | Multi | Remap | Index16},
             {"tri-point-dynamic", 0, I, {0}, Points | Dynamic | Multi},
-            {"quad-point-dynamic", 1, I, {0}, Points | Dynamic | Index16 | Multi | Remap}};
+            {"quad-point-dynamic", 1, I, {0}, Points | Dynamic | Index16 | Multi | Remap},
+            {"tri-indirect", 0, I, {3, 4, 1, 2}, Indirect},
+            {"quad-indirect", 1, E, {3.5, 4.75, 2.5, 1, 8, 3.75}, Indirect},
+            {"tri-indirect16", 0, O, {0}, Indirect | Index16 | Multi | Remap | Points},
+            {"quad-indirect32", 1, I, {0}, Indirect | Index32 | Multi | Remap | Points | Dynamic},
+            {"quad-ind-instance",
+             1,
+             I,
+             {0},
+             Indirect | Multi | Remap | Strided,
+             MTLTessellationFactorStepFunctionPerPatchAndPerInstance},
+            {"quad-ind-empty", 1, P, {5, 5, 5, 5, 5, 5}, Indirect | Empty | Blank},
+            {"tri-ind-cull", 0, P, {4, 4, 0, 3}, Indirect | Blank},
+            {"tri-low64", 0, I, {1, 1, 1, 1}, Large | Indirect},
+            {"quad-low64", 1, P, {1, 2, 3.5, 1, 1, 1}, Large},
+            {"tri-multi64", 0, O, {0}, Large | Multi | Strided, MTLTessellationFactorStepFunctionPerInstance},
+            {"quad-multi64",
+             1,
+             E,
+             {0},
+             Large | Multi | Remap | Strided | Index16 | Points,
+             MTLTessellationFactorStepFunctionPerPatchAndPerInstance},
+            {"quad-repeat", 1, I, {0}, Indirect | Repeat | Multi | Remap},
+            {"tri-repeat", 0, I, {0}, Indirect | Repeat | Multi | Remap | Large},
+            {"quad-cs-ind", 1, P, {0}, Compute | Multi | Remap | Large},
+            {"tri-cs-ind32", 0, I, {0}, Compute | Multi | Remap | Points | Index32},
+            {"quad-64-patches", 1, P, {0}, Batch | Large},
+            {"tri-64-patches", 0, E, {0}, Batch | Large | Indirect},
+            {"tri-high-ind", 0, I, {64, 64, 64, 64}, Large | Indirect | Cull},
+            {"quad-high-ind", 1, O, {7, 3.75, 59.5, 4, 39, 3}, Large | Indirect | Cull},
+            {"quad-scale-ind", 1, O, {3.25, 2.25, 7.5, 4, 5.5, 6.5}, Scale | Indirect | Cull}};
         for (auto &t : cases)
             @autoreleasepool {
                 render(t);

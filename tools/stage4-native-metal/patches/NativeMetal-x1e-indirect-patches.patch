@@ -1,0 +1,229 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp b/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp
+@@ -10,7 +10,12 @@
+     uint32_t start, limit, stride, mode;
+     uint32_t instanceStride, indexed;
+     float scale;
+-    uint32_t clockwise, controlPoints;
++    uint32_t clockwise, controlPoints, vertices;
+ };
+-static_assert(sizeof(Draw) == 36);
++static_assert(sizeof(Draw) == 40);
++struct Limits {
++    Draw draw;
++    uint32_t factorBytes, indexCount, pointCount, recordBytes;
++};
++static_assert(sizeof(Limits) == 56);
+ } // namespace x1e_patch
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1721,7 +1721,7 @@
+         nir_def *stride = nir_channel(&b_, params, 2);
+         nir_def *mode = nir_channel(&b_, params, 3);
+         nir_def *vid = nir_load_vertex_id(&b_);
+-        nir_def *per = nir_imul_imm(&b_, nir_imul(&b_, limit, limit), 6);
++        nir_def *per = patch_read(x1e_patch::parameters, nir_imm_int(&b_, offsetof(x1e_patch::Draw, vertices)), 1, 32);
+         nir_def *local = nir_udiv(&b_, vid, per);
+         nir_def *pid = nir_iadd(&b_, start, local);
+         return {pid, step, limit, stride, mode, vid, per, local};
+@@ -5691,6 +5691,22 @@
+                               const std::vector<AirVal> &args,
+                               AirVal &out) {
+         out.type_id = inst.type_id;
++
++        // A checked product such as count <= UINT_MAX / stride becomes
++        // {product, overflow}. The Adreno backend lowers the high word.
++        if (name == "llvm.umul.with.overflow.i32") {
++            if (args.size() != 2 || !args[0].ssa || !args[1].ssa || inst.type_id >= cur_mod_->types.size() ||
++                cur_mod_->types[inst.type_id].fields.size() != 2)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid umul.with.overflow result");
++            const auto &fields = cur_mod_->types[inst.type_id].fields;
++            out.is_agg = true;
++            out.agg.resize(2);
++            out.agg[0].type_id = fields[0];
++            out.agg[0].ssa = nir_imul(&b_, args[0].ssa, args[1].ssa);
++            out.agg[1].type_id = fields[1];
++            out.agg[1].ssa = nir_ine_imm(&b_, nir_umul_high(&b_, args[0].ssa, args[1].ssa), 0);
++            return true;
++        }
+
+         // No-op LLVM metadata/lifetime/hint intrinsics
+         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -1511,6 +1511,66 @@
+                 referenced_resources,
+             }
+         });
++    }
++
++    /// Patch arguments are generated on the GPU. Their dispatch belongs before
++    /// BeginPass, outside tile replay. Do not hoist a read over an earlier
++    /// shader write to either input in the same pass.
++    pub fn patch_prepass_mark(&self, factors: u64, args: u64) -> usize {
++        let pid = self.active_pass_id;
++        if pid == 0 {
++            return 0;
++        }
++        let writes = |(tok, access): &(NmResourceToken, u32)| {
++            (tok.id == factors || tok.id == args) && access & ACCESS_WRITE != 0
++        };
++        if self.pass_use_resources.get(&pid).is_some_and(|refs| refs.iter().any(writes)) {
++            return 0;
++        }
++        for op in self.ops.iter().rev() {
++            match op {
++                PlannedOp::BeginPass { pass_id, .. } if *pass_id == pid => return self.ops.len(),
++                PlannedOp::SetGraphicsBindless { referenced_resources, .. }
++                    if referenced_resources.of(&self.arenas.resource_refs).iter().any(writes) => return 0,
++                _ => {}
++            }
++        }
++        0
++    }
++
++    /// Move only the internal pipeline, constants, bindings and dispatch.
++    /// Arena indices and all previously encoded render state stay valid.
++    pub fn finish_patch_prepass(&mut self, mark: usize) -> bool {
++        let pid = self.active_pass_id;
++        if pid == 0 || mark == 0 || mark >= self.ops.len() {
++            return false;
++        }
++        let Some(begin) = self.ops[..mark].iter().rposition(|op|
++            matches!(op, PlannedOp::BeginPass { pass_id, .. } if *pass_id == pid)) else {
++            return false;
++        };
++        let added = &self.ops[mark..];
++        if !matches!(added.first(), Some(PlannedOp::BindComputePipeline { .. }))
++            || !matches!(added.last(), Some(PlannedOp::DispatchCompute { .. }))
++            || !added[1..added.len()-1].iter().all(|op| matches!(op,
++                PlannedOp::SetComputeBindless { .. }
++                | PlannedOp::SetGraphicsConstants { stage: 5, .. }
++                | PlannedOp::SetShaderUbo { stage: 5, .. }))
++        {
++            return false;
++        }
++        // Resolve prior producer writes and make the resulting argument
++        // buffer visible to both the command processor and the vertex shader.
++        if begin > 0 && !matches!(self.ops[begin-1], PlannedOp::ExplicitBarrier {
++            flush_cache: true, invalidate_cache: true, compute_only: false, fb_fetch_only: false
++        }) {
++            self.explicit_barrier(true, true);
++            self.ops[mark..].rotate_right(1);
++        }
++        self.explicit_barrier(true, true);
++        let n = self.ops.len() - mark;
++        self.ops[begin..].rotate_right(n);
++        true
+     }
+
+     /// Returns true if any previously recorded op in this plan has declared a GPU write lease
+@@ -7777,6 +7837,51 @@
+ }
+
+ #[cfg(test)]
++mod patch_prepass_tests {
++    use super::*;
++
++    #[test]
++    fn patch_prepass_preserves_draw_order_and_pass() {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        assert_eq!(plan.patch_prepass_mark(3, 4), 0);
++        let pid = plan.begin_render_pass(false).unwrap();
++        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++        let mark = plan.patch_prepass_mark(3, 4);
++        assert!(!plan.finish_patch_prepass(mark));
++        plan.ops.push(PlannedOp::BindComputePipeline { pipeline: 0 });
++        plan.dispatch_compute_slice([1; 3], [1; 3], None, &[], &[]);
++        assert!(plan.finish_patch_prepass(mark));
++        assert_eq!(plan.active_pass_id(), pid);
++        plan.end_render_pass().unwrap();
++        assert!(matches!(
++            &plan.ops[..],
++            [
++                PlannedOp::BindComputePipeline { .. },
++                PlannedOp::DispatchCompute { .. },
++                PlannedOp::ExplicitBarrier { flush_cache: true, invalidate_cache: true, .. },
++                PlannedOp::BeginPass { .. },
++                PlannedOp::DrawPrimitives { .. },
++                PlannedOp::EndPass { .. },
++            ]
++        ));
++    }
++
++    #[test]
++    fn patch_prepass_keeps_same_pass_writes_ordered() {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        plan.begin_render_pass(false).unwrap();
++        let token = NmResourceToken { id: 42, generation: 1, kind: 0, flags: 0 };
++        plan.use_resource(token, ACCESS_WRITE);
++        assert_eq!(plan.patch_prepass_mark(42, 7), 0);
++        assert_eq!(plan.patch_prepass_mark(7, 42), 0);
++        assert_ne!(plan.patch_prepass_mark(7, 8), 0);
++        plan.end_render_pass().unwrap();
++        plan.begin_render_pass(false).unwrap();
++        assert_ne!(plan.patch_prepass_mark(42, 7), 0);
++    }
++}
++
++#[cfg(test)]
+ mod deferred_store_action_tests {
+     use super::*;
+     use crate::layout::{compute_tiled63_layout, required_linear_bytes_per_row_msaa};
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -6179,6 +6179,37 @@
+             reserved1: self.reserved1,
+         }
+     }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_patch_mark(
++    batch: *mut NmV2CommandBatch, factors: u64, args: u64, mark: *mut usize,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || mark.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        unsafe { *mark = p.patch_prepass_mark(factors, args) };
++        NM_V2_OK
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_finish_patch(batch: *mut NmV2CommandBatch, mark: usize) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        if p.finish_patch_prepass(mark) { NM_V2_OK } else { NM_V2_ERR_INVALID_ARG }
++    })
+ }
+
+ #[unsafe(no_mangle)]
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -933,6 +933,9 @@
+     const uint8_t *push_consts;
+ } NmV2ComputeBundle;
+
++int32_t nm_v2_batch_patch_mark(NmV2CommandBatch *batch, uint64_t factors, uint64_t args, size_t *mark);
++int32_t nm_v2_batch_finish_patch(NmV2CommandBatch *batch, size_t mark);
++
+ int32_t nm_v2_batch_commit_compute_bundle(
+     NmV2CommandBatch *batch,
+     const NmV2ComputeBundle *bundle);

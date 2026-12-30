@@ -1,0 +1,346 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10379,6 +10379,7 @@
+ @public
+     NMV2CommandBuffer *_cmdBuf;
+     BOOL _ended;
++    BOOL _patchPrepass;
+     MTLDispatchType _dispatchType;
+     NMV2ComputePipelineState *_pipeline;
+     MTLStageInRegionIndirectArguments _stageRegion;
+@@ -10472,6 +10473,7 @@
+     NSUInteger _patchOffset, _patchInstanceStride;
+     float _patchScale;
+     x1e_patch::Draw _patchDraw;
++    NMV2Buffer *_patchArguments;
+     NMV2Buffer *_patchIndices, *_pointIndices;
+     NSUInteger _pointOffset;
+     NSUInteger _patchIndexOffset;
+@@ -27774,7 +27776,7 @@
+     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+         _boundTransientBuffers[i] = nil;
+     }
+-    if (_cmdBuf) [_cmdBuf _endActiveEncoderKind:2u];
++    if (_cmdBuf && !_patchPrepass) [_cmdBuf _endActiveEncoderKind:2u];
+ }
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+     if (![state isKindOfClass:[NMV2ComputePipelineState class]] || !_cmdBuf || !_cmdBuf->_batch) {
+@@ -28714,7 +28716,7 @@
+         }
+         if (!_scratchPhysAcc.empty()) {
+             BOOL didSplit = NO;
+-            if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:YES outDidSplit:&didSplit]) {
++            if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:!_patchPrepass outDidSplit:&didSplit]) {
+                 return;
+             }
+             if (didSplit) {
+@@ -31055,13 +31057,18 @@
+                 };
+                 __unsafe_unretained NMV2TransientBO *data = nil;
+                 uint64_t offset = 0;
++                auto bindParameters = [&]() -> bool {
++                    if (_patchArguments) return bind(x1e_patch::parameters, _patchArguments, 16);
++                    if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, &_patchDraw, sizeof(_patchDraw), 64, &data, &offset) ||
++                        !data) return false;
++                    return nm_a740_pack_buffer_descriptor(data->_res.gpu_va + offset, sizeof(_patchDraw),
++                                                          slotPtr(x1e_patch::parameters)) == NM_EMIT_OK;
++                };
+                 if (!bind(x1e_patch::topology, nm_v2_as_buffer(_pipeline->_patchTable), 0) ||
+                     !bind(x1e_patch::factors, nm_v2_as_buffer(_patchFactors), _patchOffset) ||
+                     (_patchIndices && !bind(x1e_patch::indices, _patchIndices, _patchIndexOffset)) ||
+                     (_pointIndices && !bind(x1e_patch::controlIndices, _pointIndices, _pointOffset)) ||
+-                    !nm_v2_cb_data_arena_slice_fast(_cmdBuf, &_patchDraw, sizeof(_patchDraw), 64, &data, &offset) ||
+-                    !data || nm_a740_pack_buffer_descriptor(data->_res.gpu_va + offset, sizeof(_patchDraw),
+-                                                            slotPtr(x1e_patch::parameters)) != NM_EMIT_OK) {
++                    !bindParameters()) {
+                     [self _recordError:NM_V2_ERR_BACKEND message:@"failed to bind tessellation data"];
+                     return NO;
+                 }
+@@ -31069,7 +31076,7 @@
+                     memset(slotPtr(x1e_patch::indices), 0, NM_A740_BINDLESS_DESC_BYTES);
+                 if (!_pointIndices)
+                     memset(slotPtr(x1e_patch::controlIndices), 0, NM_A740_BINDLESS_DESC_BYTES);
+-                pushRef(data->_res, 0);
++                if (data) pushRef(data->_res, 0);
+             }
+             auto processTexSlot = [&](uint32_t t) -> BOOL {
+                 __unsafe_unretained NMV2Texture *tex =
+@@ -32305,7 +32312,156 @@
+     [self _drawPatches:numberOfPatchControlPoints patchStart:patchStart patchCount:patchCount
+       patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset
+       controlPointIndexBuffer:nil controlPointIndexBufferOffset:0
+-      instanceCount:instanceCount baseInstance:baseInstance];
++      instanceCount:instanceCount baseInstance:baseInstance indirectBuffer:nil indirectBufferOffset:0];
++}
++- (id<MTLComputePipelineState>)_patchPlanPipeline {
++    NMV2DeviceState *st = nm_v2_state(_cmdBuf->_device);
++    id<MTLComputePipelineState> pipe = nil;
++    NMV2_LOCK(st) {
++        pipe = st->_pipelineCache[@"tessellation-prepass"];
++    }
++    if (pipe) return pipe;
++    id<MTLDevice> device = _cmdBuf->_device;
++    NSError *err = nil;
++    NSString *source = [NSString stringWithUTF8String:R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++
++// Same layout as x1e_patch::Draw and x1e_patch::Limits.
++struct Inputs {
++    uint start, limit, stride, mode, instanceStride, indexed;
++    float scale;
++    uint clockwise, points, vertices;
++    uint factorBytes, indexCount, pointCount, recordBytes;
++};
++uint patchLevel(float v, uint mode, uint limit) {
++    float a = clamp(v, mode == 3 ? 2.f : 1.f, float(mode == 2 ? limit-1 : limit));
++    uint n = uint(ceil(a));
++    if (mode == 0) {
++        uint m = n - 1;
++        m |= m >> 1;
++        m |= m >> 2;
++        m |= m >> 4;
++        return m + 1;
++    }
++    if (mode == 2) return n | 1u;
++    if (mode == 3) return (n + 1) & ~1u;
++    return n;
++}
++uint vertexCount(device const half *h, device const uint *table, constant Inputs &p) {
++    bool quad = p.recordBytes == 12;
++    uint edges = 0;
++    for (uint i = 0; i < (quad ? 4u : 3u); ++i) {
++        float f = float(h[i]) * p.scale;
++        if (!(f > 0)) return 0;
++        edges += patchLevel(f, p.mode, p.limit);
++    }
++    uint u = patchLevel(float(h[quad ? 4 : 3]) * p.scale, p.mode, p.limit);
++    uint v = quad ? patchLevel(float(h[5]) * p.scale, p.mode, p.limit) : u;
++    if (edges == (quad ? 4u : 3u) && u == 1 && v == 1) return quad ? 6u : 3u;
++    uint ring = p.mode == 2 ? 3 : 2;
++    u = max(u, ring);
++    v = max(v, ring);
++    uint row = p.limit + 1;
++    uint center = table[4*row*row + 2*(u*row+v) + 1];
++    return center + 3*(edges + (quad ? 2*(u+v)-8 : 3*u-6));
++}
++kernel void nmPatchPlan(device const half *factors [[buffer(0)]],
++                        device const uint *args [[buffer(1)]],
++                        constant Inputs &p [[buffer(2)]],
++                        device const uint *table [[buffer(3)]],
++                        device uint *out [[buffer(4)]],
++                        uint tid [[thread_index_in_threadgroup]]) {
++    uint count = args[0], instances = args[1], start = args[2], base = args[3];
++    uint last = start + count, end = base + instances;
++    bool valid = count && instances && last > start && end > base && last <= p.indexCount;
++    if (!p.indexed) valid = valid && last <= p.pointCount;
++    // Bound all arithmetic before loading any factors from a GPU-driven draw.
++    uint space = p.factorBytes - p.recordBytes;
++    if (p.stride) valid = valid && last - 1 <= space / p.stride;
++    space -= (last - 1) * p.stride;
++    if (p.instanceStride) valid = valid && end - 1 <= space / p.instanceStride;
++    uint n = p.stride ? count : 1;
++    uint rows = p.instanceStride ? instances : 1;
++    uint peak = 0;
++    if (valid) {
++        for (uint r = 0; r < rows; ++r) {
++            for (uint i = tid; i < n; i += 32) {
++                uint offset = (base+r)*p.instanceStride + (start+i)*p.stride;
++                peak = max(peak, vertexCount(factors + offset/2, table, p));
++            }
++        }
++    }
++    // Every instance uses the same indirect draw. Only reserve space for
++    // the largest actual patch in this draw, never the whole pipeline grid.
++    threadgroup uint peaks[32];
++    peaks[tid] = peak;
++    for (uint s = 16; s; s >>= 1) {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (tid < s) peaks[tid] = max(peaks[tid], peaks[tid+s]);
++    }
++    if (tid == 0) {
++        uint per = peaks[0];
++        uint total = per && count <= 0xffffffffu/max(per,1u) ? per*count : 0;
++        // MTLDrawPrimitivesIndirectArguments followed by x1e_patch::Draw.
++        out[0] = total; out[1] = total ? instances : 0;
++        out[2] = 0; out[3] = base;
++        out[4] = start; out[5] = p.limit; out[6] = p.stride; out[7] = p.mode;
++        out[8] = p.instanceStride; out[9] = p.indexed; out[10] = as_type<uint>(p.scale);
++        out[11] = p.clockwise; out[12] = p.points; out[13] = max(per,1u);
++    }
++}
++)MSL"];
++    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
++    id<MTLFunction> fn = [lib newFunctionWithName:@"nmPatchPlan"];
++    if (fn) pipe = [device newComputePipelineStateWithFunction:fn error:&err];
++    if (pipe) {
++        NMV2_LOCK(st) {
++            st->_pipelineCache[@"tessellation-prepass"] = pipe;
++        }
++    } else {
++        nm_v2_diag_logf("patch prepass compile failed: %s", err.localizedDescription.UTF8String ?: "unknown");
++    }
++    return pipe;
++}
++
++// Emit one private compute dispatch in the current batch. The planner moves
++// it before the render pass. Do not open a second application encoder.
++- (NMV2Buffer *)_planPatchDraw:(const x1e_patch::Limits &)limits
++                    arguments:(MTLDrawPatchIndirectArguments)direct
++                     indirect:(NMV2Buffer *)indirect
++                       offset:(NSUInteger)offset
++                     required:(BOOL)required {
++    size_t mark = 0;
++    int32_t rc = nm_v2_batch_patch_mark(_cmdBuf->_batch, nm_v2_as_buffer(_patchFactors)->_res.token_id,
++                                         indirect ? indirect->_res.token_id : 0, &mark);
++    id<MTLComputePipelineState> pipe = mark ? [self _patchPlanPipeline] : nil;
++    NMV2Buffer *output = pipe ? nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:64
++                                                 options:MTLResourceStorageModePrivate]) : nil;
++    if (!output || rc != NM_V2_OK) {
++        if (required) [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"cannot prepare GPU patch arguments"];
++        return nil;
++    }
++    NMV2ComputeCommandEncoder *cs = [[NMV2ComputeCommandEncoder alloc] init];
++    cs->_cmdBuf = _cmdBuf;
++    cs->_dispatchType = MTLDispatchTypeSerial;
++    cs->_csBindlessDirty = YES;
++    cs->_patchPrepass = YES;
++    [cs setComputePipelineState:pipe];
++    [cs setBuffer:_patchFactors offset:_patchOffset atIndex:0];
++    if (indirect) [cs setBuffer:indirect offset:offset atIndex:1];
++    else [cs setBytes:&direct length:sizeof(direct) atIndex:1];
++    [cs setBytes:&limits length:sizeof(limits) atIndex:2];
++    [cs setBuffer:_pipeline->_patchTable offset:0 atIndex:3];
++    [cs setBuffer:output offset:0 atIndex:4];
++    [cs dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
++    [cs endEncoding];
++    rc = nm_v2_batch_finish_patch(_cmdBuf->_batch, mark);
++    if (rc != NM_V2_OK) {
++        [self _recordError:rc message:@"failed to schedule tessellation prepass"];
++        return nil;
++    }
++    return output;
+ }
+ - (void)_drawPatches:(NSUInteger)numberOfPatchControlPoints
+               patchStart:(NSUInteger)patchStart
+@@ -32315,8 +32471,16 @@
+  controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+            instanceCount:(NSUInteger)instanceCount
+-            baseInstance:(NSUInteger)baseInstance {
++            baseInstance:(NSUInteger)baseInstance
++          indirectBuffer:(id<MTLBuffer>)indirectBuffer
++    indirectBufferOffset:(NSUInteger)indirectOffset {
+     if (!patchCount || !instanceCount) return;
++    NMV2Buffer *indirect = nm_v2_as_buffer(indirectBuffer);
++    if (indirectBuffer && (!indirect || (indirectOffset & 3) || indirectOffset > indirect->_length ||
++        sizeof(MTLDrawPatchIndirectArguments) > indirect->_length - indirectOffset)) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid indirect patch arguments"];
++        return;
++    }
+     NMV2Buffer *indices = nm_v2_as_buffer(patchIndexBuffer);
+     if (_ended || !_slots || !_pipeline || !_pipeline->_patchLimit || !nm_v2_as_buffer(_patchFactors) ||
+         numberOfPatchControlPoints == 0 || numberOfPatchControlPoints > UINT32_MAX ||
+@@ -32353,21 +32517,42 @@
+     const uint64_t lastPatch = (patchStart + patchCount - 1) * stride;
+     const uint64_t lastInstance = (baseInstance + instanceCount - 1) * inst;
+     const uint64_t capacity = std::min<uint64_t>(_patchFactors.length - _patchOffset, UINT32_MAX);
+-    if (vertices > UINT32_MAX || lastPatch + bytes > capacity || lastInstance > capacity - lastPatch - bytes) {
++    if (lastPatch + bytes > capacity || lastInstance > capacity - lastPatch - bytes) {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"patch draw exceeds factor buffer or vertex range"];
+         return;
+     }
+     _patchDraw = {(uint32_t)patchStart, limit, stride, _pipeline->_patchMode, inst,
+                   (uint32_t)(indices != nil), _pipeline->_patchScaleEnabled ? _patchScale : 1.f,
+-                  (uint32_t)_pipeline->_patchClockwise, (uint32_t)numberOfPatchControlPoints};
++                  (uint32_t)_pipeline->_patchClockwise, (uint32_t)numberOfPatchControlPoints, 6u * limit * limit};
++    const bool required = indirect || vertices > UINT32_MAX;
++    // Avoid the extra dispatch for small direct draws. With 24,576
++    // reserved vertices the prepass costs more than it saves on X1-85.
++    // At 98,304 it already reduces the time for low-factor patches.
++    if (required || vertices * instanceCount >= 65536u) {
++        const uint32_t indexCount = indices ?
++            (uint32_t)(std::min<uint64_t>(indices->_length - patchIndexBufferOffset, UINT32_MAX) / 4) : UINT32_MAX;
++        const uint32_t pointCount = points ?
++            (uint32_t)(std::min<uint64_t>(points->_length - controlPointIndexBufferOffset, UINT32_MAX)
++                       / width / numberOfPatchControlPoints) : UINT32_MAX;
++        const x1e_patch::Limits limits{_patchDraw, (uint32_t)capacity, indexCount, pointCount, bytes};
++        MTLDrawPatchIndirectArguments args{(uint32_t)patchCount, (uint32_t)instanceCount,
++                                           (uint32_t)patchStart, (uint32_t)baseInstance};
++        _patchArguments = [self _planPatchDraw:limits arguments:args indirect:indirect
++                                        offset:indirectOffset required:required];
++        if (!_patchArguments && (required || _cmdBuf->_error)) return;
++    }
+     _patchIndices = indices;
+     _pointIndices = points;
+     _pointOffset = controlPointIndexBufferOffset;
+     _patchIndexOffset = patchIndexBufferOffset;
+     _drawingPatches = YES;
+     _vsBindlessDirty = YES;
+-    [self drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertices
+-           instanceCount:instanceCount baseInstance:baseInstance];
++    if (_patchArguments)
++        [self drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:_patchArguments indirectBufferOffset:0];
++    else
++        [self drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertices
++               instanceCount:instanceCount baseInstance:baseInstance];
++    _patchArguments = nil;
+     _drawingPatches = NO;
+     _patchIndices = nil;
+     _pointIndices = nil;
+@@ -32377,9 +32562,14 @@
+ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+         indirectBuffer:(id<MTLBuffer>)indirectBuffer
+   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+-    (void)numberOfPatchControlPoints; (void)patchIndexBuffer; (void)patchIndexBufferOffset;
+-    (void)indirectBuffer; (void)indirectBufferOffset;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
++    if (!indirectBuffer) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"missing indirect patch arguments"];
++        return;
++    }
++    [self _drawPatches:numberOfPatchControlPoints patchStart:0 patchCount:1
++      patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset
++      controlPointIndexBuffer:nil controlPointIndexBufferOffset:0
++      instanceCount:1 baseInstance:0 indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
+ }
+ - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+                    patchStart:(NSUInteger)patchStart
+@@ -32393,7 +32583,7 @@
+     [self _drawPatches:numberOfPatchControlPoints patchStart:patchStart patchCount:patchCount
+       patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset
+       controlPointIndexBuffer:controlPointIndexBuffer controlPointIndexBufferOffset:controlPointIndexBufferOffset
+-      instanceCount:instanceCount baseInstance:baseInstance];
++      instanceCount:instanceCount baseInstance:baseInstance indirectBuffer:nil indirectBufferOffset:0];
+ }
+ - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+              patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+@@ -32402,10 +32592,14 @@
+ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+                indirectBuffer:(id<MTLBuffer>)indirectBuffer
+          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+-    (void)numberOfPatchControlPoints; (void)patchIndexBuffer; (void)patchIndexBufferOffset;
+-    (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset; (void)indirectBuffer;
+-    (void)indirectBufferOffset;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawIndexedPatches) is unsupported"];
++    if (!indirectBuffer) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"missing indirect patch arguments"];
++        return;
++    }
++    [self _drawPatches:numberOfPatchControlPoints patchStart:0 patchCount:1
++      patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset
++      controlPointIndexBuffer:controlPointIndexBuffer controlPointIndexBufferOffset:controlPointIndexBufferOffset
++      instanceCount:1 baseInstance:0 indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
+ }
+ - (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+     (void)bytes; (void)length; (void)index;
+@@ -39698,7 +39892,7 @@
+ - (NSUInteger)doubleFPConfig { return 0; }
+ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+ - (BOOL)supportsTessellation { return YES; }
+-- (BOOL)supportsIndirectTessellation { return NO; }
++- (BOOL)supportsIndirectTessellation { return YES; }
+ - (BOOL)supportsIndirectStageInRegion { return YES; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return NO; }
+ - (BOOL)supportsCMPIndirectCommandBuffers { return NO; }
