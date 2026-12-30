@@ -55,7 +55,7 @@ python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
 cp "$WORK/"{X1EMetalPackCache,X1ENpuOffload,X1EFreeWakeup}.hpp "$OBJ/"
-for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync frontend-compiler-fixes frontend-runtime-fixes frontend-argument-buffers frontend-mip-writes frontend-threadgroup-memory frontend-compositor-pacing frontend-gl-depth-range frontend-resource-completion frontend-compute-order frontend-patch-draw frontend-stage-input frontend-patch-domains frontend-control-points frontend-indirect-patches frontend-barycentrics frontend-msaa-resolve frontend-mip-stores frontend-argument-samplers frontend-pull-interpolation frontend-format-queries; do
+for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync frontend-compiler-fixes frontend-runtime-fixes frontend-argument-buffers frontend-mip-writes frontend-threadgroup-memory frontend-compositor-pacing frontend-gl-depth-range frontend-resource-completion frontend-compute-order frontend-patch-draw frontend-stage-input frontend-patch-domains frontend-control-points frontend-indirect-patches frontend-barycentrics frontend-msaa-resolve frontend-mip-stores frontend-argument-samplers frontend-pull-interpolation frontend-format-queries frontend-amplification; do
   (cd "$OBJ" && git apply --check "$WORK/$layer.patch" && git apply "$WORK/$layer.patch")
 done
 PHOTOS_LDFLAGS=()

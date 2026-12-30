@@ -1,0 +1,214 @@
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -907,11 +907,41 @@
+
+     // 0. Ensure mandatory A740 3D static non-context + context init has been emitted in this IB1 segment
+     //    before any A2D clear or RM6_DIRECT_RENDER draw (Stage B Run #4 BR/BV + 3D init fix).
++    if (pl.reserved > 1u) {
++        if (pl.reserved > 2048u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++        auto valid_layers = [&](const NmRenderPassAttachmentDesc &att) {
++            return att.pixel_format == NM_FMT_NONE ||
++                   (att.layout != NM_LAYOUT_UBWC_4 && att.array_pitch_bytes &&
++                    (uint64_t(pl.reserved) - 1) * att.array_pitch_bytes < att.size_bytes);
++        };
++        for (uint32_t i = 0; i < pl.color_count; ++i)
++            if (!valid_layers(pl.colors[i])) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        if (pl.has_depth_stencil && !valid_layers(pl.depth_stencil)) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        if (sep_stencil && !valid_layers(*sep_stencil)) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        if (ds_has_stencil) ds_stencil_arr_pitch = sep_stencil ? sep_stencil->array_pitch_bytes
++                                                              : pl.depth_stencil.array_pitch_bytes;
++    }
++
+     NmEmitStatus init_st = writer.ensure_a740_3d_static_init();
+     if (init_st != NM_EMIT_OK) return init_st;
+
+     // 1. Emit A2D clear for any color attachment with NM_LOAD_ACTION_CLEAR before RM6_DIRECT_RENDER
+     //    (exact pattern from golden 07_api_boundary__pid2909__sub1.txt:775-890 & 07_api_boundary__pid2909__sub9.txt:1958-2026).
++    // A2D clears address a single surface. Advance the destination base,
++    // retaining the same pitch and scissor for the other array layers.
++    auto clear_layers = [&](uint32_t reg, uint64_t base, uint32_t pitch, uint32_t word) {
++        for (uint32_t layer = 0; layer < std::max(1u, pl.reserved); ++layer) {
++            if (layer) {
++                const uint64_t va = base + uint64_t(layer) * pitch;
++                const uint32_t addr[2] = {uint32_t(va), uint32_t(va >> 32)};
++                const NmEmitStatus st = writer.emit_pkt4(reg + 1, addr, 2);
++                if (st != NM_EMIT_OK) return st;
++            }
++            const NmEmitStatus st = writer.emit_pkt7(CP_BLIT, &word, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
++        return NM_EMIT_OK;
++    };
+     bool emitted_clear = false;
+     for (uint32_t i = 0; i < pl.color_count; ++i) {
+         const auto &att = pl.colors[i];
+@@ -1015,7 +1045,7 @@
+         if (st != NM_EMIT_OK) return st;
+
+         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+-        st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
++        st = clear_layers(dst_info.reg, pixel_va, att.array_pitch_bytes, blit_w);
+         if (st != NM_EMIT_OK) return st;
+     }
+     bool emitted_ds_clear = false;
+@@ -1099,7 +1129,7 @@
+         if (st != NM_EMIT_OK) return st;
+
+         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+-        st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
++        st = clear_layers(dst_info.reg, pixel_va, ds.array_pitch_bytes, blit_w);
+         if (st != NM_EMIT_OK) return st;
+     }
+     if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR) {
+@@ -1169,7 +1199,7 @@
+         if (st != NM_EMIT_OK) return st;
+
+         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+-        st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
++        st = clear_layers(dst_info.reg, ds_stencil_va, ds_stencil_arr_pitch, blit_w);
+         if (st != NM_EMIT_OK) return st;
+     }
+     // X1E_SYSMEM_TURBO_BEGIN: lightweight clear sync & cached static RB_CCU_CNTL (mode >= 5)
+@@ -1463,7 +1493,7 @@
+             ? ds_stencil_va
+             : (ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va);
+         const uint32_t dpitch_val = ds_is_s8_only ? ds_stencil_tiled.pixel_pitch : ds.stride_bytes;
+-        const uint32_t darr = ds_is_s8_only
++        const uint32_t darr = pl.reserved > 1u ? ds.array_pitch_bytes : ds_is_s8_only
+             ? ds_stencil_tiled.layer_size
+             : (ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size);
+         const auto dinfo = RB_DEPTH_BUFFER_INFO(
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -700,6 +700,10 @@
+     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+     const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+     uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
++// Supply the layer strides of eight color attachments, depth and stencil
++// to the current layered pass, before encoding any draw.
++int32_t nm_v2_batch_set_layer_pitches(NmV2CommandBatch *batch, const uint32_t pitches[10]);
++
+ int32_t nm_v2_batch_begin_render_pass_mrt_full(
+     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+     const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -542,6 +542,7 @@
+     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
+     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
+     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
++    pass_layer_pitches: Vec<(u32, [u32; 10])>,
+     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+     oq_scratch: Option<(NmResourceToken, u64, u32)>,
+     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
+@@ -569,6 +570,7 @@
+             pass_use_resources: BTreeMap::new(),
+             pass_visibility: Vec::new(),
+             pass_separate_stencil: Vec::new(),
++            pass_layer_pitches: Vec::new(),
+             oq_scratch: None,
+             max_ib_dwords: 16384,
+             max_ib_bo_refs: 256,
+@@ -605,6 +607,7 @@
+         self.pass_use_resources.clear();
+         self.pass_visibility.clear();
+         self.pass_separate_stencil.clear();
++        self.pass_layer_pitches.clear();
+         self.oq_scratch = None;
+         self.committed = false;
+     }
+@@ -872,6 +875,16 @@
+             self.pass_separate_stencil.push((pid, st));
+         }
+         Ok(pid)
++    }
++
++    // The mip chain and alignment padding belong to the parent texture,
++    // not the level selected for rendering. Only layered passes need this.
++    pub fn set_active_layer_pitches(&mut self, pitches: [u32; 10]) -> Result<(), PlanError> {
++        if self.active_pass_id == 0 {
++            return Err(PlanError::PassNotOpen);
++        }
++        self.pass_layer_pitches.push((self.active_pass_id, pitches));
++        Ok(())
+     }
+
+     /// Attach a `visibilityResultBuffer` to the currently open render pass (only before draws).
+@@ -2878,6 +2891,22 @@
+                     cur_pass_vis_buf_size = 0;
+                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
+                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
++                    let pitches = if array_len > 1 {
++                        self.pass_layer_pitches.binary_search_by_key(&pass_id, |&(id, _)| id)
++                            .ok().map(|idx| &self.pass_layer_pitches[idx].1)
++                    } else {
++                        None
++                    };
++                    let layer_pitch = |index: usize, fallback: u32, size: u64| -> Result<u32, PlanError> {
++                        let Some(pitches) = pitches else { return Ok(fallback) };
++                        let pitch = pitches[index];
++                        if pitch == 0 || pitch < fallback || pitch & 4095 != 0 ||
++                            u64::from(array_len - 1) * u64::from(pitch) + u64::from(fallback) > size
++                        {
++                            return Err(EmitStatus::InvalidAlignment.into());
++                        }
++                        Ok(pitch)
++                    };
+                     let mut pay_off = 0u32;
+                     let mut pay_len = 0u32;
+                     att_relocs.clear();
+@@ -3238,7 +3267,7 @@
+                                 width: rdesc.width,
+                                 height: rdesc.height,
+                                 stride_bytes: rdesc.stride_bytes,
+-                                array_pitch_bytes: color_array_pitch,
++                                array_pitch_bytes: layer_pitch(i, color_array_pitch, rdesc.gpu_addr.size_bytes)?,
+                                 pixel_format: rdesc.pixel_format,
+                                 layout: rdesc.layout,
+                                 load_action: att.load_action as u16,
+@@ -3355,7 +3384,7 @@
+                                 width: rdesc.width,
+                                 height: rdesc.height,
+                                 stride_bytes: rdesc.stride_bytes,
+-                                array_pitch_bytes: ds_array_pitch,
++                                array_pitch_bytes: layer_pitch(8, ds_array_pitch, rdesc.gpu_addr.size_bytes)?,
+                                 pixel_format: rdesc.pixel_format,
+                                 layout: rdesc.layout,
+                                 load_action: ds.load_action as u16,
+@@ -3428,7 +3457,7 @@
+                                     width: st_rdesc.width,
+                                     height: st_rdesc.height,
+                                     stride_bytes: st_rdesc.stride_bytes,
+-                                    array_pitch_bytes: st_array_pitch,
++                                    array_pitch_bytes: layer_pitch(9, st_array_pitch, st_rdesc.gpu_addr.size_bytes)?,
+                                     pixel_format: st_rdesc.pixel_format,
+                                     layout: st_rdesc.layout,
+                                     load_action: s_load as u16,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3804,5 +3804,21 @@
+         50 => Some(VertexFormat::UInt1010102Norm),
+         51 => Some(VertexFormat::Int1010102Norm),
+         _ => None,
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_set_layer_pitches(
++    batch: *mut NmV2CommandBatch,
++    pitches: *const [u32; 10],
++) -> i32 {
++    if batch.is_null() || pitches.is_null() {
++        return NM_V2_ERR_INVALID_ARG;
++    }
++    let batch = unsafe { &*batch };
++    let Ok(mut plan) = batch.plan.lock() else { return NM_V2_ERR_FAULT };
++    match plan.set_active_layer_pitches(unsafe { *pitches }) {
++        Ok(()) => NM_V2_OK,
++        Err(_) => NM_V2_ERR_INVALID_ARG,
+     }
+ }

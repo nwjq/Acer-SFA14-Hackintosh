@@ -1,0 +1,527 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9594,6 +9594,7 @@
+     NMV2Function *_vertexFunction;
+     uint32_t _patchLimit, _patchMode, _pointIndexBytes;
+     BOOL _patchScaleEnabled, _patchClockwise;
++    uint32_t _maxViews;
+     id<MTLBuffer> _patchTable;
+     MTLTessellationFactorStepFunction _patchStep;
+     NMV2Function *_fragmentFunction;
+@@ -10492,6 +10493,8 @@
+     id<MTLBuffer> _patchFactors;
+     NSUInteger _patchOffset, _patchInstanceStride;
+     float _patchScale;
++    uint32_t _viewCount;
++    MTLVertexAmplificationViewMapping _viewMappings[x1e_stage::maxViews];
+     x1e_patch::Draw _patchDraw;
+     NMV2Buffer *_patchArguments;
+     NMV2Buffer *_patchIndices, *_pointIndices;
+@@ -24168,9 +24171,9 @@
+             tex = subTex;
+         } else if (att.level > 0 || att.slice > 0) {
+             id<MTLTexture> subTex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
+-                                                           textureType:MTLTextureType2D
++                                                           textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
+                                                                 levels:NSMakeRange(att.level, 1)
+-                                                                slices:NSMakeRange(att.slice, 1)];
++                                                                slices:NSMakeRange(att.slice, resolveCopyLayers)];
+             if (![subTex isKindOfClass:[NMV2Texture class]]) {
+                 if (nm_v2_diag_sky_enabled()) {
+                     nm_v2_diag_logf("SKY-DIAG rp.subTex NIL type=%lu fmt=%u %lux%lu lvl=%lu slc=%lu lay=%u",
+@@ -24415,9 +24418,9 @@
+         depthRawSlice = depthAtt.slice;
+         if (dtex->_hasD32S8MipPlanes) {
+             id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float
+-                                                          textureType:MTLTextureType2D
++                                                          textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
+                                                                levels:NSMakeRange(depthAtt.level, 1)
+-                                                               slices:NSMakeRange(depthAtt.slice, 1)];
++                                                               slices:NSMakeRange(depthAtt.slice, resolveCopyLayers)];
+             if (![subD isKindOfClass:[NMV2Texture class]]) {
+                 NMV2_LOCK(self) {
+                     _error = nm_make_error(
+@@ -24429,9 +24432,9 @@
+             dtex = (NMV2Texture *)subD;
+         } else if (depthAtt.level > 0 || depthAtt.slice > 0) {
+             id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:dtex.pixelFormat
+-                                                          textureType:MTLTextureType2D
++                                                          textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
+                                                                levels:NSMakeRange(depthAtt.level, 1)
+-                                                               slices:NSMakeRange(depthAtt.slice, 1)];
++                                                               slices:NSMakeRange(depthAtt.slice, resolveCopyLayers)];
+             if (![subD isKindOfClass:[NMV2Texture class]]) {
+                 NMV2_LOCK(self) {
+                     _error = nm_make_error(
+@@ -24622,9 +24625,9 @@
+         NMV2Texture *stex = (NMV2Texture *)stencilAtt.texture;
+         if (stex->_hasD32S8MipPlanes) {
+             id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
+-                                                          textureType:MTLTextureType2D
++                                                          textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
+                                                                levels:NSMakeRange(stencilAtt.level, 1)
+-                                                               slices:NSMakeRange(stencilAtt.slice, 1)];
++                                                               slices:NSMakeRange(stencilAtt.slice, resolveCopyLayers)];
+             if (![subS isKindOfClass:[NMV2Texture class]]) {
+                 NMV2_LOCK(self) {
+                     _error = nm_make_error(
+@@ -24636,9 +24639,9 @@
+             stex = (NMV2Texture *)subS;
+         } else if (stencilAtt.level > 0 || stencilAtt.slice > 0) {
+             id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:stex.pixelFormat
+-                                                          textureType:MTLTextureType2D
++                                                          textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
+                                                                levels:NSMakeRange(stencilAtt.level, 1)
+-                                                               slices:NSMakeRange(stencilAtt.slice, 1)];
++                                                               slices:NSMakeRange(stencilAtt.slice, resolveCopyLayers)];
+             if (![subS isKindOfClass:[NMV2Texture class]]) {
+                 NMV2_LOCK(self) {
+                     _error = nm_make_error(
+@@ -25217,14 +25220,32 @@
+             }
+         }
+     }
++    uint32_t layerPitches[10]{};
++    if (renderArrayLen > 1) {
++        // A view's width and height do not describe the stride to the
++        // next slice. Keep the allocation's original layer size.
++        for (unsigned i = 0; i < 10; ++i) {
++            NMV2Texture *t = i < 8 ? colorTextures[i] : (i == 8 ? (depth0Tex ?: stencil0Tex) :
++                                                       (hasSepStencil ? stencil0Tex : nil));
++            if (!t) continue;
++            if (nm_v2_total_slices_for_desc(t->_desc) < renderArrayLen || !t->_layerSizeBytes) {
++                NMV2_LOCK(self) {
++                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"attachment does not span the requested layers");
++                }
++                return nil;
++            }
++            layerPitches[i] = t->_layerSizeBytes;
++        }
++    }
+     [self _beginActiveEncoderKind:0u];
+-    const int32_t rc = (hasVisDesc || hasSepStencil)
++    int32_t rc = (hasVisDesc || hasSepStencil)
+         ? nm_v2_batch_begin_render_pass_mrt_full(
+               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
+               hasSepStencil ? &sepStencilAtt : nullptr, renderArrayLen,
+               hasVisDesc ? &visDesc : nullptr)
+         : nm_v2_batch_begin_render_pass_mrt_ex(
+               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
++    if (rc == NM_V2_OK && renderArrayLen > 1) rc = nm_v2_batch_set_layer_pitches(_batch, layerPitches);
+     if (rc != NM_V2_OK) {
+         [self _endActiveEncoderKind:0u];
+         nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+@@ -25309,6 +25330,8 @@
+     enc->_vsBindlessDirty = YES;
+     enc->_fsBindlessDirty = YES;
+     enc->_vsDirtyBufMask = 0u;
++    enc->_viewCount = 1;
++    enc->_viewMappings[0] = {};
+     enc->_fsDirtyBufMask = 0u;
+     // Metal Spec Section 5.6.3: Primitive restart is enabled by default for all indexed draws
+     // (0xFFFF for UInt16, 0xFFFFFFFF for UInt32), overridable via private SPI below.
+@@ -29989,7 +30012,14 @@
+ }
+ - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
+ - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
+-    (void)count; (void)viewMappings;
++    if (_ended) return;
++    if (!count || count > x1e_stage::maxViews) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid vertex amplification count"];
++        return;
++    }
++    _viewCount = (uint32_t)count;
++    if (viewMappings) memcpy(_viewMappings, viewMappings, count * sizeof(*viewMappings));
++    else memset(_viewMappings, 0, count * sizeof(*viewMappings));
+ }
+ - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value { (void)mode; (void)value; }
+ - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
+@@ -30633,7 +30663,13 @@
+     return YES;
+ }
+
+-- (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
++- (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint32_t)view {
++    const bool amplify = _pipeline && _pipeline->_maxViews > 1;
++    if (_pipeline && _viewCount > _pipeline->_maxViews) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"view count exceeds render pipeline maximum"];
++        return NO;
++    }
++    if (amplify) _vsBindlessDirty = _fsBindlessDirty = YES;
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+     if (((x1e_ws_trackA_flags() & 0x20u) != 0u) && nm_v2_is_window_server_proc()) {
+@@ -30893,6 +30929,7 @@
+             }
+             (void)fbFetchMask;
+             const bool patch = _drawingPatches && bindlessSlot == 0;
++            if (amplify) maxSlot = std::max(maxSlot, x1e_stage::viewSlot);
+             if (patch) maxSlot = std::max<uint32_t>(maxSlot, x1e_patch::lastSlot);
+             size_t poolBytes = usesArgbuf
+                 ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
+@@ -31074,6 +31111,22 @@
+                     }
+                 }
+             }
++            if (amplify) {
++                static_assert(x1e_stage::viewSlot > x1e_patch::lastSlot);
++                static_assert(x1e_stage::viewSlot < x1e_mip::slot(1, true));
++                static_assert((x1e_stage::viewSlot + 1) * NM_A740_BINDLESS_DESC_BYTES <= NM_A740_BINDLESS_TABLE_BYTES);
++                const auto &m = _viewMappings[view];
++                const x1e_stage::View params{view, _viewCount, m.viewportArrayIndexOffset, m.renderTargetArrayIndexOffset};
++                __unsafe_unretained NMV2TransientBO *data = nil;
++                uint64_t offset = 0;
++                if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, &params, sizeof(params), 64, &data, &offset) || !data ||
++                    nm_a740_pack_buffer_descriptor(data->_res.gpu_va + offset, sizeof(params),
++                                                   slotPtr(x1e_stage::viewSlot)) != NM_EMIT_OK) {
++                    [self _recordError:NM_V2_ERR_BACKEND message:@"failed to bind vertex amplification mapping"];
++                    return NO;
++                }
++                pushRef(data->_res, 0);
++            }
+             if (patch) {
+                 static_assert(x1e_patch::topology >= NM_A740_BINDLESS_SLOT_COUNT);
+                 static_assert(x1e_patch::lastSlot < NM_A740_SLOT_ARGBUF_BASE);
+@@ -31466,8 +31519,16 @@
+     return YES;
+ }
+
+-- (BOOL)_flushDrawState {
+-    return [self _flushDrawStateAndCommitDraw:nullptr];
++// Adreno executes one draw per view. Preserve the application's instance
++// stream (including indirect and indexed draws) and keep the fast path for
++// ordinary pipelines free of per-view bindings.
++- (void)_drawViews:(const NmV2DrawBundle *)tail {
++    for (uint32_t view = 0; view < _viewCount; ++view) {
++        if (![self _flushDrawStateAndCommitDraw:tail view:view]) return;
++        _hasDrawnInPass = YES;
++        _cmdBuf->_diagDrawCount += 1u;
++        _cmdBuf->_hasGpuCommands = YES;
++    }
+ }
+
+ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+@@ -31488,10 +31549,7 @@
+     drawTail.draw_count = (uint32_t)vertexCount;
+     drawTail.draw_instance_count = (uint32_t)instanceCount;
+     drawTail.draw_base_instance = (uint32_t)baseInstance;
+-    if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
+-    _hasDrawnInPass = YES;
+-    _cmdBuf->_diagDrawCount += 1u;
+-    _cmdBuf->_hasGpuCommands = YES;
++    [self _drawViews:&drawTail];
+ }
+
+ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+@@ -31586,7 +31644,8 @@
+         const char *e = getenv("NATIVE_METAL_LOG_ALL_SUBMITS");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+-    if (_hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
++    if (_viewCount == 1 && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
++        _pipeline->_maxViews <= 1 &&
+         _pipeline->_vsRes.token_id != 0 && _pipeline->_fsRes.token_id != 0 &&
+         !_pipelineStateDirty && !_viewportScissorDirty && !_blendColorDirty &&
+         !_depthBiasDirty && !_depthStencilDirty &&
+@@ -31637,10 +31696,7 @@
+     drawTail.draw_idx_offset = (uint64_t)indexBufferOffset;
+     drawTail.draw_prim_restart_flags = prFlags;
+     drawTail.draw_prim_restart_index = _primitiveRestartIndex;
+-    if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
+-    _hasDrawnInPass = YES;
+-    _cmdBuf->_diagDrawCount += 1u;
+-    _cmdBuf->_hasGpuCommands = YES;
++    [self _drawViews:&drawTail];
+ }
+
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+@@ -31677,40 +31733,42 @@
+ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+         indirectBuffer:(id<MTLBuffer>)indirectBuffer
+   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+-    if (![self _flushDrawState]) return;
+-    __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
+-    if (!ind) {
+-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indirectBuffer is not a NativeAdrenoMetalV2 buffer"];
+-        return;
+-    }
+-    if (ind->_res.token_id == 0 || (indirectBufferOffset & 3u) != 0 ||
+-        indirectBufferOffset > ind->_length || 16u > ind->_length - indirectBufferOffset) {
+-        [self _recordError:NM_V2_ERR_INVALID_ARG
+-                   message:@"drawPrimitives indirectBuffer misaligned or out of bounds (requires 4B-aligned 16B)"];
+-        return;
+-    }
+-    uint32_t pt = NM_PRIM_TRIANGLE_LIST;
+-    if (!nm_v2_map_prim_type(primitiveType, &pt)) {
+-        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+-        return;
+-    }
+-    if (ind->_physRange.byteExtent != 0ULL) {
+-        _scratchPhysAcc.clear();
+-        nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ind, (uint64_t)indirectBufferOffset, 16ULL, NO);
+-        if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
+-    }
+-    nm_v2_cb_retain_fast(_cmdBuf, ind);
+-    const int32_t rc = nm_v2_batch_draw_primitives_indirect(
+-        _cmdBuf->_batch, pt,
+-        ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
+-        (uint64_t)indirectBufferOffset, 1u, 16u);
+-    if (rc != NM_V2_OK) {
+-        [self _recordError:rc message:@"nm_v2_batch_draw_primitives_indirect failed"];
+-        return;
+-    }
+-    _hasDrawnInPass = YES;
+-    _cmdBuf->_diagDrawCount += 1u;
+-    _cmdBuf->_hasGpuCommands = YES;
++    for (uint32_t view = 0; view < _viewCount; ++view) {
++        if (![self _flushDrawStateAndCommitDraw:nullptr view:view]) return;
++        __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
++        if (!ind) {
++            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indirectBuffer is not a NativeAdrenoMetalV2 buffer"];
++            return;
++        }
++        if (ind->_res.token_id == 0 || (indirectBufferOffset & 3u) != 0 ||
++            indirectBufferOffset > ind->_length || 16u > ind->_length - indirectBufferOffset) {
++            [self _recordError:NM_V2_ERR_INVALID_ARG
++                       message:@"drawPrimitives indirectBuffer misaligned or out of bounds (requires 4B-aligned 16B)"];
++            return;
++        }
++        uint32_t pt = NM_PRIM_TRIANGLE_LIST;
++        if (!nm_v2_map_prim_type(primitiveType, &pt)) {
++            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
++            return;
++        }
++        if (ind->_physRange.byteExtent != 0ULL) {
++            _scratchPhysAcc.clear();
++            nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ind, (uint64_t)indirectBufferOffset, 16ULL, NO);
++            if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
++        }
++        nm_v2_cb_retain_fast(_cmdBuf, ind);
++        const int32_t rc = nm_v2_batch_draw_primitives_indirect(
++            _cmdBuf->_batch, pt,
++            ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
++            (uint64_t)indirectBufferOffset, 1u, 16u);
++        if (rc != NM_V2_OK) {
++            [self _recordError:rc message:@"nm_v2_batch_draw_primitives_indirect failed"];
++            return;
++        }
++        _hasDrawnInPass = YES;
++        _cmdBuf->_diagDrawCount += 1u;
++        _cmdBuf->_hasGpuCommands = YES;
++    }
+ }
+
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+@@ -31719,61 +31777,63 @@
+             indexBufferOffset:(NSUInteger)indexBufferOffset
+                indirectBuffer:(id<MTLBuffer>)indirectBuffer
+          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+-    if (![self _flushDrawState]) return;
+-    __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
+-    __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
+-    if (!ib || !ind) {
+-        [self _recordError:NM_V2_ERR_INVALID_ARG
+-                   message:@"indexBuffer or indirectBuffer is not a NativeAdrenoMetalV2 buffer"];
+-        return;
+-    }
+-    const uint32_t it = (indexType == MTLIndexTypeUInt32) ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16;
+-    const uint64_t idxAlignMask = (it == NM_INDEX_TYPE_UINT32) ? 3ULL : 1ULL;
+-    if (ib->_res.token_id == 0 || (indexBufferOffset & idxAlignMask) != 0 ||
+-        indexBufferOffset >= ib->_length) {
+-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indirect draw indexBuffer misaligned or out of bounds"];
+-        return;
+-    }
+-    if (ind->_res.token_id == 0 || (indirectBufferOffset & 3u) != 0 ||
+-        indirectBufferOffset > ind->_length || 20u > ind->_length - indirectBufferOffset) {
+-        [self _recordError:NM_V2_ERR_INVALID_ARG
+-                   message:@"drawIndexedPrimitives indirectBuffer misaligned or out of bounds (requires 4B-aligned 20B)"];
+-        return;
+-    }
+-    uint32_t pt = NM_PRIM_TRIANGLE_LIST;
+-    if (!nm_v2_map_prim_type(primitiveType, &pt)) {
+-        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+-        return;
+-    }
+-    if (ib->_physRange.byteExtent != 0ULL || ind->_physRange.byteExtent != 0ULL) {
+-        _scratchPhysAcc.clear();
+-        if (ib->_physRange.byteExtent != 0ULL) {
+-            nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ib, (uint64_t)indexBufferOffset, (uint64_t)(ib->_length - indexBufferOffset), NO);
+-        }
+-        if (ind->_physRange.byteExtent != 0ULL) {
+-            nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ind, (uint64_t)indirectBufferOffset, 20ULL, NO);
+-        }
+-        if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
+-    }
+-    nm_v2_cb_retain_fast(_cmdBuf, ib);
+-    nm_v2_cb_retain_fast(_cmdBuf, ind);
+-    uint32_t prFlags = 0u;
+-    if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
+-    if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
+-    const int32_t rc = nm_v2_batch_draw_indexed_primitives_indirect_ex(
+-        _cmdBuf->_batch, pt,
+-        ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
+-        (uint64_t)indexBufferOffset, it,
+-        ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
+-        (uint64_t)indirectBufferOffset, 1u, 20u,
+-        prFlags, _primitiveRestartIndex);
+-    if (rc != NM_V2_OK) {
+-        [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives_indirect failed"];
+-        return;
+-    }
+-    _hasDrawnInPass = YES;
+-    _cmdBuf->_diagDrawCount += 1u;
+-    _cmdBuf->_hasGpuCommands = YES;
++    for (uint32_t view = 0; view < _viewCount; ++view) {
++        if (![self _flushDrawStateAndCommitDraw:nullptr view:view]) return;
++        __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
++        __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
++        if (!ib || !ind) {
++            [self _recordError:NM_V2_ERR_INVALID_ARG
++                       message:@"indexBuffer or indirectBuffer is not a NativeAdrenoMetalV2 buffer"];
++            return;
++        }
++        const uint32_t it = (indexType == MTLIndexTypeUInt32) ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16;
++        const uint64_t idxAlignMask = (it == NM_INDEX_TYPE_UINT32) ? 3ULL : 1ULL;
++        if (ib->_res.token_id == 0 || (indexBufferOffset & idxAlignMask) != 0 ||
++            indexBufferOffset >= ib->_length) {
++            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indirect draw indexBuffer misaligned or out of bounds"];
++            return;
++        }
++        if (ind->_res.token_id == 0 || (indirectBufferOffset & 3u) != 0 ||
++            indirectBufferOffset > ind->_length || 20u > ind->_length - indirectBufferOffset) {
++            [self _recordError:NM_V2_ERR_INVALID_ARG
++                       message:@"drawIndexedPrimitives indirectBuffer misaligned or out of bounds (requires 4B-aligned 20B)"];
++            return;
++        }
++        uint32_t pt = NM_PRIM_TRIANGLE_LIST;
++        if (!nm_v2_map_prim_type(primitiveType, &pt)) {
++            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
++            return;
++        }
++        if (ib->_physRange.byteExtent != 0ULL || ind->_physRange.byteExtent != 0ULL) {
++            _scratchPhysAcc.clear();
++            if (ib->_physRange.byteExtent != 0ULL) {
++                nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ib, (uint64_t)indexBufferOffset, (uint64_t)(ib->_length - indexBufferOffset), NO);
++            }
++            if (ind->_physRange.byteExtent != 0ULL) {
++                nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ind, (uint64_t)indirectBufferOffset, 20ULL, NO);
++            }
++            if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
++        }
++        nm_v2_cb_retain_fast(_cmdBuf, ib);
++        nm_v2_cb_retain_fast(_cmdBuf, ind);
++        uint32_t prFlags = 0u;
++        if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
++        if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
++        const int32_t rc = nm_v2_batch_draw_indexed_primitives_indirect_ex(
++            _cmdBuf->_batch, pt,
++            ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
++            (uint64_t)indexBufferOffset, it,
++            ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
++            (uint64_t)indirectBufferOffset, 1u, 20u,
++            prFlags, _primitiveRestartIndex);
++        if (rc != NM_V2_OK) {
++            [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives_indirect failed"];
++            return;
++        }
++        _hasDrawnInPass = YES;
++        _cmdBuf->_diagDrawCount += 1u;
++        _cmdBuf->_hasGpuCommands = YES;
++    }
+ }
+
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+@@ -32405,6 +32465,8 @@
+     _patchIndices = nil;
+     _pointIndices = nil;
+     _drawingPatches = NO;
++    _viewCount = 1;
++    _viewMappings[0] = {};
+     _patchScale = 1.0f;
+     _patchOffset = _patchInstanceStride = 0;
+     _depthStencil = nil;
+@@ -32884,7 +32946,11 @@
+ }
+ - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
+ - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
+-    (void)count; (void)viewMappings;
++    NSData *copy = viewMappings && count <= x1e_stage::maxViews
++        ? [NSData dataWithBytes:viewMappings length:count * sizeof(*viewMappings)] : nil;
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e setVertexAmplificationCount:count viewMappings:(const MTLVertexAmplificationViewMapping *)copy.bytes];
++    }];
+ }
+ - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value { (void)mode; (void)value; }
+ - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
+@@ -33600,8 +33666,8 @@
+ - (BOOL)supportsBackgroundAppRole { return NO; }
+ - (BOOL)isSlotted { return NO; }
+ - (BOOL)supportsResourceDetachBacking { return NO; }
+-- (BOOL)supportsVertexAmplification { return NO; }
+-- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
++- (BOOL)supportsVertexAmplification { return YES; }
++- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count >= 1 && count <= x1e_stage::maxViews; }
+ - (uint64_t)maxTransferRate { return 0; }
+ - (uint64_t)location { return 0; }
+ - (uint64_t)locationNumber { return 0; }
+@@ -33743,8 +33809,8 @@
+ - (NSUInteger)maxComputeThreadgroupMemoryAlignmentBytes { return 16; }
+ - (NSUInteger)maxConstantBufferArguments { return kNMV2MaxComputeBufferSlots; }
+ - (NSUInteger)maxFunctionConstantIndices { return 65536; }
+-- (NSUInteger)maxVertexAmplificationCount { return 1; }
+-- (NSUInteger)maxVertexAmplificationFactor { return 1; }
++- (NSUInteger)maxVertexAmplificationCount { return x1e_stage::maxViews; }
++- (NSUInteger)maxVertexAmplificationFactor { return x1e_stage::maxViews; }
+ // Tested up to 64 on both domains with all four partitioning modes.
+ - (NSUInteger)maxTessellationFactor { return 64; }
+ - (NSUInteger)maxCustomSamplePositions { return 0; }
+@@ -38996,7 +39062,13 @@
+         return has;
+     };
+     const BOOL vsHasAirSource = fnHasAirSource(vsFn);
++    const NSUInteger maxViews = descriptor.maxVertexAmplificationCount;
++    if (maxViews > x1e_stage::maxViews || (maxViews > 1 && !vsHasAirSource)) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported vertex amplification layout");
++        return nil;
++    }
+     x1e_stage::Layout patchLayout{};
++    patchLayout.amplification = maxViews > 1;
+     if (vsFn.patchType != MTLPatchTypeNone && descriptor.vertexDescriptor) {
+         auto desc = descriptor.vertexDescriptor;
+         patchLayout.patchPoints = (uint32_t)vsFn.patchControlPointCount;
+@@ -39024,7 +39096,8 @@
+         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
+         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
+         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+-        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
++        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone || patchLayout.amplification) && fsHasAirSource) {
++            x1e_stage::Scope viewScope(patchLayout.amplification ? &patchLayout : nullptr);
+             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
+             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
+                                                NO, YES, nullptr, error, pipelineSamples, fsPreloaded)) {
+@@ -39060,7 +39133,7 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"barycentric pipeline requires vertex AIR");
+         return nil;
+     }
+-    const bool specializeVS = patchLayout.mask || patchLayout.barycentrics;
++    const bool specializeVS = patchLayout.mask || patchLayout.barycentrics || patchLayout.amplification;
+     if ((specializeVS || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
+         x1e_stage::Scope scope(specializeVS ? &patchLayout : nullptr);
+         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+@@ -39335,6 +39408,7 @@
+         CC_SHA256_Update(&ctx, bindingPerInstance, sizeof(bindingPerInstance));
+         CC_SHA256_Update(&ctx, &attrCount, sizeof(attrCount));
+         CC_SHA256_Update(&ctx, parsedAttrs, sizeof(parsedAttrs));
++        if (patchLayout.amplification) CC_SHA256_Update(&ctx, &maxViews, sizeof(maxViews));
+         // The same post-tessellation shader can be used with several
+         // different coordinate tables and rounding rules.
+         if (vsFn.patchType != MTLPatchTypeNone) {
+@@ -39830,6 +39904,7 @@
+     pso->_fsRwTexSlotMaskHi = fsFn->_rwTexSlotMaskHi;
+     pso->_fsFbFetchMask = fsFn->_fbFetchMask;
+     pso->_usesArgbufSlots = (vsFn->_usesArgbufSlots || fsFn->_usesArgbufSlots);
++    pso->_maxViews = (uint32_t)std::max<NSUInteger>(maxViews, 1);
+     pso->_vsMipWrites = vsFn->_mipWrites;
+     pso->_fsMipWrites = fsFn->_mipWrites;
+     pso->_vsUsesArgbufSlots = vsFn->_usesArgbufSlots;

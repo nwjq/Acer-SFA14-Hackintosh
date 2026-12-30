@@ -32,8 +32,8 @@
 #                        + patches/frontend-compositor-pacing.patch: tells Core Animation alone that the GPU is of family Apple3, or the
 #                          compositor waits for the GPU at every 128th change of render target. yzddmr6/onepluspad-2pro-macos
 #                          (BSD-2-Clause-Patent) reports that family to every process
-#                        + graphics layers from patch-draw through pull-interpolation, with matching frontend patches:
-#                          patch domains, stage inputs, barycentrics, depth/stencil resolves and mip stores
+#                        + graphics layers from patch-draw through amplification, with matching frontend patches:
+#                          patch domains, stage inputs, barycentrics, depth/stencil resolves, mip stores and array rendering
 #                        + ASTC HDR and ETC2/EAC hardware texture decoding, with frontend-format-queries.patch
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
@@ -123,7 +123,7 @@ fi
 
 # Later geometry changes touch earlier hunks. Find the last fully applied
 # layer before advancing a previous build, and let git check each new patch.
-geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics mip-stores pull-interpolation)
+geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics mip-stores pull-interpolation layer-strides amplification)
 applied=0
 for ((i=${#geometry[@]}; i > 0; i--)); do
   patch="$WORK/patches/NativeMetal-x1e-${geometry[i-1]}.patch"

@@ -1,0 +1,119 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -18,6 +18,13 @@
+ // Framebuffer fetch is fragment-only. The compute set can therefore use
+ // descriptor 192 for a GPU-resident MTLStageInRegionIndirectArguments.
+ inline constexpr uint32_t regionSlot = 192;
++// Graphics slots 200..204 hold patch data and 216..247 hold writable
++// mip descriptors. Amplified vertex and fragment stages use the same view.
++inline constexpr uint32_t viewSlot = 205;
++inline constexpr uint32_t maxViews = 8;
++struct View {
++    uint32_t index, count, viewport, layer;
++};
+ struct AddressTable {
+     uint64_t address[32];
+     uint32_t bytes[32];
+@@ -33,7 +40,7 @@
+ struct Layout {
+     Attribute attr[31];
+     uint32_t mask, indexSlot;
+-    uint32_t patchPoints, pointIndexBits, barycentrics;
++    uint32_t patchPoints, pointIndexBits, barycentrics, amplification;
+ };
+ inline const Layout *&current() {
+     static thread_local const Layout *layout = nullptr;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1715,14 +1715,20 @@
+     nir_def *patch_read(uint32_t slot, nir_def *offset, unsigned lanes, unsigned bits) {
+         AirArgMeta internal{};
+         internal.location_index = UINT32_MAX;
+-        internal.arg_name = "__nm_patch";
++        internal.arg_name = slot == x1e_stage::viewSlot ? "__nm_view" : "__nm_patch";
+         internal.access = NM_AIR_ACCESS_READ;
+         internal.address_space = 1;
+         record_binding(NM_AIR_BIND_BUFFER_DEVICE, internal, slot);
+         struct _nir_load_ssbo_indices idx{};
+         idx.access = ACCESS_NON_WRITEABLE;
+         idx.align_mul = bits / 8;
+-        return _nir_build_load_ssbo(&b_, lanes, bits, make_bindless_handle(0, slot), offset, idx);
++        return _nir_build_load_ssbo(&b_, lanes, bits, make_bindless_handle(stage_desc_set(), slot), offset, idx);
++    }
++
++    nir_def *view_value(uint32_t offset) {
++        if (x1e_stage::current() && x1e_stage::current()->amplification)
++            return patch_read(x1e_stage::viewSlot, nir_imm_int(&b_, offset), 1, 32);
++        return nir_imm_int(&b_, offset == offsetof(x1e_stage::View, count) ? 1 : 0);
+     }
+
+     struct PatchState {
+@@ -2381,16 +2387,14 @@
+                     return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                                 "air.amplification_id is not valid in compute shaders");
+                 }
+-                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
+-                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
++                av.ssa = cast_sysval_to_type(view_value(offsetof(x1e_stage::View, index)), tid);
+                 break;
+             case AirArgKind::AmplificationCount:
+                 if (entry_.stage == AirStage::Compute) {
+                     return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                                 "air.amplification_count is not valid in compute shaders");
+                 }
+-                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
+-                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
++                av.ssa = cast_sysval_to_type(view_value(offsetof(x1e_stage::View, count)), tid);
+                 break;
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+@@ -7734,6 +7738,9 @@
+                 }
+             }
+         }
++        const bool amplify = entry_.stage == AirStage::Vertex && x1e_stage::current() &&
++                             x1e_stage::current()->amplification;
++        bool explicitLayer = false, explicitViewport = false;
+         nir_def *clipPosition = nullptr;
+         std::vector<nir_def *> clip_dists;
+         std::vector<nir_def *> psize_vals;
+@@ -7823,8 +7830,12 @@
+                     idx.io_semantics.location = VARYING_SLOT_PSIZ;
+                 } else if (om.kind == AirOutputKind::Layer) {
+                     idx.io_semantics.location = VARYING_SLOT_LAYER;
++                    explicitLayer = true;
++                    if (amplify) v = nir_iadd(&b_, v, view_value(offsetof(x1e_stage::View, layer)));
+                 } else if (om.kind == AirOutputKind::ViewportIndex) {
+                     idx.io_semantics.location = VARYING_SLOT_VIEWPORT;
++                    explicitViewport = true;
++                    if (amplify) v = nir_iadd(&b_, v, view_value(offsetof(x1e_stage::View, viewport)));
+                 } else {
+                     uint32_t vloc = 0;
+                     uint32_t parsed_locn = 0;
+@@ -7889,6 +7900,24 @@
+             }
+         } else if (!outputs_list.empty()) {
+             if (!emit_one(outputs_list[0], ret_val)) return false;
++        }
++
++        if (amplify) {
++            // A missing output has a base of zero. Offsets apply to both
++            // implicit and explicit layer/viewport indices.
++            auto emit_index = [&](unsigned location, uint32_t offset) {
++                struct _nir_store_output_indices idx{};
++                idx.base = static_cast<int>(next_vout++);
++                idx.range = idx.write_mask = 1;
++                idx.src_type = nir_type_uint32;
++                idx.io_semantics.location = location;
++                idx.io_semantics.num_slots = 1;
++                meta_.output_compmask_by_slot[location] = 1;
++                _nir_build_store_output(&b_, view_value(offset), nir_imm_int(&b_, 0), idx);
++                b_.shader->num_outputs = std::max(b_.shader->num_outputs, static_cast<unsigned>(idx.base + 1));
++            };
++            if (!explicitLayer) emit_index(VARYING_SLOT_LAYER, offsetof(x1e_stage::View, layer));
++            if (!explicitViewport) emit_index(VARYING_SLOT_VIEWPORT, offsetof(x1e_stage::View, viewport));
+         }
+
+         if (entry_.stage == AirStage::Vertex && x1e_stage::current() && x1e_stage::current()->barycentrics) {
