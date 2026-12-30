@@ -11,16 +11,18 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input tessellation depth_bounds barycentric multisample mip_stores mip_writes_threadgroup)
+probes=(geometry stage_input tessellation depth_bounds barycentric multisample mip_stores mip_writes_threadgroup
+        argument_buffers shader_results command_buffers)
 for probe in "${probes[@]}"; do
-    xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal \
+    xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal -framework IOSurface \
         "$here/probes/$probe.mm" -o "$probe"
 done
 cat > run <<'SCRIPT'
 set -euo pipefail
+total=0
 run() {
-    local probe=$1
-    shift
+    local probe=$1 minimum=$2 count
+    shift 2
     if ! "./$probe" "$@" >"$probe.log" 2>&1; then
         cat "$probe.log" >&2
         return 1
@@ -28,34 +30,79 @@ run() {
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
-        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|IndirectStageInRegion|DepthBoundsTesting|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
-        printf 'geometry passes = %s\n' "$(grep -c '^PASS ' geometry.log)"
+        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
+        count=$(grep -c '^PASS ' geometry.log || true)
+        printf 'geometry passes = %s\n' "$count"
     else
         tail -1 "$probe.log"
+        count=$(awk '
+            /^Passed [0-9]+ failed 0$/ {n=$2}
+            /^[0-9]+ cases,? 0 fail(ed|ures)$/ {n=$1}
+            /^failures=0\/[0-9]+$/ {split($0,a,"/"); n=a[2]}
+            END {print n+0}
+        ' "$probe.log")
     fi
+    if (( count < minimum )); then
+        echo "$probe ran only $count cases, expected at least $minimum" >&2
+        return 1
+    fi
+    total=$((total+count))
 }
-run geometry "$1" geometry.bin
+# Select only the resource cases by name. Avoid coupling to case numbers
+# or running unrelated stress tests when new cases are inserted.
+run_cases() {
+    local probe=$1 name index
+    shift
+    "./$probe" --list >"$probe.cases"
+    for name in "$@"; do
+        index=$(awk -v name="$name" 'NF==2 && $2==name {print $1}' "$probe.cases")
+        if ! [[ $index =~ ^[0-9]+$ ]] ||
+           ! "./$probe" --case "$index" >"$name.log" 2>&1 ||
+           ! grep -qx "PASS $name" "$name.log"; then
+            echo "Missing or failed case $probe $name" >&2
+            if [ -f "$name.log" ]; then cat "$name.log" >&2; fi
+            return 1
+        fi
+        total=$((total+1))
+    done
+    printf '%s  %d resource cases passed\n' "$probe" "$#"
+}
+geometry_count=9
+argument_count=16
+if [ "$1" = check ]; then
+    geometry_count=10
+    argument_count=17
+fi
+run geometry "$geometry_count" "$1" geometry.bin
 if [ "$1" = write ]; then
     grep -q '^GPU Apple' geometry.log || { echo 'Expected an Apple GPU for reference images' >&2; exit 1; }
 else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
-                      supportsShaderBarycentricCoordinates supportsDepthBoundsTesting \
+                      supportsShaderBarycentricCoordinates supportsDepthBoundsTesting supportsArgumentBuffers \
                       supportsMSAADepthResolve supportsMSAADepthResolveFilter \
                       supportsMSAAStencilResolve supportsMSAAStencilResolveFilter; do
         grep -qx "$capability=1" geometry.log || { echo "Missing $capability" >&2; exit 1; }
     done
     grep -qx 'maxTessellationFactor=64' geometry.log || exit 1
 fi
-run stage_input
-run tessellation "$1" tessellation.bin
+run stage_input 145
+run tessellation 89 "$1" tessellation.bin
 # Use application defaults. Barycentric also verifies partial coverage.
 if [ "$1" = check ]; then
-    run depth_bounds
+    run depth_bounds 18
 fi
-run barycentric
-run multisample
-run mip_stores
-run mip_writes_threadgroup
+run barycentric 109
+run multisample 198
+run mip_stores 100
+run mip_writes_threadgroup 10
+run argument_buffers "$argument_count"
+if [ "$1" = check ]; then
+    grep -qx 'tier=1 maxSamplers=4095' argument_buffers.log
+    run_cases shader_results nonuniform-argbuf-texture nonuniform-bound-texture-array nonuniform-sample \
+              nonuniform-loop-exit-index nonuniform-texture-write argbuf-buffer-per-thread
+    run_cases command_buffers argbuf-texture-array argbuf-handle-from-memory argbuf-gpuHandle
+fi
+printf 'Passed %d cases (%s)\n' "$total" "$1"
 SCRIPT
 bash run write
 COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run geometry.bin tessellation.bin |
