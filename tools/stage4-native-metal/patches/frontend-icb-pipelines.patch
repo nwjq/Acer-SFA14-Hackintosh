@@ -1,0 +1,126 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -2411,6 +2411,7 @@
+     dispatch_source_t _ioSurfaceMemPressureSource;
+     NSObject *_ioSurfaceTimerLock;
+     NSMutableDictionary<NSString *, id> *_pipelineCache;
++    NSHashTable<id> *_icbPipelineHandles;
+     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
+     NMV2TransientBO *_wavePvtMemBOs[8];
+     NMV2TransientBO *_fiberPvtMemBOs[8];
+@@ -9598,6 +9599,7 @@
+     BOOL _isTpgSpecialized;
+     BOOL _isUboDivSpecialized;
+     BOOL _needsWgsSpec;
++    BOOL _setsICBBarrier;
+     uint32_t _globalAddrBufMask;
+     uint32_t _idivUboCount;
+     uint32_t _idivUboSlots[8];
+@@ -10470,6 +10472,7 @@
+     uint32_t _cachedCsPushConstBytes;
+     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
+     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
++    NSMutableArray *_writableICBs;
+     // Argument-buffer pointees can be absent from the next dispatch's slot table.
+     BOOL _pendingDeclaredBufferWrite;
+     NSMutableArray<NMV2Heap *> *_declaredHeaps;
+@@ -10522,6 +10525,7 @@
+     std::vector<__unsafe_unretained id> _icbInputs;
+     NMV2Buffer *_icbTables;
+     NSUInteger _icbTableOffset;
++    uint32_t _icbSamples;
+     BOOL _ownsSlots;
+     uint32_t _viewportCount;
+     uint32_t _scissorCount;
+@@ -16723,6 +16727,7 @@
+         if (r.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) fn->_shaderFlags |= 1u << 4;
+         if (r.flags & NM_AIR_REFL_CS_WGS_IDIV) fn->_shaderFlags |= 1u << 5;
+         if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 6;
++        if (r.flags & NM_AIR_REFL_ICB_BARRIER) fn->_shaderFlags |= 1u << 7;
+         if (r.flags & NM_AIR_REFL_RASTER_ORDER) fn->_shaderFlags |= NM_FS_FLAG_RASTER_ORDER;
+         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
+         if ((r.fs_mrt_half_mask & 1u) ||
+@@ -18473,8 +18478,8 @@
+ }
+
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index {
+-    (void)pipeline;
+-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
++    uint64_t handle = pipeline ? pipeline.gpuResourceID._impl : 0;
++    [self _writeHandle:handle expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range {
+     for (NSUInteger i = 0; i < range.length; ++i) {
+@@ -19465,9 +19470,20 @@
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+ - (NSUInteger)allocatedSize { return (NSUInteger)(_vsRes.size_bytes + _fsRes.size_bytes); }
+ - (uint64_t)uniqueIdentifier { return _vsRes.token_id ? _vsRes.token_id : _globalTraceObjectID; }
+-- (uint64_t)gpuHandle { return _vsRes.gpu_va; }
++- (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
+ - (uint64_t)gpuAddress { return _vsRes.gpu_va; }
+-- (MTLResourceID)gpuResourceID { return MTLResourceID{_vsRes.gpu_va}; }
++- (MTLResourceID)gpuResourceID {
++    if (!_allowsIndirect) return MTLResourceID{_vsRes.gpu_va};
++    // A vertex shader can be shared by many different render pipelines.
++    // Publish a unique opaque ID and only consider handles the app requested.
++    auto st = nm_v2_state(_device);
++    if (!st) return MTLResourceID{0};
++    @synchronized(st) {
++        if (!st->_icbPipelineHandles) st->_icbPipelineHandles = [NSHashTable weakObjectsHashTable];
++        [st->_icbPipelineHandles addObject:self];
++    }
++    return MTLResourceID{_globalTraceObjectID};
++}
+ - (NSUInteger)resourceIndex { return 0; }
+ - (id)reflection {
+     NMV2RenderPipelineReflection *refl = [[NMV2RenderPipelineReflection alloc] init];
+@@ -25609,6 +25625,7 @@
+         enc->_singleSampleResolveCopies[ri] = ssResolveCopies[ri];
+     }
+     enc->_samplePositions = samplePositions;
++    enc->_icbSamples = passSampleCount;
+     enc->_renderWidth = derivedWidth;
+     enc->_renderHeight = derivedHeight;
+     enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
+@@ -25756,7 +25773,9 @@
+         return nm_icb::fail(_cmdBuf, @"incompatible ICB copy");
+     if (nm_icb::blitOnGPU(src) || nm_icb::blitOnGPU(dst)) {
+         auto a = nm_icb::backing(src), b = nm_icb::backing(dst);
+-        if (!a || !b) return nm_icb::fail(_cmdBuf, @"incompatible GPU command storage");
++        if (!a || !b || nm_icb::stride(src) != nm_icb::stride(dst) ||
++            src->_descriptor.inheritPipelineState != dst->_descriptor.inheritPipelineState)
++            return nm_icb::fail(_cmdBuf, @"incompatible GPU command storage");
+         if (src->_barriers->load(std::memory_order_relaxed))
+             dst->_barriers->store(true, std::memory_order_relaxed);
+         if (nm_icb::indexed(src)) nm_icb::edit(_cmdBuf, dst, dstRange, nm_icb::snapshot(_cmdBuf, src, range));
+@@ -28763,6 +28782,10 @@
+         resource = ((NMV2VisibleFunctionTable *)resource)->_selectors;
+     }
+     if ([resource isKindOfClass:[NMV2IndirectList class]]) {
++        if (usage & MTLResourceUsageWrite) {
++            if (!_writableICBs) _writableICBs = [NSMutableArray new];
++            [_writableICBs addObject:resource];
++        }
+         if (!(usage & MTLResourceUsageWrite) && !nm_icb::blitOnGPU((NMV2IndirectList *)resource)) return;
+         resource = nm_icb::backing((NMV2IndirectList *)resource);
+         if (!resource) return nm_icb::fail(_cmdBuf, @"unsupported GPU command descriptor");
+@@ -28935,6 +28958,10 @@
+                                             @"dispatchThreadgroups without valid compiled compute PSO");
+         }
+         return;
++    }
++    if (_pipeline->_setsICBBarrier) {
++        for (NMV2IndirectList *list in _writableICBs)
++            list->_barriers->store(true, std::memory_order_relaxed);
+     }
+     static const uint32_t sCsMaxPerCb = []() -> uint32_t {
+         const char *e = getenv("NATIVE_METAL_CS_MAX_PER_CB");
+@@ -39488,6 +39515,7 @@
+         ? ((fn->_shaderFlags & (1u << 1)) ? 1u : 0u)
+         : ((fn->_shaderFlags & (1u << 1)) ? 1u : (fn->_fullRegs <= 12u ? 1u : 0u));
+     pso->_usesSimdgroupMatrix = ((fn->_shaderFlags & (1u << 4)) != 0u);
++    pso->_setsICBBarrier = (fn->_shaderFlags & (1u << 7)) != 0;
+     pso->_needsWgsSpec = ((fn->_shaderFlags & ((1u << 5) | (1u << 6))) != 0u);
+     // Match NM_CS_REFLECT_* bits in ib_writer.hpp: EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4), ROUND_ROBIN(8).
+     pso->_reflectFlags = ((fn->_shaderFlags & 1u) ? (1u << 0) : 0u) |

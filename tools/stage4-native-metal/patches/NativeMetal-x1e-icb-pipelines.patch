@@ -1,0 +1,445 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp b/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
+@@ -17,7 +17,10 @@
+ constexpr uint32_t indexedStride = 2 * packet;
+ // Non-inherited records follow the same draw prefix with two separate
+ // stage address tables. The vertex table also carries dynamic strides.
+-constexpr uint32_t vertex = indexedStride;
++// Keep opaque pipeline IDs separate from virtual addresses.
++constexpr uint32_t pipelineOffset = indexedStride;
++constexpr uint32_t pipelineStride = pipelineOffset + packet;
++constexpr uint32_t vertex = pipelineStride;
+ constexpr uint32_t fragment = vertex + sizeof(x1e_stage::AddressTable);
+ constexpr uint32_t bindingStride = fragment + 32 * sizeof(uint64_t);
+ constexpr uint32_t bindingCapacity = (UINT32_MAX - header) / bindingStride;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -124,6 +124,7 @@
+     uint32_t fb_fetch_mask = 0;
+     bool uses_bindless = false;
+     bool uses_discard = false;
++    bool sets_icb_barrier = false;
+     bool uses_subgroups = false;
+     bool uses_shared_mem = false;
+     bool uses_simdgroup_matrix = false;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -90,6 +90,7 @@
+     NM_AIR_REFL_CS_WGS_IDIV          = 1u << 24, /* Compute divides by workgroup_size */
+     NM_AIR_REFL_CS_WGS_LOOP          = 1u << 25, /* Compute loop step/bound depends on workgroup_size */
+     NM_AIR_REFL_RASTER_ORDER         = 1u << 26, /* Fragment raster_order_group */
++    NM_AIR_REFL_ICB_BARRIER          = 1u << 27, /* May set indirect command barriers */
+ };
+
+ typedef enum NmAirBindingKind {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -4146,6 +4146,7 @@
+     if (v->writes_pos)             refl.flags |= NM_AIR_REFL_WRITES_POSITION;
+     if (has_kill)                  refl.flags |= (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL);
+     if (v->early_preamble)         refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
++    if (res.meta.sets_icb_barrier) refl.flags |= NM_AIR_REFL_ICB_BARRIER;
+     if (res.meta.uses_subgroups)   refl.flags |= NM_AIR_REFL_USES_SUBGROUPS;
+     if (v->shared_size > 0 || res.meta.uses_shared_mem) refl.flags |= NM_AIR_REFL_USES_SHARED_MEM;
+     if (v->mergedregs)             refl.flags |= NM_AIR_REFL_MERGED_REGS;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5894,6 +5894,15 @@
+                               AirVal &out) {
+         out.type_id = inst.type_id;
+
++        // A possible barrier makes the encoder order all slots of this
++        // list, even when the application conditionally clears a barrier.
++        if (name == "air.set_barrier_render_command" || name == "air.clear_barrier_render_command") {
++            if (entry_.stage != AirStage::Compute || args.size() != 2)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported indirect command barrier");
++            meta_.sets_icb_barrier |= name == "air.set_barrier_render_command";
++            return true;
++        }
++        const bool pipeline = name == "air.set_pipeline_state_render_command";
+         const bool vertex = name == "air.set_vertex_buffer_render_command.p1i8" ||
+                             name == "air.set_vertex_buffer_render_command.p2i8";
+         const bool fragment = name == "air.set_fragment_buffer_render_command.p1i8" ||
+@@ -5902,21 +5911,21 @@
+         const bool indexed = index16 || name == "air.draw_indexed_primitives_render_command.p1i32";
+         const bool draw = name == "air.draw_primitives_render_command";
+         const bool reset = name == "air.reset_render_command";
+-        if (indexed || draw || reset || vertex || fragment) {
++        if (indexed || draw || reset || vertex || fragment || pipeline) {
+             using namespace x1e_icb;
+             const bool bind = vertex || fragment;
+-            if (args.size() != (indexed ? 8 : draw ? 7 : reset ? 2 : vertex ? 5 : 4) ||
++            if (args.size() != (indexed ? 8 : draw ? 7 : reset ? 2 : pipeline ? 3 : vertex ? 5 : 4) ||
+                 !args[0].is_ptr || args[0].ptr.kind != PtrKind::GlobalAddr)
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid render command handle");
+             for (size_t i = 1; i < args.size(); ++i) {
+-                if ((indexed && i == 4) || (bind && i == 2)) continue;
++                if ((indexed && i == 4) || ((bind || pipeline) && i == 2)) continue;
+                 if (!args[i].ssa || args[i].ssa->num_components != 1 ||
+                     args[i].ssa->bit_size != (vertex && i == 3 ? 64 : 32))
+                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid render command argument");
+             }
+             nir_def *address = nullptr;
+-            if (indexed || bind) {
+-                const auto &p = args[bind ? 2 : 4];
++            if (indexed || bind || pipeline) {
++                const auto &p = args[indexed ? 4 : 2];
+                 if (!p.is_ptr || !(address = materialize_buffer_va(p.ptr)))
+                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "missing indirect buffer address");
+             }
+@@ -5929,12 +5938,14 @@
+             auto *count = nir_channel(&b_, info, 0);
+             auto *bytes = nir_channel(&b_, info, 1);
+             auto *tables = nir_ieq_imm(&b_, bytes, bindingStride);
++            auto *program = nir_ior(&b_, tables, nir_ieq_imm(&b_, bytes, pipelineStride));
+             auto *limit = nir_bcsel(&b_, tables, nir_imm_int(&b_, bindingCapacity), nir_imm_int(&b_, capacity));
+             auto *ok = nir_ult(&b_, slot, nir_umin(&b_, count, limit));
+             if (bind)
+                 ok = nir_iand(&b_, ok, nir_iand(&b_, tables, nir_ult_imm(&b_, args.back().ssa, 31)));
++            if (pipeline) ok = nir_iand(&b_, ok, program);
+             auto *valid = nir_push_if(&b_, ok);
+-            auto *compact = nir_ior(&b_, tables, nir_ieq_imm(&b_, bytes, indexedStride));
++            auto *compact = nir_ior(&b_, program, nir_ieq_imm(&b_, bytes, indexedStride));
+             auto *size = nir_bcsel(&b_, compact, bytes, nir_imm_int(&b_, stride));
+             auto *off = nir_imul(&b_, slot, size);
+             auto *base = nir_iadd(&b_, handle, nir_u2u64(&b_, nir_iadd_imm(&b_, off, header)));
+@@ -5946,7 +5957,9 @@
+                 st.align_mul = 4 * data->num_components;
+                 _nir_build_store_global(&b_, data, addr, st);
+             };
+-            if (bind) {
++            if (pipeline) {
++                store(nir_imm_int(&b_, pipelineOffset), nir_unpack_64_2x32(&b_, address));
++            } else if (bind) {
+                 auto *index = args.back().ssa;
+                 auto *offset = nir_iadd_imm(&b_, nir_imul_imm(&b_, index, 8),
+                                             vertex ? x1e_icb::vertex : x1e_icb::fragment);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v72-x1e-icb-bindings+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v73-x1e-icb-pipeline+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -470,6 +470,7 @@
+ constexpr uint32_t kMtlDataPointer = 60u;
+ constexpr uint32_t kMtlDataLong    = 103u;
+ constexpr uint32_t kMtlDataULong   = 107u;
++constexpr uint32_t kMtlDataRenderPipeline = 79u;
+ constexpr uint32_t kMtlDataICB     = 80u;
+ constexpr uint32_t kMtlDataVft     = 115u;
+
+@@ -557,6 +558,7 @@
+     if (s.empty()) return kMtlDataNone;
+     if (s.find("texture") != std::string::npos || s.find("depth") != std::string::npos) return kMtlDataTexture;
+     if (s == "sampler") return kMtlDataSampler;
++    if (s == "render_pipeline_state") return kMtlDataRenderPipeline;
+     if (s == "command_buffer") return kMtlDataICB;
+     if (s.find("visible_function_table") != std::string::npos) return kMtlDataVft;
+
+@@ -1116,7 +1118,8 @@
+                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
+                         } else if (ik == "air.sampler") {
+                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
+-                        } else if (ik == "air.visible_function_table" || ik == "air.command_buffer") {
++                        } else if (ik == "air.visible_function_table" || ik == "air.command_buffer" ||
++                                   ik == "air.render_pipeline_state") {
+                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
+                         } else if (ik == "air.indirect_constant") {
+                             kind = NM_AIR_ARGBUF_CONSTANT; have_kind = true;
+diff --git a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+--- a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
++++ b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+@@ -57,7 +57,7 @@
+     nm_icb::Record _r;
+     NMV2Buffer *_gpu;
+     NSUInteger _offset;
+-    bool _indexed, _bindings;
++    bool _indexed, _bindings, _selectPipeline;
+     std::shared_ptr<std::atomic_bool> _barriers;
+ }
+ - (void)_publish;
+@@ -86,7 +86,13 @@
+         write(_r.vertex, x1e_icb::vertex);
+         write(_r.fragment, x1e_icb::fragment);
+     }
+-    if (_indexed || _bindings) {
++    if (_selectPipeline) {
++        const uint64_t tag = _r.render ? _r.render.gpuResourceID._impl : 0;
++        auto *extra = reinterpret_cast<uint8_t *>(p) + x1e_icb::pipelineOffset;
++        memset(extra, 0, x1e_icb::packet);
++        memcpy(extra, &tag, sizeof(tag));
++    }
++    if (_indexed || _bindings || _selectPipeline) {
+         auto *words = reinterpret_cast<uint32_t *>(p);
+         memset(words, 0, x1e_icb::indexedStride);
+         const bool idx = _r.type == MTLIndirectCommandTypeDrawIndexed;
+@@ -116,6 +122,7 @@
+ }
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p {
+     _r.render = p;
++    if (_selectPipeline) [self _publish];
+ }
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)p {
+     _r.compute = p;
+@@ -315,6 +322,8 @@
+ static NSUInteger stride(NMV2IndirectList *list) {
+     if (!list->_descriptor.inheritBuffers)
+         return x1e_icb::bindingStride;
++    if (!list->_descriptor.inheritPipelineState)
++        return x1e_icb::pipelineStride;
+     return indexed(list) ? x1e_icb::indexedStride : x1e_icb::stride;
+ }
+ static NSRange bytes(NMV2IndirectList *list, NSRange slots) {
+@@ -323,14 +332,15 @@
+ static bool canEncode(NMV2IndirectList *list) {
+     auto d = list->_descriptor;
+     constexpr NSUInteger supported = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+-    return !(d.commandTypes & ~supported) && d.inheritPipelineState && d.inheritDepthStencilState &&
+-           d.inheritDepthBias && d.inheritDepthClipMode && d.inheritCullMode && d.inheritFrontFacingWinding &&
++    return !(d.commandTypes & ~supported) && d.inheritDepthStencilState && d.inheritDepthBias &&
++           d.inheritDepthClipMode && d.inheritCullMode && d.inheritFrontFacingWinding &&
+            d.inheritTriangleFillMode &&
+            list->_count <= (d.inheritBuffers ? x1e_icb::capacity : x1e_icb::bindingCapacity);
+ }
+ static bool blitOnGPU(NMV2IndirectList *list) {
+     // Keep CPU-only per-slot bindings sparse, including blit-only copies.
+-    return canEncode(list) && (list->_descriptor.inheritBuffers || list->_gpu);
++    return canEncode(list) &&
++           ((list->_descriptor.inheritBuffers && list->_descriptor.inheritPipelineState) || list->_gpu);
+ }
+ // The same backing supports CPU record updates, GPU encoders, blits and
+ // indirect draws. Keep CPU-only lists sparse until the first GPU use.
+@@ -396,6 +406,7 @@
+             s->_barriers = list->_barriers;
+             s->_offset = header + stride(list) * i;
+             s->_indexed = indexed(list);
++            s->_selectPipeline = !list->_descriptor.inheritPipelineState;
+             s->_bindings = !list->_descriptor.inheritBuffers;
+         }
+         return s;
+@@ -578,12 +589,20 @@
+ // disable all others. Never put a shader-provided pointer into a PM4 packet.
+ kernel void nmIndexICB(device const uint *range [[buffer(0)]],device uint4 *out [[buffer(1)]],
+                        constant uint4 &params [[buffer(2)]],device const uint4 *in [[buffer(3)]],
+-                       device const ulong2 *buffers [[buffer(4)]],constant uint &stride [[buffer(5)]],
++                       device const ulong2 *buffers [[buffer(4)]],constant uint2 &layout [[buffer(5)]],
+                        uint i [[thread_position_in_grid]]) {
+     if(i>=params.y)return;
+     uint slot=params.x+i;
+     uint choices=params.z+params.w*10;
+-    uint base=i*choices;
++    uint stride=layout.x;
++    uint base=i*choices*max(1u,layout.y);
++    if(layout.y) {
++        ulong program=as_type<ulong>(in[stride*slot+2].xy);
++        uint n=0;
++        while(n<layout.y && buffers[params.w+n].x!=program) ++n;
++        if(n==layout.y)return;
++        base+=n*choices;
++    }
+     if(slot>=range[0] && slot-range[0]<range[1]) {
+         uint4 a=in[stride*slot],meta=in[stride*slot+1];
+         if(a.x && a.y && meta.x<5) {
+@@ -709,6 +728,7 @@
+             cs->_dispatchType = parent->_dispatchType;
+             cs->_declaredResources = parent->_declaredResources;
+             cs->_declaredHeaps = parent->_declaredHeaps;
++            cs->_writableICBs = parent->_writableICBs;
+             cs->_csBindlessDirty = YES;
+             cs->_csTexMaskLo = parent->_csTexMaskLo;
+             cs->_csTexMaskHi = parent->_csTexMaskHi;
+@@ -761,6 +781,39 @@
+         }
+     [parent memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+     [parent _resetComputeBatchStateOnSplit];
++}
++
++// A GPU-selected pipeline must match the render targets. Its ID is
++// compared as data. The command processor only sees host-encoded states.
++static bool compatible(NMV2RenderCommandEncoder *e, NMV2RenderPipelineState *p) {
++    auto d = p->_icbSource;
++    if (!d || nm_v2_effective_sample_count(d.rasterSampleCount) != e->_icbSamples ||
++        d.depthAttachmentPixelFormat != e->_depthAttachment.pixelFormat ||
++        d.stencilAttachmentPixelFormat != e->_stencilAttachment.pixelFormat)
++        return false;
++    for (unsigned i = 0; i < 8; ++i)
++        if (d.colorAttachments[i].pixelFormat != e->_colorAttachments[i].pixelFormat)
++            return false;
++    return true;
++}
++static NMV2RenderPipelineState *withBindings(NMV2CommandBuffer *cb, NMV2RenderPipelineState *p) {
++    @synchronized(p) {
++        if (!p->_icbVariant) {
++            MTLRenderPipelineDescriptor *d = [p->_icbSource copy];
++            if (!d) {
++                fail(cb, @"indirect bindings require an ICB pipeline");
++                return nil;
++            }
++            d.binaryArchives = nil;
++            objc_setAssociatedObject(d, &bindingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            NSError *error = nil;
++            p->_icbVariant =
++                (NMV2RenderPipelineState *)[cb->_device newRenderPipelineStateWithDescriptor:d error:&error];
++            if (!p->_icbVariant)
++                fail(cb, error.localizedDescription ?: @"indirect pipeline failed");
++        }
++        return p->_icbVariant;
++    }
+ }
+
+ // Adreno fixes the index BO, element size and topology at encoding time.
+@@ -807,7 +860,37 @@
+                 add(nm_v2_as_buffer(r.indices));
+     }
+     const uint32_t direct = (list->_descriptor.commandTypes & MTLIndirectCommandTypeDraw) ? primitives : 0;
+-    const NSUInteger choices = direct + inputs.size() * 2 * primitives;
++    auto pipeline = e->_pipeline;
++    const bool bindings = !list->_descriptor.inheritBuffers;
++    const bool select = !list->_descriptor.inheritPipelineState;
++    std::vector<NMV2RenderPipelineState *> programs;
++    if (select) {
++        auto st = nm_v2_state(cb->_device);
++        NSArray *handles = nil;
++        if (st) {
++            @synchronized(st) {
++                handles = st->_icbPipelineHandles.allObjects;
++            }
++        }
++        for (NMV2RenderPipelineState *p in handles) {
++            if (!compatible(e, p))
++                continue;
++            programs.push_back(p);
++            spans.push_back({p->_globalTraceObjectID, 0});
++        }
++    } else {
++        programs.push_back(pipeline);
++    }
++    if (programs.empty())
++        return;
++    if (bindings) {
++        for (auto &p : programs) {
++            p = withBindings(cb, p);
++            if (!p)
++                return;
++        }
++    }
++    const NSUInteger choices = (direct + inputs.size() * 2 * primitives) * programs.size();
+     constexpr NSUInteger size = x1e_icb::indexedStride;
+     static_assert(size >= sizeof(MTLDrawIndexedPrimitivesIndirectArguments));
+     // A reset indexed-only list can legally have no resident index buffers.
+@@ -846,8 +929,8 @@
+     [cs setBytes:cfg length:sizeof(cfg) atIndex:2];
+     [cs setBuffer:list->_gpu offset:header atIndex:3];
+     [cs setBuffer:table offset:0 atIndex:4];
+-    uint32_t vectors = uint32_t(stride(list) / 16);
+-    [cs setBytes:&vectors length:4 atIndex:5];
++    uint32_t layout[] = {uint32_t(stride(list) / 16), select ? uint32_t(programs.size()) : 0u};
++    [cs setBytes:layout length:sizeof(layout) atIndex:5];
+     [cs dispatchThreadgroups:MTLSizeMake((range.length + 31) / 32, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+     [cs endEncoding];
+@@ -855,47 +938,30 @@
+         return fail(cb, @"indexed ICB prepass failed");
+
+     const bool barriers = list->_barriers->load(std::memory_order_relaxed);
+-    auto pipeline = e->_pipeline;
+-    const bool bindings = !list->_descriptor.inheritBuffers;
+-    if (bindings) {
+-        // Specialize just the indirect path. The original pipeline can
+-        // still draw directly, with the parent's existing bindings.
+-        @synchronized(pipeline) {
+-            if (!pipeline->_icbVariant) {
+-                MTLRenderPipelineDescriptor *d = [pipeline->_icbSource copy];
+-                if (!d)
+-                    return fail(cb, @"indirect bindings require an ICB pipeline");
+-                d.binaryArchives = nil;
+-                objc_setAssociatedObject(d, &bindingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+-                NSError *error = nil;
+-                pipeline->_icbVariant =
+-                    (NMV2RenderPipelineState *)[cb->_device newRenderPipelineStateWithDescriptor:d error:&error];
+-                if (!pipeline->_icbVariant)
+-                    return fail(cb, error.localizedDescription ?: @"indirect pipeline failed");
+-            }
+-        }
+-        [e setRenderPipelineState:pipeline->_icbVariant];
++    if (bindings)
+         e->_icbTables = list->_gpu;
+-    }
+     NSUInteger offset = 0;
+     for (NSUInteger i = 0; i < range.length; ++i) {
+-        if (bindings) {
++        if (bindings)
+             e->_icbTableOffset = header + (range.location + i) * stride(list);
+-            e->_vsBindlessDirty = e->_fsBindlessDirty = YES;
+-        }
+-        for (NSUInteger j = 0; j < direct; ++j, offset += size)
+-            [e drawPrimitives:MTLPrimitiveType(j) indirectBuffer:out indirectBufferOffset:offset];
+-        for (auto &b : inputs) {
+-            for (auto type : {MTLIndexTypeUInt16, MTLIndexTypeUInt32}) {
+-                for (NSUInteger j = 0; j < primitives; ++j, offset += size) {
+-                    if (type == MTLIndexTypeUInt32 && b->_length < 4)
+-                        continue;
+-                    [e drawIndexedPrimitives:MTLPrimitiveType(j)
+-                                   indexType:type
+-                                 indexBuffer:b
+-                           indexBufferOffset:0
+-                              indirectBuffer:out
+-                        indirectBufferOffset:offset];
++        for (auto &p : programs) {
++            [e setRenderPipelineState:p];
++            if (bindings)
++                e->_vsBindlessDirty = e->_fsBindlessDirty = YES;
++            for (NSUInteger j = 0; j < direct; ++j, offset += size)
++                [e drawPrimitives:MTLPrimitiveType(j) indirectBuffer:out indirectBufferOffset:offset];
++            for (auto &b : inputs) {
++                for (auto type : {MTLIndexTypeUInt16, MTLIndexTypeUInt32}) {
++                    for (NSUInteger j = 0; j < primitives; ++j, offset += size) {
++                        if (type == MTLIndexTypeUInt32 && b->_length < 4)
++                            continue;
++                        [e drawIndexedPrimitives:MTLPrimitiveType(j)
++                                       indexType:type
++                                     indexBuffer:b
++                               indexBufferOffset:0
++                                  indirectBuffer:out
++                            indirectBufferOffset:offset];
++                    }
+                 }
+             }
+         }
+@@ -907,7 +973,12 @@
+     if (bindings) {
+         e->_icbTables = nil;
+         e->_vsBindlessDirty = e->_fsBindlessDirty = YES;
+-        [e setRenderPipelineState:pipeline];
++    }
++    if (bindings || select) {
++        if (pipeline)
++            [e setRenderPipelineState:pipeline];
++        else
++            e->_pipeline = nil;
+     }
+ }
+
+@@ -926,9 +997,9 @@
+     if (list->_gpu) {
+         if (!range.length || ![e _flushPendingIndexedDraws])
+             return;
+-        if (!e->_pipeline)
++        if (!e->_pipeline && list->_descriptor.inheritPipelineState)
+             return fail(cb, @"missing inherited GPU command pipeline");
+-        if (indexed(list) || !list->_descriptor.inheritBuffers)
++        if (indexed(list) || !list->_descriptor.inheritBuffers || !list->_descriptor.inheritPipelineState)
+             return executeCompact(e, list, range, ranges, rangeOffset);
+         auto packets = ranges ? selectRange(cb, {}, ranges, rangeOffset, true, list->_gpu) : list->_gpu;
+         if (!packets)
