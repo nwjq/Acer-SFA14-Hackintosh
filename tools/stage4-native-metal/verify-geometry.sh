@@ -16,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input tessellation icb copybuf amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch mip_stores mip_writes_threadgroup
+probes=(geometry stage_input tessellation icb copybuf gpuicb amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch mip_stores mip_writes_threadgroup
         argument_buffers shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
@@ -106,6 +106,7 @@ run stage_input 145
 run tessellation 93 "$1" tessellation.bin
 run icb 68
 run copybuf 84
+run gpuicb 18
 run amplification 116
 # Use application defaults. Barycentric also verifies partial coverage.
 if [ "$1" = check ]; then

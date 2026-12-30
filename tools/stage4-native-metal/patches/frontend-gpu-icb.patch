@@ -1,0 +1,71 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -18363,8 +18363,8 @@
+     }
+ }
+ - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index {
+-    (void)indirectCommandBuffer;
+-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
++    const uint64_t handle = indirectCommandBuffer ? indirectCommandBuffer.gpuResourceID._impl : 0;
++    [self _writeHandle:handle expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])buffers withRange:(NSRange)range {
+     for (NSUInteger i = 0; i < range.length; ++i) {
+@@ -25503,7 +25503,14 @@
+ - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+     if (_ended) return;
+     if (!nm_icb::get(buffer, range)) return nm_icb::fail(_cmdBuf, @"invalid ICB reset");
+-    nm_icb::edit(_cmdBuf, (NMV2IndirectList *)buffer, range);
++    auto list = (NMV2IndirectList *)buffer;
++    if (nm_icb::canEncode(list)) {
++        auto b = nm_icb::backing(list);
++        if (!b) return nm_icb::fail(_cmdBuf, @"missing GPU command storage");
++        if (range.length) [self fillBuffer:b range:nm_icb::bytes(range) value:0];
++        return;
++    }
++    nm_icb::edit(_cmdBuf, list, range);
+ }
+ - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)range
+                      destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)index {
+@@ -25513,6 +25520,16 @@
+     auto dst = nm_icb::get(destination, dstRange);
+     if (!src || !dst || src.device != dst.device || src->_descriptor.commandTypes != dst->_descriptor.commandTypes)
+         return nm_icb::fail(_cmdBuf, @"incompatible ICB copy");
++    if (nm_icb::canEncode(src) || nm_icb::canEncode(dst)) {
++        auto a = nm_icb::backing(src), b = nm_icb::backing(dst);
++        if (!a || !b) return nm_icb::fail(_cmdBuf, @"incompatible GPU command storage");
++        if (src->_barriers->load(std::memory_order_relaxed))
++            dst->_barriers->store(true, std::memory_order_relaxed);
++        const auto span = nm_icb::bytes(range);
++        if (span.length) [self copyFromBuffer:a sourceOffset:span.location toBuffer:b
++                         destinationOffset:nm_icb::bytes(dstRange).location size:span.length];
++        return;
++    }
+     nm_icb::edit(_cmdBuf, dst, dstRange, nm_icb::snapshot(_cmdBuf, src, range));
+ }
+ - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+@@ -28463,6 +28480,11 @@
+ }
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
++    if ([resource isKindOfClass:[NMV2IndirectList class]]) {
++        if (!(usage & MTLResourceUsageWrite) && !nm_icb::canEncode((NMV2IndirectList *)resource)) return;
++        resource = nm_icb::backing((NMV2IndirectList *)resource);
++        if (!resource) return nm_icb::fail(_cmdBuf, @"unsupported GPU command descriptor");
++    }
+     const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
+     const uint32_t isWrite = isWriteBool ? 1u : 0u;
+     std::vector<NMV2CmdPhysAccess> resAcc;
+@@ -32084,6 +32106,11 @@
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+     (void)stages;
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
++    if ([resource isKindOfClass:[NMV2IndirectList class]]) {
++        if (!(usage & MTLResourceUsageWrite) && !nm_icb::canEncode((NMV2IndirectList *)resource)) return;
++        resource = nm_icb::backing((NMV2IndirectList *)resource);
++        if (!resource) return nm_icb::fail(_cmdBuf, @"unsupported GPU command descriptor");
++    }
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+     const BOOL reqWrite = ((usage & MTLResourceUsageWrite) != 0);
+     const BOOL isWriteBool = reqWrite && !nm_v2_resource_is_gpu_ro(resource);
