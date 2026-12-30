@@ -20,12 +20,14 @@ probes=(geometry stage_input tessellation amplification depth_bounds barycentric
         argument_buffers shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
-    probes+=(astc_textures srgb packed avatars)
-    references+=(astc.bin hdr.bin etc.bin avatars.bin)
+    probes+=(astc_textures srgb packed video420 avatars)
+    references+=(astc.bin hdr.bin etc.bin video420.bin avatars.bin)
 fi
 for probe in "${probes[@]}"; do
     flags=(-framework Foundation -framework Metal -framework IOSurface)
-    if [ "$probe" = avatars ]; then
+    if [ "$probe" = video420 ]; then
+        flags+=(-framework CoreVideo)
+    elif [ "$probe" = avatars ]; then
         flags+=(-framework AppKit -framework SceneKit -Wno-deprecated-declarations)
     fi
     xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc "${flags[@]}" \
@@ -137,6 +139,7 @@ if [ -x ./astc_textures ]; then
         run srgb 27
     fi
     run packed 70
+    run video420 20 "$1" video420.bin
     run avatars 28 "$1" avatars.bin
     if [ "$1" = check ]; then
         grep '^PASS _neutral ' avatars.log

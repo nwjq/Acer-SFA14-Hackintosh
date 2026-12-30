@@ -1,0 +1,250 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -8811,6 +8811,9 @@
+     NSUInteger _iosurfacePlane;
+     NSUInteger _bytesPerRow;
+     NSUInteger _plane1BytesPerRow;
++    NMV2Texture *_videoY;
++    NMV2Texture *_videoUV;
++    OSType _videoFormat;
+     NSUInteger _bytesPerImage;
+     NSUInteger _bufferOffset;
+     NSUInteger _baseMipLevel;
+@@ -10402,6 +10405,7 @@
+
+ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+ @public
++    NSMutableSet<NMV2Texture *> *_convertedVideo;
+     NMV2CommandBuffer *_cmdBuf;
+     BOOL _ended;
+     BOOL _patchPrepass;
+@@ -10453,6 +10457,7 @@
+     NSData *_boundInlineBytes[kNMV2MaxComputeBufferSlots];
+ }
+ @property(copy, nullable) NSString *label;
++- (void)_resetComputeBatchStateOnSplit;
+ @end
+
+ struct NMV2SingleSampleResolveCopy {
+@@ -10470,6 +10475,7 @@
+
+ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+ @public
++    NSMutableSet<NMV2Texture *> *_convertedVideo;
+     NMV2CommandBuffer *_cmdBuf;
+     NMV2RenderPipelineState *_pipeline;
+     NMV2DepthStencilState *_depthStencil;
+@@ -13564,6 +13570,8 @@
+                                          levels:(NSRange)levelRange
+                                          slices:(NSRange)sliceRange
+                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
++    // The private conversion target is not the original surface storage.
++    if (_videoY) return nil;
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !_desc) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
+@@ -27792,6 +27800,115 @@
+     return YES;
+ }
+
++// Bi-planar IOSurface imports with Metal formats 500/505 expose RGB.
++// R8/RG8 and R16/RG16 plane views continue to expose raw components.
++static id<MTLComputePipelineState> nm_video_pipeline(id<MTLDevice> dev) {
++    NMV2DeviceState *st = nm_v2_state(dev);
++    NSString *key = @"nm-ycbcr420";
++    NMV2_LOCK(st) {
++        if (id<MTLComputePipelineState> pipeline = st->_pipelineCache[key]) return pipeline;
++    }
++    NSString *source = @R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++kernel void nmYUV420(texture2d<float,access::read> luma [[texture(0)]],
++                     texture2d<float> chroma [[texture(1)]],
++                     texture2d<float,access::write> dst [[texture(2)]],
++                     constant float4 *params [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
++    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
++    // The Apple reference rounds the centered 4:2:0 reconstruction once,
++    // to a whole chroma code. A hardware bilinear read rounds between axes.
++    uint2 a = p / 2;
++    uint2 hi = uint2(chroma.get_width(), chroma.get_height()) - 1u;
++    uint2 b = uint2(clamp(int2(a) + 2 * int2(p & 1u) - 1, int2(0), int2(hi)));
++    float2 uv = (9.f * chroma.read(a).rg + 3.f * chroma.read(uint2(b.x,a.y)).rg
++                + 3.f * chroma.read(uint2(a.x,b.y)).rg + chroma.read(b).rg);
++    float4 scale = params[0], m = params[1];
++    float y = luma.read(p).r * scale.x + scale.y;
++    // Recover the weighted sum in integer code units before rounding ties up.
++    float2 c = floor((round(uv * params[2].x) + 8.f) / 16.f) * scale.z + scale.w;
++    float3 rgb = y + float3(m.x*c.y, m.y*c.x + m.z*c.y, m.w*c.x);
++    dst.write(float4(saturate(rgb), 1), p);
++}
++)MSL";
++    NSError *error = nil;
++    auto library = [dev newLibraryWithSource:source options:nil error:&error];
++    auto fn = [library newFunctionWithName:@"nmYUV420"];
++    auto pipe = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
++    if (pipe) {
++        NMV2_LOCK(st) { st->_pipelineCache[key] = pipe; }
++    }
++    return pipe;
++}
++
++template<typename Encoder>
++static bool nm_prepare_video(Encoder *encoder, NMV2Texture *t) {
++    constexpr bool render = __is_same(Encoder, NMV2RenderCommandEncoder);
++    if ([encoder->_convertedVideo containsObject:t]) return true;
++    NMV2CommandBuffer *cb = encoder->_cmdBuf;
++    if (!cb || !cb->_batch) return false;
++    auto fail = [&]() {
++        NMV2_LOCK(cb) { cb->_error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot schedule video conversion"); }
++        return false;
++    };
++    // Reuse the tessellation prepass splice to keep the dispatch outside
++    // BeginPass/EndPass. Compute bindings are restored on the next dispatch.
++    size_t mark = 0;
++    if (render && (nm_v2_batch_patch_mark(cb->_batch, t->_videoY->_res.token_id,
++                                          t->_videoUV->_res.token_id, &mark) != NM_V2_OK || !mark)) return fail();
++    auto pipe = nm_video_pipeline(cb->_device);
++    if (!pipe) return fail();
++    const bool ten = t->_videoFormat == 'x420' || t->_videoFormat == 'xf20';
++    const bool full = t->_videoFormat == '420f' || t->_videoFormat == 'xf20';
++    const float factor = ten ? 4.f : 1.f;
++    const float maxCode = ten ? 65535.f / 64.f : 255.f;
++    const float white = ten ? 1023.f : 255.f;
++    const float luma = full ? white : 219.f * factor;
++    const float chroma = (full ? 256.f : 224.f) * factor;
++    // CoreVideo publishes the matrix on the surface. Untagged surfaces use BT.601.
++    float kr = .299f, kb = .114f;
++    if (CFTypeRef tag = IOSurfaceCopyValue(t->_iosurface, CFSTR("IOSurfaceYCbCrMatrix"))) {
++        // The Apple reference maps SMPTE 240M to the same matrix as 709.
++        if (CFEqual(tag, CFSTR("ITU_R_709_2")) || CFEqual(tag, CFSTR("SMPTE_240M_1995"))) {
++            kr = .2126f; kb = .0722f;
++        } else if (CFEqual(tag, CFSTR("ITU_R_2020"))) {
++            kr = .2627f; kb = .0593f;
++        }
++        CFRelease(tag);
++    }
++    const float kg = 1.f - kr - kb;
++    const float scale[] = {
++        maxCode/luma, full ? 0.f : -16.f*factor/luma, 1.f/chroma, -128.f*factor/chroma,
++        2.f*(1.f-kr), -2.f*kb*(1.f-kb)/kg, -2.f*kr*(1.f-kr)/kg, 2.f*(1.f-kb),
++        maxCode, 0.f, 0.f, 0.f
++    };
++    if (!render && nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK) return fail();
++    auto cs = [NMV2ComputeCommandEncoder new];
++    cs->_cmdBuf = cb;
++    cs->_dispatchType = MTLDispatchTypeSerial;
++    cs->_csBindlessDirty = YES;
++    cs->_patchPrepass = YES;
++    [cs setComputePipelineState:pipe];
++    [cs setBytes:scale length:sizeof(scale) atIndex:0];
++    [cs setTexture:t->_videoY atIndex:0];
++    [cs setTexture:t->_videoUV atIndex:1];
++    [cs setTexture:t->_parentTexture atIndex:2];
++    [cs dispatchThreadgroups:MTLSizeMake((t.width+7)/8, (t.height+7)/8, 1)
++       threadsPerThreadgroup:MTLSizeMake(8,8,1)];
++    [cs endEncoding];
++    if constexpr (render) {
++        if (nm_v2_batch_finish_patch(cb->_batch, mark) != NM_V2_OK) return fail();
++    } else {
++        if (nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK) return fail();
++        [encoder _resetComputeBatchStateOnSplit];
++    }
++    // Reused CVPixelBuffers can change between encoders even if the view
++    // and surface IDs stay the same. Never memoize across encoders.
++    if (!encoder->_convertedVideo) encoder->_convertedVideo = [NSMutableSet new];
++    [encoder->_convertedVideo addObject:t];
++    return true;
++}
++
+ @implementation NMV2ComputeCommandEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+@@ -28189,6 +28306,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (t->_videoY && !nm_prepare_video(self, t)) return;
+     if (_boundTextures[index] == t) return;
+     _boundTextures[index] = t;
+     if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);
+@@ -28329,6 +28447,7 @@
+         nm_v2_append_buffer_subrange_access(resAcc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
+     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
+         NMV2Texture *t = (NMV2Texture *)resource;
++        if (t->_videoY && !nm_prepare_video(self, t)) return;
+         if (t->_res.token_id == 0) return;
+         nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
+     } else {
+@@ -30496,6 +30615,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (t->_videoY && !nm_prepare_video(self, t)) return;
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
+@@ -30661,6 +30781,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (t->_videoY && !nm_prepare_video(self, t)) return;
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
+@@ -31976,6 +32097,7 @@
+             }
+         }
+     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
++        if (t->_videoY && !nm_prepare_video(self, t)) return;
+         if (t->_res.token_id != 0) {
+             const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot ||
+                                     t->_plane1ShadowRoot || t->_iosurfaceRoot || t->_iosurface ||
+@@ -35377,6 +35499,47 @@
+     }
+
+     const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
++    if (desc.pixelFormat == 500 || desc.pixelFormat == 505) {
++        const bool ten = desc.pixelFormat == 505;
++        if ((ten ? (surfFourCC != 'x420' && surfFourCC != 'xf20')
++                 : (surfFourCC != '420v' && surfFourCC != '420f')) ||
++            desc.textureType != MTLTextureType2D || desc.mipmapLevelCount != 1 ||
++            planeCount != 2 || plane != 0 || desc.arrayLength != 1 || desc.sampleCount != 1 ||
++            IOSurfaceGetBytesPerElementOfPlane(iosurface,0) != (ten ? 2 : 1) ||
++            IOSurfaceGetBytesPerElementOfPlane(iosurface,1) != (ten ? 4 : 2) ||
++            IOSurfaceGetWidthOfPlane(iosurface,1) != (desc.width+1)/2 ||
++            IOSurfaceGetHeightOfPlane(iosurface,1) != (desc.height+1)/2 ||
++            desc.width != IOSurfaceGetWidthOfPlane(iosurface,0) ||
++            desc.height != IOSurfaceGetHeightOfPlane(iosurface,0) ||
++            (desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) return nil;
++        id<MTLDevice> dev = (id<MTLDevice>)self;
++        auto makePlane = [&](NSUInteger index, MTLPixelFormat fmt) {
++            auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
++                width:IOSurfaceGetWidthOfPlane(iosurface,index)
++                height:IOSurfaceGetHeightOfPlane(iosurface,index) mipmapped:NO];
++            d.storageMode = MTLStorageModeShared;
++            d.usage = MTLTextureUsageShaderRead;
++            return (NMV2Texture *)[dev newTextureWithDescriptor:d iosurface:iosurface plane:index];
++        };
++        auto y = makePlane(0, ten ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm);
++        auto uv = makePlane(1, ten ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm);
++        if (!y || !uv) return nil;
++        auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
++            width:desc.width height:desc.height mipmapped:NO];
++        d.storageMode = MTLStorageModePrivate;
++        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
++        auto output = [dev newTextureWithDescriptor:d];
++        auto view = (NMV2Texture *)[output newTextureViewWithPixelFormat:d.pixelFormat];
++        if (!view) return nil;
++        view->_desc = [desc copy];
++        view->_gpuReadOnly = YES;
++        view->_videoY = y;
++        view->_videoUV = uv;
++        view->_videoFormat = surfFourCC;
++        view->_iosurface = (IOSurfaceRef)CFRetain(iosurface);
++        nm_v2_init_swizzle_from_channels(desc.swizzle, view->_swizzle);
++        return view;
++    }
+     uint16_t ycbcrFmt = NM_FMT_NONE;
+     if (planeCount == 2 && plane == 0) {
+         if (surfFourCC == 0x34323076u /* '420v' */) ycbcrFmt = NM_FMT_YCBCR_420V;
