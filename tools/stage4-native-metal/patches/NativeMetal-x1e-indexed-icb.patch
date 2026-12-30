@@ -1,0 +1,441 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp b/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
+@@ -3,11 +3,16 @@
+ #include <cstdint>
+
+ namespace x1e_icb {
+-// The handle in an argument buffer points to a 16-byte count header.
++// The handle in an argument buffer points to a 16-byte count/stride header.
+ // Adreno indirect packets fix topology in the opcode. Store one argument
+ // vector per Metal topology, with zero vertex count in all inactive vectors.
+ // No shader writes command processor instructions or dispatch addresses.
+ constexpr uint32_t header = 16, primitives = 5, packet = 16;
+ constexpr uint32_t stride = primitives * packet;
++// Indexed and mixed lists keep two uint4s instead. The first is
++// {count,instances,baseVertex or start,baseInstance}. The second is
++// {topology,index element size (zero for direct),gpuAddress.lo,.hi}.
++// A prepass matches the address against explicitly bound MTLBuffers.
++constexpr uint32_t indexedStride = 2 * packet;
+ constexpr uint32_t capacity = (UINT32_MAX - header) / stride;
+ } // namespace x1e_icb
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5869,34 +5869,59 @@
+                               AirVal &out) {
+         out.type_id = inst.type_id;
+
+-        if (name == "air.reset_render_command" || name == "air.draw_primitives_render_command") {
++        const bool index16 = name == "air.draw_indexed_primitives_render_command.p1i16";
++        const bool indexed = index16 || name == "air.draw_indexed_primitives_render_command.p1i32";
++        if (indexed || name == "air.reset_render_command" || name == "air.draw_primitives_render_command") {
+             const bool draw = name == "air.draw_primitives_render_command";
+-            if (args.size() != (draw ? 7 : 2) || !args[0].is_ptr || args[0].ptr.kind != PtrKind::GlobalAddr)
++            if (args.size() != (indexed ? 8 : draw ? 7 : 2) ||
++                !args[0].is_ptr || args[0].ptr.kind != PtrKind::GlobalAddr)
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid render command handle");
+-            for (size_t i = 1; i < args.size(); ++i)
++            for (size_t i = 1; i < args.size(); ++i) {
++                if (indexed && i == 4) continue;
+                 if (!args[i].ssa || args[i].ssa->num_components != 1 || args[i].ssa->bit_size != 32)
+                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid render command argument");
++            }
++            nir_def *indices = nullptr;
++            if (indexed && (!args[4].is_ptr || !(indices = materialize_buffer_va(args[4].ptr))))
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "missing indirect index buffer address");
+
+             auto *handle = effective_global_va(args[0].ptr);
+             auto *slot = args[1].ssa;
+             auto *bound = nir_push_if(&b_, nir_ine_imm(&b_, handle, 0));
+             struct _nir_load_global_indices load{};
+             load.align_mul = x1e_icb::header;
+-            auto *count = _nir_build_load_global(&b_, 1, 32, handle, load);
++            auto *header = _nir_build_load_global(&b_, 2, 32, handle, load);
++            auto *count = nir_channel(&b_, header, 0);
+             auto *valid = nir_push_if(&b_, nir_ult(&b_, slot, nir_umin(&b_, count, nir_imm_int(&b_, x1e_icb::capacity))));
+-            auto *offset = nir_imul_imm(&b_, slot, x1e_icb::stride);
+-            auto *base = nir_iadd(&b_, handle, nir_u2u64(&b_, offset));
+             auto *zero = nir_imm_zero(&b_, 4, 32);
+-            // AIR order: start, count, instances, base instance.
++            auto store = [&](uint32_t stride, uint32_t i, nir_def *data) {
++                auto *off = nir_imul_imm(&b_, slot, stride);
++                auto *base = nir_iadd(&b_, handle, nir_u2u64(&b_, off));
++                auto *addr = nir_iadd_imm(&b_, base, x1e_icb::header + i * x1e_icb::packet);
++                struct _nir_store_global_indices st{};
++                st.write_mask = 0xf;
++                st.align_mul = x1e_icb::packet;
++                _nir_build_store_global(&b_, data, addr, st);
++            };
+             auto *packet = draw ? nir_vec4(&b_, args[4].ssa, args[5].ssa, args[3].ssa, args[6].ssa) : zero;
+-            for (uint32_t i = 0; i < x1e_icb::primitives; ++i) {
+-                auto *addr = nir_iadd_imm(&b_, base, x1e_icb::header + i * x1e_icb::packet);
+-                auto *data = draw ? nir_bcsel(&b_, nir_ieq_imm(&b_, args[2].ssa, i), packet, zero) : zero;
+-                struct _nir_store_global_indices store{};
+-                store.write_mask = 0xf;
+-                store.align_mul = x1e_icb::packet;
+-                _nir_build_store_global(&b_, data, addr, store);
+-            }
++            auto *compact = nir_push_if(&b_, nir_ieq_imm(&b_, nir_channel(&b_, header, 1), x1e_icb::indexedStride));
++            auto *info = draw ? nir_vector_insert_imm(&b_, zero, args[2].ssa, 0) : zero;
++            if (indexed) {
++                auto *va = nir_unpack_64_2x32(&b_, indices);
++                packet = nir_vec4(&b_, args[3].ssa, args[5].ssa, args[6].ssa, args[7].ssa);
++                info = nir_vec4(&b_, args[2].ssa, nir_imm_int(&b_, index16 ? 2 : 4),
++                                nir_channel(&b_, va, 0), nir_channel(&b_, va, 1));
++            }
++            store(x1e_icb::indexedStride, 0, packet);
++            store(x1e_icb::indexedStride, 1, info);
++            if (!indexed) {
++                nir_push_else(&b_, compact);
++                for (uint32_t i = 0; i < x1e_icb::primitives; ++i) {
++                    auto *data = draw ? nir_bcsel(&b_, nir_ieq_imm(&b_, args[2].ssa, i), packet, zero) : zero;
++                    store(x1e_icb::stride, i, data);
++                }
++            }
++            nir_pop_if(&b_, compact);
+             nir_pop_if(&b_, valid);
+             nir_pop_if(&b_, bound);
+             return true;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v70-x1e-raster-order+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v71-x1e-indexed-icb+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+--- a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
++++ b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+@@ -56,6 +56,7 @@
+     nm_icb::Record _r;
+     NMV2Buffer *_gpu;
+     NSUInteger _offset;
++    bool _indexed;
+     std::shared_ptr<std::atomic_bool> _barriers;
+ }
+ - (void)_publish;
+@@ -66,6 +67,25 @@
+     if (!_gpu)
+         return;
+     auto *p = (MTLDrawPrimitivesIndirectArguments *)((uint8_t *)_gpu.contents + _offset);
++    if (_indexed) {
++        auto *words = reinterpret_cast<uint32_t *>(p);
++        memset(words, 0, x1e_icb::indexedStride);
++        const bool idx = _r.type == MTLIndirectCommandTypeDrawIndexed;
++        if (!idx && _r.type != MTLIndirectCommandTypeDraw)
++            return;
++        if (idx && (!_r.indices || _r.indexOffset >= _r.indices.length))
++            return;
++        const uint64_t addr = idx ? _r.indices.gpuAddress + _r.indexOffset : 0;
++        words[0] = uint32_t(_r.count);
++        words[1] = uint32_t(_r.instances);
++        words[2] = idx ? uint32_t(_r.baseVertex) : uint32_t(_r.start);
++        words[3] = uint32_t(_r.baseInstance);
++        words[4] = uint32_t(_r.primitive);
++        words[5] = idx ? (_r.indexType == MTLIndexTypeUInt32 ? 4 : 2) : 0;
++        words[6] = uint32_t(addr);
++        words[7] = uint32_t(addr >> 32);
++        return;
++    }
+     memset(p, 0, x1e_icb::stride);
+     if (_r.type == MTLIndirectCommandTypeDraw && _r.primitive < x1e_icb::primitives)
+         p[_r.primitive] = {uint32_t(_r.count), uint32_t(_r.instances), uint32_t(_r.start),
+@@ -171,6 +191,7 @@
+     _r.instances = n;
+     _r.baseVertex = v;
+     _r.baseInstance = base;
++    [self _publish];
+ }
+ - (void)drawPatches:(NSUInteger)cp
+                                 patchStart:(NSUInteger)s
+@@ -263,12 +284,19 @@
+ using x1e_icb::primitives;
+ static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == x1e_icb::packet);
+ static_assert(MTLPrimitiveTypePoint == 0 && MTLPrimitiveTypeTriangleStrip + 1 == primitives);
+-static NSRange bytes(NSRange slots) {
+-    return NSMakeRange(header + x1e_icb::stride * slots.location, x1e_icb::stride * slots.length);
++static bool indexed(NMV2IndirectList *list) {
++    return (list->_descriptor.commandTypes & MTLIndirectCommandTypeDrawIndexed) != 0;
++}
++static NSUInteger stride(NMV2IndirectList *list) {
++    return indexed(list) ? x1e_icb::indexedStride : x1e_icb::stride;
++}
++static NSRange bytes(NMV2IndirectList *list, NSRange slots) {
++    return NSMakeRange(header + stride(list) * slots.location, stride(list) * slots.length);
+ }
+ static bool canEncode(NMV2IndirectList *list) {
+     auto d = list->_descriptor;
+-    return d.commandTypes == MTLIndirectCommandTypeDraw && d.inheritPipelineState && d.inheritBuffers &&
++    constexpr NSUInteger supported = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
++    return !(d.commandTypes & ~supported) && d.inheritPipelineState && d.inheritBuffers &&
+            d.inheritDepthStencilState && d.inheritDepthBias && d.inheritDepthClipMode && d.inheritCullMode &&
+            d.inheritFrontFacingWinding && d.inheritTriangleFillMode && list->_count <= x1e_icb::capacity;
+ }
+@@ -280,16 +308,17 @@
+     @synchronized(list) {
+         if (list->_gpu)
+             return list->_gpu;
+-        auto storage = nm_v2_as_buffer([list->_device newBufferWithLength:header + list->_count * x1e_icb::stride
++        auto storage = nm_v2_as_buffer([list->_device newBufferWithLength:header + list->_count * stride(list)
+                                                                   options:MTLResourceStorageModeShared]);
+         if (!storage || !storage.contents)
+             return nil;
+         auto base = (uint32_t *)storage.contents;
+         memset(base, 0, storage.length);
+-        *base = uint32_t(list->_count);
++        base[0] = uint32_t(list->_count);
++        base[1] = uint32_t(stride(list));
+         for (auto &[i, slot] : list->_slots) {
+             slot->_gpu = storage;
+-            slot->_offset = header + i * x1e_icb::stride;
++            slot->_offset = header + i * stride(list);
+             [slot _publish];
+         }
+         list->_gpu = storage;
+@@ -333,7 +362,8 @@
+             s = [NMV2IndirectSlot new];
+             s->_gpu = list->_gpu;
+             s->_barriers = list->_barriers;
+-            s->_offset = header + x1e_icb::stride * i;
++            s->_offset = header + stride(list) * i;
++            s->_indexed = indexed(list);
+         }
+         return s;
+     }
+@@ -367,7 +397,15 @@
+     for (NMV2IndirectEdit *change in cb->_indirectEdits) {
+         auto list = change->_destination;
+         @synchronized(list) {
+-            [list resetWithRange:change->_range];
++            // A GPU blit updates the actual packets. Only copy host
++            // references here, never clear packets still in flight.
++            if (list->_gpu) {
++                for (auto it = list->_slots.lower_bound(change->_range.location);
++                     it != list->_slots.end() && it->first < NSMaxRange(change->_range); ++it)
++                    it->second->_r = Record{};
++            } else {
++                [list resetWithRange:change->_range];
++            }
+             for (auto &[i, r] : change->_records)
+                 slot(list, change->_range.location + i)->_r = std::move(r);
+         }
+@@ -458,7 +496,7 @@
+         return;
+     @synchronized(self) {
+         if (_gpu && range.length) {
+-            auto span = nm_icb::bytes(range);
++            auto span = nm_icb::bytes(self, range);
+             memset((uint8_t *)_gpu.contents + span.location, 0, span.length);
+         }
+         for (auto i = _slots.lower_bound(range.location); i != _slots.end() && i->first < NSMaxRange(range); ++i)
+@@ -475,14 +513,18 @@
+ namespace nm_icb {
+ // Each active host slot has one 32-byte packet. Its first word is either
+ // a compute predicate or the count of a Metal indirect draw.
+-static id<MTLComputePipelineState> rangePipeline(id<MTLDevice> dev, bool recorded) {
++enum class RangeMode { Host, Draw, Indexed };
++static id<MTLComputePipelineState> rangePipeline(id<MTLDevice> dev, RangeMode mode) {
+     auto st = nm_v2_state(dev);
+-    NSString *key = recorded ? @"nm-icb-mask" : @"nm-icb-range";
++    NSString *function = mode == RangeMode::Indexed ? @"nmIndexICB"
++                         : mode == RangeMode::Draw  ? @"nmMaskICB"
++                                                    : @"nmSelectICB";
++    NSString *key = [@"nm-icb-" stringByAppendingString:function];
+     NMV2_LOCK(st) {
+         if (id<MTLComputePipelineState> p = st->_pipelineCache[key])
+             return p;
+     }
+-    static_assert(primitives == 5); // nmMaskICB divisor
++    static_assert(primitives == 5); // nmMaskICB divisor and nmIndexICB topology count
+     auto source = @R"MSL(
+ #include <metal_stdlib>
+ using namespace metal;
+@@ -499,10 +541,42 @@
+     uint slot = i / 5;
+     out[i] = slot >= range[0] && slot - range[0] < range[1] ? in[i] : uint4(0);
+ }
++// For each slot pick one (buffer, index size, topology) packet. Zero counts
++// disable all others. Never put a shader-provided pointer into a PM4 packet.
++kernel void nmIndexICB(device const uint *range [[buffer(0)]],device uint4 *out [[buffer(1)]],
++                       constant uint4 &params [[buffer(2)]],device const uint4 *in [[buffer(3)]],
++                       device const ulong2 *buffers [[buffer(4)]],uint i [[thread_position_in_grid]]) {
++    if(i>=params.y)return;
++    uint slot=params.x+i;
++    uint choices=params.z+params.w*10;
++    uint base=i*choices;
++    if(slot>=range[0] && slot-range[0]<range[1]) {
++        uint4 a=in[2*slot],meta=in[2*slot+1];
++        if(a.x && a.y && meta.x<5) {
++            if(!meta.y && params.z) {
++                out[2*(base+meta.x)]=a;
++            } else if(meta.y==2 || meta.y==4) {
++                ulong addr=as_type<ulong>(meta.zw);
++                for(uint j=0;j<params.w;++j) {
++                    ulong2 b=buffers[j];
++                    ulong off=addr-b.x;
++                    if(addr<b.x || off>=b.y || (off&(meta.y-1)))continue;
++                    ulong first=meta.y==2?off>>1:off>>2;
++                    ulong available=meta.y==2?(b.y-off)>>1:(b.y-off)>>2;
++                    if(first>0xfffffffful || a.x>available)continue;
++                    uint k=base+params.z+j*10+(meta.y==2?0:5)+meta.x;
++                    out[2*k]=uint4(a.xy,uint(first),a.z);
++                    out[2*k+1]=uint4(a.w,0,0,0);
++                    break;
++                }
++            }
++        }
++    }
++}
+ )MSL";
+     NSError *err = nil;
+     auto lib = [dev newLibraryWithSource:source options:nil error:&err];
+-    auto fn = [lib newFunctionWithName:recorded ? @"nmMaskICB" : @"nmSelectICB"];
++    auto fn = [lib newFunctionWithName:function];
+     auto p = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+     if (p) {
+         NMV2_LOCK(st) { st->_pipelineCache[key] = p; }
+@@ -520,7 +594,7 @@
+                                           &mark) != NM_V2_OK ||
+                    !mark))
+         return nil;
+-    auto pso = rangePipeline(cb->_device, recorded != nil);
++    auto pso = rangePipeline(cb->_device, recorded ? RangeMode::Draw : RangeMode::Host);
+     const NSUInteger length = recorded ? recorded.length - header : records.size() * 32;
+     auto out = nm_v2_as_buffer([cb->_device newBufferWithLength:length options:MTLResourceStorageModeShared]);
+     if (!pso || !out)
+@@ -655,6 +729,120 @@
+     [parent _resetComputeBatchStateOnSplit];
+ }
+
++// Adreno fixes the index BO, element size and topology at encoding time.
++// Only consider buffers the app declared for vertex access, plus the index
++// references of host commands that were published to the same GPU list.
++static void executeIndexed(NMV2RenderCommandEncoder *e, NMV2IndirectList *list, NSRange range, id<MTLBuffer> ranges,
++                           NSUInteger rangeOffset) {
++    auto cb = e->_cmdBuf;
++    auto src = nm_v2_as_buffer(ranges);
++    if (ranges && (!src || src.device != cb->_device || rangeOffset % 4 || rangeOffset > src.length ||
++                   src.length - rangeOffset < 8))
++        return fail(cb, @"invalid GPU index range");
++    struct Span {
++        uint64_t address, length;
++    };
++    std::vector<Span> spans;
++    std::vector<NMV2Buffer *> inputs;
++    auto add = [&](NMV2Buffer *b) {
++        if (!b || b.device != cb->_device || !b->_res.gpu_va || b->_length < 2)
++            return;
++        for (auto &prev : inputs)
++            if (prev == b)
++                return;
++        inputs.push_back(b);
++        spans.push_back({b->_res.gpu_va, b->_length});
++    };
++    for (id r : e->_icbInputs) {
++        if (NMV2Buffer *b = nm_v2_as_buffer(r)) {
++            add(b);
++        } else {
++            NMV2Heap *heap = r;
++            NSArray<NMV2Buffer *> *buffers = nil;
++            @synchronized(heap) {
++                buffers = heap->_indexBuffers.allObjects;
++            }
++            for (NMV2Buffer *b in buffers)
++                if (!b->_aliasable)
++                    add(b);
++        }
++    }
++    for (auto &[i, r] : snapshot(cb, list, range))
++        if (r.type == MTLIndirectCommandTypeDrawIndexed)
++            add(nm_v2_as_buffer(r.indices));
++
++    const uint32_t direct = (list->_descriptor.commandTypes & MTLIndirectCommandTypeDraw) ? primitives : 0;
++    const NSUInteger choices = direct + inputs.size() * 2 * primitives;
++    constexpr NSUInteger size = x1e_icb::indexedStride;
++    static_assert(size >= sizeof(MTLDrawIndexedPrimitivesIndirectArguments));
++    // A reset indexed-only list can legally have no resident index buffers.
++    if (!choices)
++        return;
++    if (range.length > UINT32_MAX / size / choices)
++        return fail(cb, @"indexed ICB expansion exceeds addressable range");
++    size_t mark = 0;
++    if (nm_v2_batch_patch_mark(cb->_batch, list->_gpu->_res.token_id, src ? src->_res.token_id : 0, &mark) !=
++            NM_V2_OK ||
++        !mark)
++        return fail(cb, @"indexed ICB changed during the render pass");
++    auto pso = rangePipeline(cb->_device, RangeMode::Indexed);
++    auto out = nm_v2_as_buffer(
++        [cb->_device newBufferWithLength:range.length * choices * size options:MTLResourceStorageModeShared]);
++    uint32_t cfg[] = {uint32_t(range.location), uint32_t(range.length), direct, uint32_t(inputs.size())};
++    if (spans.empty())
++        spans.push_back({});
++    auto table = [cb->_device newBufferWithBytes:spans.data()
++                                          length:spans.size() * sizeof(Span)
++                                         options:MTLResourceStorageModeShared];
++    if (!pso || !out.contents || !table)
++        return fail(cb, @"cannot allocate indexed ICB expansion");
++    memset(out.contents, 0, out.length);
++    auto cs = [NMV2ComputeCommandEncoder new];
++    cs->_cmdBuf = cb;
++    cs->_patchPrepass = YES;
++    cs->_dispatchType = MTLDispatchTypeSerial;
++    cs->_csBindlessDirty = YES;
++    [cs setComputePipelineState:pso];
++    if (src)
++        [cs setBuffer:src offset:rangeOffset atIndex:0];
++    else
++        [cs setBytes:cfg length:8 atIndex:0];
++    [cs setBuffer:out offset:0 atIndex:1];
++    [cs setBytes:cfg length:sizeof(cfg) atIndex:2];
++    [cs setBuffer:list->_gpu offset:header atIndex:3];
++    [cs setBuffer:table offset:0 atIndex:4];
++    [cs dispatchThreadgroups:MTLSizeMake((range.length + 31) / 32, 1, 1)
++        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++    [cs endEncoding];
++    if (nm_v2_batch_finish_patch(cb->_batch, mark) != NM_V2_OK)
++        return fail(cb, @"indexed ICB prepass failed");
++
++    const bool barriers = list->_barriers->load(std::memory_order_relaxed);
++    NSUInteger offset = 0;
++    for (NSUInteger i = 0; i < range.length; ++i) {
++        for (NSUInteger j = 0; j < direct; ++j, offset += size)
++            [e drawPrimitives:MTLPrimitiveType(j) indirectBuffer:out indirectBufferOffset:offset];
++        for (auto &b : inputs) {
++            for (auto type : {MTLIndexTypeUInt16, MTLIndexTypeUInt32}) {
++                for (NSUInteger j = 0; j < primitives; ++j, offset += size) {
++                    if (type == MTLIndexTypeUInt32 && b->_length < 4)
++                        continue;
++                    [e drawIndexedPrimitives:MTLPrimitiveType(j)
++                                   indexType:type
++                                 indexBuffer:b
++                           indexBufferOffset:0
++                              indirectBuffer:out
++                        indirectBufferOffset:offset];
++                }
++            }
++        }
++        if (barriers)
++            [e memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
++                          afterStages:MTLRenderStageVertex | MTLRenderStageFragment
++                         beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
++    }
++}
++
+ // A render pass cannot be split for replay. Save the parent bindings and
+ // fixed-function state while keeping pass-global resource and hazard tracking.
+ static void execute(NMV2RenderCommandEncoder *e, id<MTLIndirectCommandBuffer> object, NSRange range,
+@@ -672,6 +860,8 @@
+             return;
+         if (!e->_pipeline)
+             return fail(cb, @"missing inherited GPU command pipeline");
++        if (indexed(list))
++            return executeIndexed(e, list, range, ranges, rangeOffset);
+         auto packets = ranges ? selectRange(cb, {}, ranges, rangeOffset, true, list->_gpu) : list->_gpu;
+         if (!packets)
+             return fail(cb, @"invalid GPU draw list range");

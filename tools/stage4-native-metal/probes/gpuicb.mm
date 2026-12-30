@@ -24,6 +24,13 @@ kernel void shapes(constant List &out [[buffer(0)]],constant uint2 &params [[buf
     if (i==1) cmd.reset();
     else cmd.draw_primitives(primitive_type(params.x),1,params.y,1,i);
 }
+kernel void mixed(constant List &out [[buffer(0)]], constant uint2 &params [[buffer(1)]],
+                  device ushort *indices [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    render_command cmd(out.list,i);
+    if (i==1) cmd.reset();
+    else if(!i)cmd.draw_primitives(primitive_type(params.x),1,params.y,1,i);
+    else cmd.draw_indexed_primitives(primitive_type(params.x),params.y,indices+2,1,-1,i);
+}
 struct Result { float4 pos [[position]]; float size [[point_size]]; float4 color; };
 vertex Result points(uint i [[vertex_id]],uint slot [[instance_id]]) {
     const float2 xy[]={float2(0),float2(-0.72,-0.6),float2(0.3,-0.4),float2(-0.55,0.4),float2(0.28,0.62)};
@@ -38,7 +45,8 @@ static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> build, shapeBuild;
 static id<MTLRenderPipelineState> draw, shapeDraw;
-static id<MTLFunction> fn, shapeFn;
+static id<MTLFunction> fn, shapeFn, mixedFn;
+static id<MTLComputePipelineState> mixedBuild;
 static bool setup() {
     dev = MTLCreateSystemDefaultDevice();
     queue = [dev newCommandQueue];
@@ -82,6 +90,12 @@ static bool setup() {
     draw = [dev newRenderPipelineStateWithDescriptor:d error:&error];
     if (!draw)
         NSLog(@"draw %@", error);
+    mixedFn = [lib newFunctionWithName:@"mixed"];
+    mixedBuild = [dev newComputePipelineStateWithFunction:mixedFn error:&error];
+    if (!mixedBuild) {
+        NSLog(@"mixed %@", error);
+        return false;
+    }
     shapeFn = [lib newFunctionWithName:@"shapes"];
     shapeBuild = [dev newComputePipelineStateWithFunction:shapeFn error:&error];
     if (!shapeBuild) {
@@ -186,9 +200,13 @@ static bool test(bool copy, bool gpuRange, bool privateStorage) {
 }
 // Compare actual rasterization with direct draws on the same GPU. The
 // overlap also checks order. Slot 1 starts with a command the GPU must clear.
-static bool shapes(unsigned primitive, bool manual) {
+static bool shapes(unsigned primitive, bool manual, bool mixed) {
     auto d = [MTLIndirectCommandBufferDescriptor new];
     d.commandTypes = MTLIndirectCommandTypeDraw;
+    if (mixed)
+        d.commandTypes |= MTLIndirectCommandTypeDrawIndexed;
+    uint16_t values[] = {0, 0, 2, 3, 4, 5};
+    auto indices = [dev newBufferWithBytes:values length:sizeof(values) options:MTLResourceStorageModeShared];
     d.inheritBuffers = YES;
     d.inheritPipelineState = YES;
     auto list = [dev newIndirectCommandBufferWithDescriptor:d
@@ -201,7 +219,7 @@ static bool shapes(unsigned primitive, bool manual) {
             vertexCount:params[1]
           instanceCount:1
            baseInstance:1];
-    auto enc = [shapeFn newArgumentEncoderWithBufferIndex:0];
+    auto enc = [(mixed ? mixedFn : shapeFn) newArgumentEncoderWithBufferIndex:0];
     if (!list || !cmd || !enc || enc.encodedLength < 8)
         return false;
     auto arg = [dev newBufferWithLength:enc.encodedLength options:MTLResourceStorageModeShared];
@@ -217,7 +235,9 @@ static bool shapes(unsigned primitive, bool manual) {
     }
     auto cb = [queue commandBuffer];
     auto cs = [cb computeCommandEncoder];
-    [cs setComputePipelineState:shapeBuild];
+    [cs setComputePipelineState:mixed ? mixedBuild : shapeBuild];
+    if (mixed)
+        [cs setBuffer:indices offset:0 atIndex:2];
     [cs setBuffer:arg offset:0 atIndex:0];
     [cs setBytes:params length:sizeof(params) atIndex:1];
     [cs useResource:list usage:MTLResourceUsageWrite];
@@ -240,6 +260,8 @@ static bool shapes(unsigned primitive, bool manual) {
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         auto e = [cb renderCommandEncoderWithDescriptor:rp];
         [e setRenderPipelineState:shapeDraw];
+        if (j && mixed)
+            [e useResource:indices usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
         if (j)
             [e executeCommandsInBuffer:list withRange:NSMakeRange(0, 3)];
         else
@@ -281,13 +303,13 @@ int main() {
                 fflush(stdout);
                 fail += !ok;
             }
-        for (unsigned i = 0; i < 10; i++)
+        for (unsigned i = 0; i < 20; i++)
             @autoreleasepool {
-                bool ok = shapes(i % 5, i / 5);
+                bool ok = shapes(i % 5, (i / 5) % 2, i >= 10);
                 printf("shape %u %s\n", i, ok ? "ok" : "FAIL");
                 fail += !ok;
             }
-        printf("Passed %u failed %u\n", 18 - fail, fail);
+        printf("Passed %u failed %u\n", 28 - fail, fail);
         return fail != 0;
     }
 }

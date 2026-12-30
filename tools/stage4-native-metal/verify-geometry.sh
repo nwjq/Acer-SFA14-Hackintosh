@@ -16,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input strides tessellation icb copybuf gpuicb visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores mip_writes_threadgroup
+probes=(geometry stage_input strides tessellation icb copybuf gpuicb gpu_indexed visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores mip_writes_threadgroup
         argument_buffers shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
@@ -111,7 +111,8 @@ fi
 run tessellation 93 "$1" tessellation.bin
 run icb 68
 run copybuf 84
-run gpuicb 18
+run gpuicb 28
+run gpu_indexed 32
 run visible_functions 46
 run dynamic_libraries 28
 # The archive reader must run in a fresh process. In the extra Adreno pass,
