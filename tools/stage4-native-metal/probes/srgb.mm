@@ -243,6 +243,13 @@ static void validateFormats() {
                        a.height == 1);
             continue;
         }
+        if (i >= 40 && i <= 44) {
+            char name[40];
+            snprintf(name, sizeof name, "packed metadata %u", i);
+            report(name, 0, a.flags == 0x3019d && a.bytes == 2 && a.kind == 2 &&
+                            (a.components & 255) == (i == 40 ? 3 : 4));
+            continue;
+        }
         Info b = query(baseline, fmt);
         if (a.flags != b.flags || a.bytes != b.bytes || a.kind != b.kind || a.components != b.components ||
             a.width != b.width || a.height != b.height) {

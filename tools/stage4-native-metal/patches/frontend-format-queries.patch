@@ -1,13 +1,13 @@
 diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
 --- a/NativeAdrenoMetalV2.mm
 +++ b/NativeAdrenoMetalV2.mm
-@@ -33396,6 +33396,85 @@
+@@ -33396,6 +33396,92 @@
      unsigned char update;
  };
 
 +// Metal gates some format descriptions on Apple1. Without a description
 +// texture loaders quietly select linear views for sRGB masks, or reject
-+// ETC2/EAC assets. Limit the compatibility answer to these queries. Never
++// packed images or ETC2/EAC assets. Limit the compatibility answer to these queries. Never
 +// report Apple1 to applications or change unrelated formats (e.g. video).
 +//
 +// macOS 27 uses separate supportsFamily: call sites for each format group.
@@ -16,7 +16,9 @@ diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
 +struct Sites {
 +    // Two 13-site sRGB groups, eight 3-site ETC2/EAC groups. Signed and
 +    // unsigned EAC R share a group, as do signed and unsigned EAC RG.
-+    uintptr_t addresses[2*13+8*3]{};
++    // Packed 16-bit formats use three 12-site groups: 565, the shared
++    // A1BGR5/ABGR4/BGRA4 group, and BGR5A1.
++    uintptr_t addresses[2*13+8*3+3*12]{};
 +    unsigned count = 0;
 +    bool contains(uintptr_t address) const {
 +        return std::binary_search(addresses, addresses + count, address);
@@ -76,6 +78,11 @@ diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
 +                collect(MTLPixelFormatETC2_RGB8, 8, 3) && collect(MTLPixelFormatETC2_RGB8_sRGB, 8, 3) &&
 +                collect(MTLPixelFormatETC2_RGB8A1, 8, 3) && collect(MTLPixelFormatETC2_RGB8A1_sRGB, 8, 3))
 +                valid = probe->sites;
++            probe->sites = valid;
++            probe->invalid = false;
++            if (collect(MTLPixelFormatB5G6R5Unorm, 2, 12) && collect(MTLPixelFormatA1BGR5Unorm, 2, 12) &&
++                collect(MTLPixelFormatBGR5A1Unorm, 2, 12))
++                valid = probe->sites;
 +        } @catch (NSException *) {
 +            return valid;
 +        }
@@ -87,7 +94,7 @@ diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
  @interface NMV2TargetDeviceArchitecture : NSObject
  @end
  @implementation NMV2TargetDeviceArchitecture
-@@ -34040,6 +34119,8 @@
+@@ -34040,6 +34126,8 @@
              [[fallthrough]];
          }
          default: {

@@ -116,6 +116,11 @@ if ! cat "${fixes[@]}" "$hdr" "$etc" | git -C src apply --check -R --whitespace=
   fi
 fi
 
+packed="$WORK/patches/NativeMetal-x1e-bgra4.patch"
+if ! git -C src apply --check -R --whitespace=nowarn "$packed" 2>/dev/null; then
+  git -C src apply --whitespace=nowarn "$packed"
+fi
+
 # Later geometry changes touch earlier hunks. Find the last fully applied
 # layer before advancing a previous build, and let git check each new patch.
 geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics mip-stores pull-interpolation)

@@ -1,0 +1,184 @@
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -129,6 +129,10 @@
+         case NM_FMT_ABGR4_UNORM:
+             hw_fmt = FMT6_4_4_4_4_UNORM;
+             swap = XYZW;
++            return true;
++        case NM_FMT_BGRA4_UNORM:
++            hw_fmt = FMT6_4_4_4_4_UNORM;
++            swap = WXYZ;
+             return true;
+         case NM_FMT_BGR5A1_UNORM:
+             hw_fmt = FMT6_5_5_5_1_UNORM;
+@@ -393,6 +397,7 @@
+         case NM_FMT_B5G6R5_UNORM:
+         case NM_FMT_A1BGR5_UNORM:
+         case NM_FMT_ABGR4_UNORM:
++        case NM_FMT_BGRA4_UNORM:
+         case NM_FMT_BGR5A1_UNORM:
+         case NM_FMT_DEPTH16_UNORM:         return 2u;
+         case NM_FMT_R32_UINT:
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -343,6 +343,9 @@
+             return FMT6_5_5_5_1_UNORM;
+         case NM_FMT_ABGR4_UNORM:
+             swap_out = XYZW;
++            return FMT6_4_4_4_4_UNORM;
++        case NM_FMT_BGRA4_UNORM:
++            swap_out = WXYZ;
+             return FMT6_4_4_4_4_UNORM;
+         case NM_FMT_BGR5A1_UNORM:
+             swap_out = WXYZ;
+@@ -509,6 +512,7 @@
+         case NM_FMT_B5G6R5_UNORM:
+         case NM_FMT_A1BGR5_UNORM:
+         case NM_FMT_ABGR4_UNORM:
++        case NM_FMT_BGRA4_UNORM:
+         case NM_FMT_BGR5A1_UNORM:
+         case NM_FMT_GBGR422:
+         case NM_FMT_BGRG422:
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -44,6 +44,7 @@
+         case NM_FMT_B5G6R5_UNORM:
+         case NM_FMT_A1BGR5_UNORM:
+         case NM_FMT_ABGR4_UNORM:
++        case NM_FMT_BGRA4_UNORM:
+         case NM_FMT_BGR5A1_UNORM:
+         case NM_FMT_DEPTH16_UNORM:          return 2u;
+         case NM_FMT_R32_UINT:
+@@ -146,6 +147,7 @@
+         case NM_FMT_B5G6R5_UNORM:      swap = WXYZ; return FMT6_5_6_5_UNORM;
+         case NM_FMT_A1BGR5_UNORM:      swap = XYZW; return FMT6_5_5_5_1_UNORM;
+         case NM_FMT_ABGR4_UNORM:       swap = XYZW; return FMT6_4_4_4_4_UNORM;
++        case NM_FMT_BGRA4_UNORM:       swap = WXYZ; return FMT6_4_4_4_4_UNORM;
+         case NM_FMT_BGR5A1_UNORM:      swap = WXYZ; return FMT6_5_5_5_1_UNORM;
+         case NM_FMT_R32_UINT:          return FMT6_32_UINT;
+         case NM_FMT_R32_SINT:          return FMT6_32_SINT;
+@@ -445,6 +447,7 @@
+                         (un_unorm(c[2], 5u) << 10u) | (un_unorm(c[3], 1u) << 15u);
+             break;
+         case NM_FMT_ABGR4_UNORM:
++        case NM_FMT_BGRA4_UNORM:
+             out_dw[0] = un_unorm(c[0], 4u) | (un_unorm(c[1], 4u) << 4u) |
+                         (un_unorm(c[2], 4u) << 8u) | (un_unorm(c[3], 4u) << 12u);
+             break;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -270,6 +270,9 @@
+             return FMT6_5_5_5_1_UNORM;
+         case NM_FMT_ABGR4_UNORM:
+             swap_out = XYZW;
++            return FMT6_4_4_4_4_UNORM;
++        case NM_FMT_BGRA4_UNORM:
++            swap_out = WXYZ;
+             return FMT6_4_4_4_4_UNORM;
+         case NM_FMT_BGR5A1_UNORM:
+             swap_out = WXYZ;
+@@ -588,6 +591,7 @@
+         case NM_FMT_B5G6R5_UNORM:
+         case NM_FMT_A1BGR5_UNORM:
+         case NM_FMT_ABGR4_UNORM:
++        case NM_FMT_BGRA4_UNORM:
+         case NM_FMT_BGR5A1_UNORM:      return 2u;
+         case NM_FMT_R32_UINT:
+         case NM_FMT_R32_SINT:
+diff --git a/cpp/pm4-a740/src/ubwc_a740.cpp b/cpp/pm4-a740/src/ubwc_a740.cpp
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -95,6 +95,7 @@
+         case NM_FMT_B5G6R5_UNORM:
+         case NM_FMT_A1BGR5_UNORM:
+         case NM_FMT_ABGR4_UNORM:
++        case NM_FMT_BGRA4_UNORM:
+         case NM_FMT_BGR5A1_UNORM:
+         case NM_FMT_DEPTH16_UNORM:          return 2u;
+         case NM_FMT_R32_UINT:
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -316,6 +316,7 @@
+         || pixel_format == PixelFormat::A1Bgr5Unorm as u16
+         || pixel_format == PixelFormat::Abgr4Unorm as u16
+         || pixel_format == PixelFormat::Bgr5A1Unorm as u16
++        || pixel_format == PixelFormat::Bgra4Unorm as u16
+         || pixel_format == PixelFormat::Depth16Unorm as u16
+     {
+         2
+@@ -1218,6 +1219,7 @@
+         || pixel_format == PixelFormat::A1Bgr5Unorm as u16
+         || pixel_format == PixelFormat::Abgr4Unorm as u16
+         || pixel_format == PixelFormat::Bgr5A1Unorm as u16
++        || pixel_format == PixelFormat::Bgra4Unorm as u16
+         || pixel_format == PixelFormat::Depth16Unorm as u16
+     {
+         2
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -395,6 +395,7 @@
+             PixelFormat::A1Bgr5Unorm,
+             PixelFormat::Abgr4Unorm,
+             PixelFormat::Bgr5A1Unorm,
++            PixelFormat::Bgra4Unorm,
+         ] {
+             let code = fmt as u16;
+             assert_eq!(bytes_per_pixel(code), 2, "{fmt:?}");
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -9103,6 +9103,7 @@
+         41 => PixelFormat::A1Bgr5Unorm as u16,          // MTLPixelFormatA1BGR5Unorm
+         42 => PixelFormat::Abgr4Unorm as u16,           // MTLPixelFormatABGR4Unorm
+         43 => PixelFormat::Bgr5A1Unorm as u16,          // MTLPixelFormatBGR5A1Unorm
++        44 => PixelFormat::Bgra4Unorm as u16,           // MTLPixelFormatBGRA4Unorm (macOS 27)
+         53 => PixelFormat::R32Uint as u16,              // MTLPixelFormatR32Uint
+         54 => PixelFormat::R32Sint as u16,              // MTLPixelFormatR32Sint
+         55 => PixelFormat::R32Float as u16,             // MTLPixelFormatR32Float
+@@ -10477,6 +10478,7 @@
+             (41, PixelFormat::A1Bgr5Unorm),
+             (42, PixelFormat::Abgr4Unorm),
+             (43, PixelFormat::Bgr5A1Unorm),
++            (44, PixelFormat::Bgra4Unorm),
+         ];
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -100,6 +100,7 @@
+     NM_FMT_A1BGR5_UNORM           = 41,
+     NM_FMT_ABGR4_UNORM            = 42,
+     NM_FMT_BGR5A1_UNORM           = 43,
++    NM_FMT_BGRA4_UNORM            = 44,
+     NM_FMT_R32_UINT               = 53,
+     NM_FMT_R32_SINT               = 54,
+     NM_FMT_R32_FLOAT              = 55,
+diff --git a/schema/resource_contract.schema b/schema/resource_contract.schema
+--- a/schema/resource_contract.schema
++++ b/schema/resource_contract.schema
+@@ -109,6 +109,7 @@
+         "A1BGR5_UNORM": 41,
+         "ABGR4_UNORM": 42,
+         "BGR5A1_UNORM": 43,
++        "BGRA4_UNORM": 44,
+         "R32_UINT": 53,
+         "R32_SINT": 54,
+         "R32_FLOAT": 55,
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -114,6 +114,7 @@
+     A1Bgr5Unorm = 41,
+     Abgr4Unorm = 42,
+     Bgr5A1Unorm = 43,
++    Bgra4Unorm = 44,
+     R32Uint = 53,
+     R32Sint = 54,
+     R32Float = 55,
