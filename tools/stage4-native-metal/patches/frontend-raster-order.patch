@@ -1,0 +1,29 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -16711,6 +16711,7 @@
+         if (r.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) fn->_shaderFlags |= 1u << 4;
+         if (r.flags & NM_AIR_REFL_CS_WGS_IDIV) fn->_shaderFlags |= 1u << 5;
+         if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 6;
++        if (r.flags & NM_AIR_REFL_RASTER_ORDER) fn->_shaderFlags |= NM_FS_FLAG_RASTER_ORDER;
+         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
+         if ((r.fs_mrt_half_mask & 1u) ||
+             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
+@@ -34407,7 +34408,7 @@
+ - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+ // Tier 1 uses the CPU encoder. Higher tiers require additional resource types.
+ - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+-- (BOOL)areRasterOrderGroupsSupported { return NO; }
++- (BOOL)areRasterOrderGroupsSupported { return YES; }
+ - (BOOL)areBarycentricCoordsSupported { return YES; }
+ - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+ - (BOOL)supportsPullModelInterpolation { return YES; }
+@@ -34548,7 +34549,7 @@
+ - (BOOL)supportsSparseTextures { return NO; }
+ - (BOOL)supportsSparseHeaps { return NO; }
+ - (BOOL)supportsPlacementSparse { return NO; }
+-- (BOOL)supportsRasterOrderGroups { return NO; }
++- (BOOL)supportsRasterOrderGroups { return YES; }
+ - (BOOL)areProgrammableSamplePositionsSupported { return nm_v2_effective_sample_count(2) == 2; }
+ - (BOOL)supportsVariableRateRasterization { return NO; }
+ - (BOOL)areWritableHeapsEnabled { return NO; }

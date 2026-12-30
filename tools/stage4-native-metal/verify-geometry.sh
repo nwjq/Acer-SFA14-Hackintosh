@@ -16,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input strides tessellation icb copybuf gpuicb visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch mip_stores mip_writes_threadgroup
+probes=(geometry stage_input strides tessellation icb copybuf gpuicb visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores mip_writes_threadgroup
         argument_buffers shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
@@ -46,7 +46,7 @@ run() {
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
-        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
+        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|RasterOrderGroups|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
         count=$(grep -c '^PASS ' geometry.log || true)
         printf 'geometry passes = %s\n' "$count"
     else
@@ -96,7 +96,7 @@ if [ "$1" = write ]; then
 else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
                       supportsShaderBarycentricCoordinates supportsPullModelInterpolation supportsDepthBoundsTesting supportsArgumentBuffers \
-                      supportsFunctionPointers supportsFunctionPointersFromRender supportsDynamicLibraries supportsRenderDynamicLibraries supportsBinaryArchives \
+                      supportsFunctionPointers supportsFunctionPointersFromRender supportsDynamicLibraries supportsRenderDynamicLibraries supportsBinaryArchives supportsRasterOrderGroups \
                       supportsMSAADepthResolve supportsMSAADepthResolveFilter \
                       supportsMSAAStencilResolve supportsMSAAStencilResolveFilter; do
         grep -qx "$capability=1" geometry.log || { echo "Missing $capability" >&2; exit 1; }
@@ -134,6 +134,11 @@ run msaa_arrays 56
 run sample_positions 4
 run no_targets 28
 run framebuffer_fetch 72
+if [ "$1" = check ]; then
+    run raster_order 51 --extra
+else
+    run raster_order 45
+fi
 run multisample 198 --array-split
 if [ "$1" = check ]; then
     run multisample 70 --array-combined

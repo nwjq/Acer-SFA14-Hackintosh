@@ -1,0 +1,127 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -89,6 +89,7 @@
+     NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 23, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
+     NM_AIR_REFL_CS_WGS_IDIV          = 1u << 24, /* Compute divides by workgroup_size */
+     NM_AIR_REFL_CS_WGS_LOOP          = 1u << 25, /* Compute loop step/bound depends on workgroup_size */
++    NM_AIR_REFL_RASTER_ORDER         = 1u << 26, /* Fragment raster_order_group */
+ };
+
+ typedef enum NmAirBindingKind {
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -265,6 +265,7 @@
+ };
+
+ struct AirArgMeta {
++    bool raster_order_group = false;
+     uint32_t arg_index = 0;
+     AirArgKind kind = AirArgKind::Unknown;
+     uint32_t location_index = 0;
+@@ -315,6 +316,7 @@
+ };
+
+ struct AirOutputMeta {
++    bool raster_order_group = false;
+     uint32_t struct_elem_index = 0;
+     AirOutputKind kind = AirOutputKind::Unknown;
+     uint32_t rt_index = 0;       // render_target color index
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -279,6 +279,9 @@
+             arg.kind = AirArgKind::ViewportIndex;
+         } else if (key == "air.primitive_id") {
+             arg.kind = AirArgKind::PrimitiveId;
++        } else if (key == "air.raster_order_group") {
++            arg.raster_order_group = true;
++            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) ++i;
+         } else if (key == "air.render_target") {
+             arg.kind = AirArgKind::RenderTargetInput;
+             uint32_t gvid = UINT32_MAX;
+@@ -411,6 +414,9 @@
+                 out.stage_io_tag = tag;
+                 ++i;
+             }
++        } else if (key == "air.raster_order_group") {
++            out.raster_order_group = true;
++            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) ++i;
+         } else if (key == "air.render_target") {
+             out.kind = AirOutputKind::RenderTarget;
+             uint32_t gvid = UINT32_MAX;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v69-x1e-visible-dispatch+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v70-x1e-raster-order+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -4130,6 +4130,14 @@
+     refl.num_uavs = v->num_uavs;
+     refl.num_samp = (v->num_samp > 0) ? static_cast<uint32_t>(v->num_samp) : 0u;
+     refl.fb_fetch_mask = res.meta.fb_fetch_mask;
++    // A7xx orders whole fragments, conservatively serializing all requested
++    // groups together. A group number of zero is just as meaningful as one.
++    if (entry.stage == AirStage::Fragment) {
++        for (const auto &arg : entry.inputs)
++            if (arg.raster_order_group) refl.flags |= NM_AIR_REFL_RASTER_ORDER;
++        for (const auto &out : entry.outputs)
++            if (out.raster_order_group) refl.flags |= NM_AIR_REFL_RASTER_ORDER;
++    }
+
+     const bool has_kill = v->has_kill || res.meta.uses_discard;
+     if (v->info.max_half_reg >= 0 || nir_uses_fp16) refl.flags |= NM_AIR_REFL_USES_FP16;
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -363,6 +363,10 @@
+     NmRenderPassAttachmentDesc colors[8];
+     NmRenderPassAttachmentDesc depth_stencil;
+ } NmRenderPassBeginPayload;
++
++/* fs_flags bits 8..15 hold the framebuffer fetch mask. Independent
++ * buffer and texture ordering must not allocate fetch descriptors. */
++#define NM_FS_FLAG_RASTER_ORDER (1u << 16)
+
+ typedef struct NmRenderPipelinePayload {
+     uint64_t vs_va;
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2798,6 +2798,13 @@
+                     }
+                     PlannedOp::BindRenderPipeline { pipeline } if scan_pid != 0 => {
+                         let pso = &arenas.render_pipelines[*pipeline as usize].pso;
++                        // NM_FS_FLAG_RASTER_ORDER. Reuse feedback ordering for GMEM
++                        // selection and SYSMEM modes without per-pipeline toggles.
++                        const FS_RASTER_ORDER: u32 = 1 << 16;
++                        if pso.fs_flags & FS_RASTER_ORDER != 0 {
++                            scan_self_fb = true;
++                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
++                        }
+                         if ((pso.fs_flags >> 8) & 0xFF) != 0 {
+                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_FB_FETCH_BARRIER);
+                         }
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1410,7 +1410,8 @@
+                     rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_LATE_Z));
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                rs = set_sysmem_fb_order(dst_writer, pstate, reads_fb);
++                const bool ordered = (rp_pl.fs_flags & NM_FS_FLAG_RASTER_ORDER) != 0u;
++                rs = set_sysmem_fb_order(dst_writer, pstate, reads_fb || ordered);
+                 if (rs != NM_EMIT_OK) return rs;
+                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
+                 // full path) dropped any earlier SB6_FS_TEX load, so reload it after this bind.
