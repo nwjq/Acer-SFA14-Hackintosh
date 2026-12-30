@@ -403,6 +403,8 @@ static void features() {
                      "supportsArgumentBuffersTier2",
                      "supportsIndirectTextures",
                      "supportsIndirectWritableTextures",
+                     "supportsBfloat16Buffers",
+                     "supportsSIMDGroupMatrix",
                      "supportsFunctionPointers",
                      "supportsFunctionPointersFromRender",
                      "supportsMeshShaders",

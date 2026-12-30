@@ -16,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input strides tessellation icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores mip_writes_threadgroup
+probes=(geometry stage_input strides tessellation icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes bf16_buffers simd_matrix mps_matrix visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores mip_writes_threadgroup
         argument_buffers mutable_arguments large_arguments shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
@@ -27,6 +27,8 @@ for probe in "${probes[@]}"; do
     flags=(-framework Foundation -framework Metal -framework IOSurface)
     if [ "$probe" = video420 ]; then
         flags+=(-framework CoreVideo)
+    elif [ "$probe" = mps_matrix ]; then
+        flags+=(-framework MetalPerformanceShaders)
     elif [ "$probe" = avatars ]; then
         flags+=(-framework AppKit -framework SceneKit -Wno-deprecated-declarations)
     fi
@@ -46,7 +48,7 @@ run() {
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
-        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers(Tier2)?|Indirect(Writable)?Textures|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|GFXIndirectCommandBuffers|CMPIndirectCommandBuffers|RasterOrderGroups|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
+        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers(Tier2)?|Indirect(Writable)?Textures|Bfloat16Buffers|SIMDGroupMatrix|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|GFXIndirectCommandBuffers|CMPIndirectCommandBuffers|RasterOrderGroups|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
         count=$(grep -c '^PASS ' geometry.log || true)
         printf 'geometry passes = %s\n' "$count"
     else
@@ -96,7 +98,7 @@ if [ "$1" = write ]; then
 else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
                       supportsShaderBarycentricCoordinates supportsPullModelInterpolation supportsDepthBoundsTesting supportsArgumentBuffers \
-                      supportsArgumentBuffersTier2 supportsIndirectTextures supportsIndirectWritableTextures \
+                      supportsArgumentBuffersTier2 supportsIndirectTextures supportsIndirectWritableTextures supportsBfloat16Buffers supportsSIMDGroupMatrix \
                       supportsFunctionPointers supportsFunctionPointersFromRender supportsDynamicLibraries supportsRenderDynamicLibraries supportsBinaryArchives supportsGFXIndirectCommandBuffers supportsCMPIndirectCommandBuffers supportsRasterOrderGroups \
                       supportsMSAADepthResolve supportsMSAADepthResolveFilter \
                       supportsMSAAStencilResolve supportsMSAAStencilResolveFilter; do
@@ -124,6 +126,9 @@ run gpu_patches 144
 run gpu_compute 48
 run gpu_kernels 48
 run group_sizes 32
+run bf16_buffers 20
+run simd_matrix 192
+run mps_matrix 24
 run visible_functions 46
 run dynamic_libraries 28
 # The archive reader must run in a fresh process. In the extra Adreno pass,
