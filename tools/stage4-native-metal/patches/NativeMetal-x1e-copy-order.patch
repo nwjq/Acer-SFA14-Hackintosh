@@ -1,0 +1,23 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5616,13 +5616,18 @@
+                         (ci + 1u < hdr.command_count) &&
+                         (commands[ci + 1u].opcode == NM_CMD_BLIT_COPY_BUFFER);
+                     if (!prev_is_cp_copy) {
+-                        st = writer.ensure_budget(4, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
++                        st = writer.ensure_budget(5, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                         if (st != NM_EMIT_OK) return st;
+                         st = attach_cmd_refs();
+                         if (st != NM_EMIT_OK) return st;
+                         st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                         if (st != NM_EMIT_OK) return st;
+                         st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++                        if (st != NM_EMIT_OK) return st;
++                        // WAIT_FOR_IDLE drains shader work, but the CP read queue can
++                        // already hold pre-dispatch data. Order the first CP_MEMCPY
++                        // after the completed writes, including dependent copy runs.
++                        st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+                         if (st != NM_EMIT_OK) return st;
+                     }
+                     // Adreno 7xx CP_MEMCPY (0x75): bulk hardware DMA copy in 6 dwords per up-to-256KiB chunk
