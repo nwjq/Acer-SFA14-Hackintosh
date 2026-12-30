@@ -12,6 +12,16 @@
 
 下文按日期和[验收编号](../../MILESTONES.md#逐项验收)保留实测依据。相同项目先看最近的记录。
 
+<a id="metal-patch-domains"></a>
+
+### 12 月 31 日，三角形与四边形曲面细分
+
+宏碁 26C62 已安装 NativeAdrenoMetalV2，二进制 SHA-256 为 `afb27e0e4e8b3dee0dae262eb75f2f0c331c85b7013e667328c88b80ab52832e`。保留上一版驱动，未重启。直接绘制支持独立的各边和内圈系数、整数、二次幂、分数奇偶分段、绕序、缩放、四种系数步进方式和面片索引。最高细分因子按两种曲面实测提高到 64。内部描述符不占用应用的 28～30 号缓冲区。
+
+- 按 [tessellation.mm](../../tools/stage4-native-metal/probes/tessellation.mm) 文件头编译。在 M1 Pro 上执行 `./tessellation write tess.bin`，传输参考文件后在宏碁执行 `./tessellation check tess.bin`。58/58 项通过，每张 64×64 RGBA8 图逐通道误差最多 1。只运行程序而不提供参考文件仅检查提交和覆盖范围。
+- 安装后重跑 [geometry.mm](../../tools/stage4-native-metal/probes/geometry.mm) 10/10，三张图与 M1 Pro 逐字节相同。三角形测试保留了会暴露接缝的采样位置。转动已量化的重心坐标曾漏掉 4 个像素，现从 Mesa 直接取各边对应的点。计算阶段输入 145/145。AvatarKit 离屏绘制 330×330 的猫和默认人物，分别得到 68,888 和 47,274 个非透明像素。
+- 仍通过顶点着色器展开 Mesa 拓扑。每个面片按管线上限预留顶点，因子低时会产生额外开销。这一版尚未实现控制点索引绘制或间接面片命令。
+
 <a id="metal-stage-input"></a>
 
 ### 12 月 31 日，计算着色器的阶段输入和间接区域

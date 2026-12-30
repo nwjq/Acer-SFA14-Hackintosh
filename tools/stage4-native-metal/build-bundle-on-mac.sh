@@ -55,7 +55,7 @@ python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
 cp "$WORK/"{X1EMetalPackCache,X1ENpuOffload,X1EFreeWakeup}.hpp "$OBJ/"
-for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync frontend-compiler-fixes frontend-runtime-fixes frontend-argument-buffers frontend-mip-writes frontend-threadgroup-memory frontend-compositor-pacing frontend-gl-depth-range frontend-resource-completion frontend-compute-order frontend-patch-draw frontend-stage-input; do
+for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync frontend-compiler-fixes frontend-runtime-fixes frontend-argument-buffers frontend-mip-writes frontend-threadgroup-memory frontend-compositor-pacing frontend-gl-depth-range frontend-resource-completion frontend-compute-order frontend-patch-draw frontend-stage-input frontend-patch-domains; do
   (cd "$OBJ" && git apply --check "$WORK/$layer.patch" && git apply "$WORK/$layer.patch")
 done
 PHOTOS_LDFLAGS=()
@@ -92,7 +92,7 @@ AIR_FLAGS=(
   -isystem "$MESA_BLD/src/freedreno/isa"
   -isystem "$MESA_BLD/src/util"
 )
-# Build the regular-domain topology generator from our pinned Mesa tree.
+# Build the patch topology generator from our pinned Mesa tree.
 xcrun clang++ "${AIR_FLAGS[@]}" -c "$MESA_SRC/src/gallium/auxiliary/tessellator/tessellator.cpp" -o "$OBJ/air_tessellator.o" &
 compile_pids+=("$!")
 for f in air_cache.cpp air_metadata.cpp air_to_nir.cpp air_to_nir_cabi.cpp bitcode_reader.cpp ir3_pipeline.cpp mtlb_parser.cpp; do

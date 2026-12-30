@@ -1,0 +1,501 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp b/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/X1EPatchABI.hpp
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++
++namespace x1e_patch {
++// The graphics set ends at framebuffer fetch (199), and argument buffers
++// start at 256. Keep internal resources out of Metal buffer slots 0..30.
++enum : uint32_t { topology = 200, parameters, factors, indices, lastSlot = indices };
++struct Draw {
++    uint32_t start, limit, stride, mode;
++    uint32_t instanceStride, indexed;
++    float scale;
++    uint32_t clockwise;
++};
++static_assert(sizeof(Draw) == 32);
++} // namespace x1e_patch
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EPatchTable.hpp b/cpp/air-to-nir/include/air_to_nir/X1EPatchTable.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EPatchTable.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EPatchTable.hpp
+@@ -1,38 +1,219 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+-
++#include "air_to_nir/X1EPatchABI.hpp"
+ #include "gallium/auxiliary/tessellator/tessellator.hpp"
++#include <algorithm>
++#include <cmath>
++#include <cstring>
+ #include <memory>
+ #include <vector>
+
+-// Mesa produces the index topology once, without needing to read a live
+-// factor buffer back from the GPU. Each table entry is two 32-bit words.
+ namespace x1e_patch {
+-struct Point { float u, v; };
+-struct Range { uint32_t first, length; };
+-static_assert(sizeof(Point) == sizeof(Range) && sizeof(Point) == 8);
+-
+-inline id<MTLBuffer> table(id<MTLDevice> device, bool quad, uint32_t limit, bool clockwise) {
+-    if (!limit || limit > PIPE_TESSELLATOR_MAX_TESSELLATION_FACTOR) return nil;
+-    auto t = std::make_unique<CHWTessellator>();
+-    // In the reference tessellator's triangle domain U,V and the quad
+-    // domain U,V use opposite domain winding.
+-    t->Init(PIPE_TESSELLATOR_PARTITIONING_INTEGER,
+-            (quad == clockwise) ? PIPE_TESSELLATOR_OUTPUT_TRIANGLE_CCW : PIPE_TESSELLATOR_OUTPUT_TRIANGLE_CW);
+-    std::vector<Point> points(limit + 1);
+-    for (uint32_t n = 1; n <= limit; ++n) {
+-        if (quad) t->TessellateQuadDomain(n,n,n,n,n,n);
+-        else t->TessellateTriDomain(n,n,n,n);
+-        uint32_t count = t->GetIndexCount();
+-        if (!count || count > 6 * n * n) return nil;
+-        Range range{static_cast<uint32_t>(points.size()), count};
+-        std::memcpy(&points[n], &range, sizeof(range));
+-        for (uint32_t i = 0; i < count; ++i) {
+-            auto p = t->GetPoints()[t->GetIndices()[i]];
+-            points.push_back({p.u,p.v});
++
++// A patch is a center plus three or four independent transition strips.
++// A strip depends only on its edge and the parallel inner tessellation
++// level. Generate just one side and rotate it in the shader. Keeping the
++// center separate avoids enumerating the Cartesian product of six factors.
++struct Tables {
++    std::vector<uint32_t> words;
++    uint32_t row, plane;
++    bool quad;
++    uint32_t mode;
++
++    void put(float value) {
++        uint32_t bits;
++        std::memcpy(&bits, &value, sizeof(bits));
++        words.push_back(bits);
++    }
++    void range(uint32_t part, uint32_t x, uint32_t y, uint32_t count) {
++        uint32_t dst = part * plane + 2 * (x * row + y);
++        words[dst] = uint32_t(words.size());
++        words[dst + 1] = count;
++    }
++    bool used(unsigned n) const {
++        if (mode == 0)
++            return (n & (n - 1)) == 0;
++        if (mode == 2)
++            return n % 2 == 1;
++        if (mode == 3)
++            return n % 2 == 0;
++        return true;
++    }
++    bool build(bool isQuad, unsigned limit, unsigned partition) {
++        if (!limit || limit > PIPE_TESSELLATOR_MAX_TESSELLATION_FACTOR || partition > 3)
++            return false;
++        quad = isQuad;
++        mode = partition;
++        row = limit + 1;
++        plane = 2 * row * row;
++        // Plane 0 holds coordinate/slope pairs. Planes 1 and 2 contain
++        // (word offset, vertex count) pairs for each strip and center.
++        words.assign(3 * plane, 0);
++        auto high = std::make_unique<CHWTessellator>();
++        auto mid = std::make_unique<CHWTessellator>();
++        const auto part = mode == 2   ? PIPE_TESSELLATOR_PARTITIONING_FRACTIONAL_ODD
++                          : mode == 3 ? PIPE_TESSELLATOR_PARTITIONING_FRACTIONAL_EVEN
++                                      : PIPE_TESSELLATOR_PARTITIONING_INTEGER;
++        const auto order = PIPE_TESSELLATOR_OUTPUT_TRIANGLE_CW;
++        high->Init(part, order);
++        mid->Init(part, order);
++        auto run = [&](CHWTessellator &t, float edge, float u, float v) {
++            if (quad)
++                t.TessellateQuadDomain(edge, edge, edge, edge, u, v);
++            else
++                t.TessellateTriDomain(edge, edge, edge, u);
++        };
++        const bool fractional = mode >= 2;
++        // Within each parity interval Mesa interpolates between the two
++        // adjacent sets of domain points. Sample the top and midpoint;
++        // the bottom may have fewer vertices and is not a usable template.
++        auto center = [&](unsigned n) { return float(fractional && n > 2 ? n - 1 : n); };
++        auto triPoint = [&](int i) {
++            const auto p = high->GetPoints()[i];
++            const auto q = fractional ? mid->GetPoints()[i] : p;
++            put(p.u);
++            put(p.v);
++            put(q.u - p.u);
++            put(q.v - p.v);
++        };
++        // Mesa quantizes the barycentric components independently. Rebuilding
++        // the third coordinate by rotation can miss the adjacent ring by one
++        // fixed-point unit, opening cracks at pixel centers. Keep the exact
++        // point on each side, shared by all transitions at a given level.
++        std::vector<uint32_t> outer(row), ring(row);
++        if (!quad) {
++            for (unsigned n = 1; n <= limit; n++) {
++                if (!used(n))
++                    continue;
++                run(*high, n, n, n);
++                if (fractional)
++                    run(*mid, center(n), center(n), center(n));
++                if (fractional && high->GetPointCount() != mid->GetPointCount())
++                    return false;
++                auto sides = [&](unsigned start, unsigned step) {
++                    for (unsigned i = 0; i <= step; i++)
++                        for (unsigned side = 0; side < 3; side++) {
++                            unsigned id = start + (step ? (side * step + i) % (3 * step) : 0);
++                            if (id >= unsigned(high->GetPointCount()))
++                                return false;
++                            triPoint(id);
++                        }
++                    return true;
++                };
++                outer[n] = words.size();
++                if (!sides(0, n))
++                    return false;
++                ring[n] = words.size();
++                if (n > 1 && !sides(3 * n, n - 2))
++                    return false;
++            }
+         }
+-    }
+-    return [device newBufferWithBytes:points.data() length:points.size()*sizeof(Point)
++        if (mode != 3 && quad) {
++            range(2, 1, 1, 6);
++            words.push_back(0); // unit square, diagonal from (1,0) to (0,1)
++        }
++        for (unsigned n = 1; n <= limit; n++) {
++            if (!used(n))
++                continue;
++            if (quad) {
++                run(*high, n, n, n);
++                if (fractional)
++                    run(*mid, center(n), center(n), center(n));
++                for (unsigned i = 0; i <= n; i++) {
++                    const float x = n == 1 ? float(i) : high->GetPoints()[n + i].u;
++                    const float m = fractional && n > 1 ? mid->GetPoints()[n + i].u : x;
++                    const unsigned at = 2 * (n * row + i);
++                    const float pair[] = {x, m - x};
++                    std::memcpy(&words[at], pair, sizeof(pair));
++                }
++            }
++            if (n == 1 && quad)
++                continue;
++            for (unsigned e = 1; n > 1 && e <= limit; e++) {
++                if (!used(e))
++                    continue;
++                run(*high, e, n, n);
++                if (fractional)
++                    run(*mid, center(e), center(n), center(n));
++                const unsigned count = 3 * (n + e - 2);
++                if (unsigned(high->GetIndexCount()) < count ||
++                    (fractional && high->GetIndexCount() != mid->GetIndexCount()))
++                    return false;
++                range(1, n, e, count);
++                for (unsigned j = 0; j < count; j++) {
++                    if (!quad) {
++                        const unsigned id = high->GetIndices()[j];
++                        const bool edge = id < 3 * e;
++                        if (edge ? id > e : id - 3 * e > n - 2)
++                            return false;
++                        const unsigned index = edge ? id : id - 3 * e;
++                        const unsigned address = edge ? outer[e] : ring[n];
++                        words.push_back((address + 12 * index) | (edge ? 0x80000000u : 0u));
++                        continue;
++                    }
++                    const auto p = high->GetPoints()[high->GetIndices()[j]];
++                    // High bit selects an outer point. The low bits index
++                    // either this edge's axis or the inside parallel axis.
++                    const bool outer = p.u == 0;
++                    words.push_back(uint32_t(std::lround(p.v * (outer ? e : n))) | (outer ? 0x80000000u : 0u));
++                }
++            }
++            if (!quad) {
++                run(*high, n, n, n);
++                if (fractional)
++                    run(*mid, center(n), center(n), center(n));
++                int first = 9 * (2 * n - 2);
++                if (first > high->GetIndexCount())
++                    return false;
++                range(2, n, n, high->GetIndexCount() - first);
++                for (int i = first; i < high->GetIndexCount(); i++)
++                    triPoint(high->GetIndices()[i]);
++                continue;
++            }
++            // Interior quad vertices lie on the product of the two 1D grids.
++            // Store only the diagonal of each cell, one bit instead of six UVs.
++            for (unsigned v = 2; v <= limit; v++) {
++                if (!used(v))
++                    continue;
++                run(*high, n, n, v);
++                unsigned first = 6 * (2 * n + n + v - 4), cells = (n - 2) * (v - 2);
++                if (first + 6 * cells != unsigned(high->GetIndexCount()))
++                    return false;
++                range(2, n, v, 6 * cells);
++                const size_t start = words.size();
++                words.resize(start + (cells + 31) / 32, 0);
++                for (unsigned i = first; i < unsigned(high->GetIndexCount()); i += 3) {
++                    unsigned loX = n, loY = v, hiX = 0, hiY = 0, sum = 0;
++                    for (unsigned k = 0; k < 3; k++) {
++                        const auto p = high->GetPoints()[high->GetIndices()[i + k]];
++                        unsigned x = std::lround(p.u * n), y = std::lround(p.v * v);
++                        loX = std::min(loX, x);
++                        loY = std::min(loY, y);
++                        hiX = std::max(hiX, x);
++                        hiY = std::max(hiY, y);
++                        sum += x + y;
++                    }
++                    if (!loX || !loY || hiX != loX + 1 || hiY != loY + 1 || hiX >= n || hiY >= v)
++                        return false;
++                    if (sum - 3 * (loX + loY) == 3) {
++                        unsigned id = (loY - 1) * (n - 2) + loX - 1;
++                        words[start + id / 32] |= 1u << (id % 32);
++                    }
++                }
++            }
++        }
++        return true;
++    }
++};
++
++#ifdef __OBJC__
++inline id<MTLBuffer> table(id<MTLDevice> device, bool quad, uint32_t limit, uint32_t mode) {
++    Tables data;
++    if (!data.build(quad, limit, mode))
++        return nil;
++    return [device newBufferWithBytes:data.words.data()
++                               length:data.words.size() * sizeof(uint32_t)
+                               options:MTLResourceStorageModeShared];
+ }
+-}
++#endif
++} // namespace x1e_patch
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -3,6 +3,7 @@
+ #include "air_to_nir/X1EMipWrite.hpp"
+ #include "air_to_nir/X1EThreadgroup.hpp"
+ #include "air_to_nir/X1EStageInput.hpp"
++#include "air_to_nir/X1EPatchABI.hpp"
+ #ifdef NM_AIR_HAS_MESA
+ #include "nir_format_convert.h"
+ #endif
+@@ -1687,20 +1688,15 @@
+         return true;
+     }
+
+-    // Metal post-tessellation vertex functions can consume patch coordinates
+-    // directly. Expand a regular integer grid in the vertex shader. Keep the
+-    // factors on the GPU, including writes from earlier compute encoders.
++    // Expand the Mesa templates in the vertex shader. Factors, patch
++    // indices and earlier GPU writes stay on the device.
+     bool lower_patch_argument(const AirArgMeta &arg, uint32_t tid, AirVal &av) {
+         if (!opts_.bindless || entry_.stage != AirStage::Vertex)
+             return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "patch built-in outside a bindless vertex function");
+-        for (const auto &a : entry_.inputs) {
+-            if (a.kind == AirArgKind::Buffer && a.location_index >= 28 && !a.unused)
+-                return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "patch expansion requires vertex buffer slots 28 to 30");
+-        }
+         auto read = [&](uint32_t slot, nir_def *offset, unsigned lanes, unsigned bits) {
+             AirArgMeta internal{};
+-            internal.location_index = slot;
+-            internal.arg_name = slot == 28 ? "patchTopology" : slot == 29 ? "patchParameters" : "patchFactors";
++            internal.location_index = UINT32_MAX;
++            internal.arg_name = "__nm_patch";
+             internal.access = NM_AIR_ACCESS_READ;
+             internal.address_space = 1;
+             record_binding(NM_AIR_BIND_BUFFER_DEVICE, internal, slot);
+@@ -1709,16 +1705,23 @@
+             idx.align_mul = bits / 8;
+             return _nir_build_load_ssbo(&b_, lanes, bits, make_bindless_handle(0, slot), offset, idx);
+         };
+-        nir_def *params = read(29, nir_imm_int(&b_, 0), 4, 32);
++        nir_def *params = read(x1e_patch::parameters, nir_imm_int(&b_, 0), 4, 32);
++        nir_def *step = read(x1e_patch::parameters, nir_imm_int(&b_, 16), 4, 32);
+         nir_def *start = nir_channel(&b_, params, 0);
+         nir_def *limit = nir_channel(&b_, params, 1);
+         nir_def *stride = nir_channel(&b_, params, 2);
++        nir_def *mode = nir_channel(&b_, params, 3);
+         nir_def *vid = nir_load_vertex_id(&b_);
+         nir_def *per = nir_imul_imm(&b_, nir_imul(&b_, limit, limit), 6);
+         nir_def *local = nir_udiv(&b_, vid, per);
+         nir_def *pid = nir_iadd(&b_, start, local);
+         if (arg.stage_io_tag == "air.patch_id") {
+-            av.ssa = cast_sysval_to_type(pid, tid);
++            // Patch indices remap control point and patch data, never tessellation factors.
++            nir_def *indexed = nir_ine_imm(&b_, nir_channel(&b_, step, 1), 0);
++            nir_if *gate = nir_push_if(&b_, indexed);
++            nir_def *mapped = read(x1e_patch::indices, nir_imul_imm(&b_, pid, 4), 1, 32);
++            nir_pop_if(&b_, gate);
++            av.ssa = cast_sysval_to_type(nir_if_phi(&b_, mapped, pid), tid);
+             return true;
+         }
+         uint32_t nc = 1, bs = 32;
+@@ -1726,31 +1729,140 @@
+         get_vec_info(tid, nc, bs, fp);
+         if (!fp || (nc != 2 && nc != 3) || bs != 32)
+             return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "invalid position_in_patch type");
+-        nir_def *edges = nir_f2f32(&b_, read(30, nir_imul(&b_, pid, stride), 4, 16));
+-        nir_def *level = nir_channel(&b_, edges, 0);
+-        nir_def *enabled = nir_flt(&b_, nir_imm_float(&b_, 0), level);
+-        for (unsigned i = 1; i < (nc == 2 ? 4u : 3u); ++i) {
+-            nir_def *e = nir_channel(&b_, edges, i);
+-            enabled = nir_iand(&b_, enabled, nir_flt(&b_, nir_imm_float(&b_, 0), e));
+-            level = nir_fmax(&b_, level, e);
+-        }
+-        nir_def *n = nir_f2u32(&b_, nir_fmax(&b_, nir_imm_float(&b_, 1),
+-            nir_fmin(&b_, nir_u2f32(&b_, limit), nir_fceil(&b_, level))));
+-        nir_def *pow2 = nir_iadd_imm(&b_, n, -1);
+-        for (unsigned shift : {1u,2u,4u})
+-            pow2 = nir_ior(&b_, pow2, nir_ushr_imm(&b_, pow2, shift));
+-        pow2 = nir_umin(&b_, limit, nir_iadd_imm(&b_, pow2, 1));
+-        n = nir_bcsel(&b_, nir_ine_imm(&b_, nir_channel(&b_, params, 3), 0), pow2, n);
+-        nir_def *v = nir_isub(&b_, vid, nir_imul(&b_, per, local));
+-        // Mesa stores domain coordinates in triangle order. Inactive
+-        // triangles use a single point and have zero area.
+-        nir_def *range = read(28, nir_imul_imm(&b_, n, 8), 2, 32);
+-        enabled = nir_iand(&b_, enabled, nir_ult(&b_, v, nir_channel(&b_, range, 1)));
+-        nir_def *idx = nir_iadd(&b_, nir_channel(&b_, range, 0),
+-                                nir_bcsel(&b_, enabled, v, nir_imm_int(&b_, 0)));
+-        nir_def *uv = read(28, nir_imul_imm(&b_, idx, 8), 2, 32);
+-        nir_def *u = nir_channel(&b_, uv, 0), *vcoord = nir_channel(&b_, uv, 1);
+-        nir_def *w = nir_fsub(&b_, nir_imm_float(&b_, 1), nir_fadd(&b_, u, vcoord));
+-        av.ssa = nc == 2 ? nir_vec2(&b_, u, vcoord) : nir_vec3(&b_, u, vcoord, w);
++        nir_def *instOff = nir_imul(&b_, nir_load_instance_id(&b_), nir_channel(&b_, step, 0));
++        nir_def *offset = nir_iadd(&b_, nir_imul(&b_, pid, stride), instOff);
++        nir_def *scale = nir_channel(&b_, step, 2);
++        nir_def *edges = nir_fmul(&b_, nir_f2f32(&b_, read(x1e_patch::factors, offset, 4, 16)), scale);
++        const bool quad = nc == 2;
++        const unsigned count = quad ? 4 : 3;
++        auto c = [&](int n) { return nir_imm_int(&b_, n); };
++        auto f = [&](float n) { return nir_imm_float(&b_, n); };
++        auto add = [&](nir_def *a, nir_def *d) { return nir_iadd(&b_, a, d); };
++        auto mul = [&](nir_def *a, nir_def *d) { return nir_imul(&b_, a, d); };
++        auto pick = [&](nir_def *cond, nir_def *a, nir_def *d) { return nir_bcsel(&b_, cond, a, d); };
++        auto channel = [&](nir_def *v, unsigned i) { return nir_channel(&b_, v, i); };
++        auto mirror = [&](nir_def *v) { return nir_fsub(&b_, f(1), v); };
++        auto lookup = [&](nir_def *word, unsigned lanes) {
++            return read(x1e_patch::topology, nir_imul_imm(&b_, word, 4), lanes, 32);
++        };
++        nir_def *odd = nir_ieq_imm(&b_, mode, 2);
++        nir_def *even = nir_ieq_imm(&b_, mode, 3);
++        nir_def *frac = nir_ior(&b_, odd, even);
++        nir_def *upper = nir_u2f32(&b_, pick(odd, add(limit, c(-1)), limit));
++        nir_def *lower = pick(even, f(2), f(1));
++        struct Level {
++            nir_def *n, *weight;
++        };
++        auto partition = [&](nir_def *raw) -> Level {
++            nir_def *factor = nir_fmin(&b_, upper, nir_fmax(&b_, lower, raw));
++            nir_def *n = nir_f2u32(&b_, nir_fceil(&b_, factor));
++            nir_def *pow2 = add(n, c(-1));
++            for (unsigned shift : {1u, 2u, 4u})
++                pow2 = nir_ior(&b_, pow2, nir_ushr_imm(&b_, pow2, shift));
++            n = pick(nir_ieq_imm(&b_, mode, 0), add(pow2, c(1)), n);
++            n = pick(odd, nir_ior_imm(&b_, n, 1), n);
++            n = pick(even, nir_iand_imm(&b_, add(n, c(1)), ~1u), n);
++            return {n, pick(frac, nir_fsub(&b_, nir_u2f32(&b_, n), factor), f(0))};
++        };
++        nir_def *inside =
++            quad ? nir_fmul(&b_, nir_f2f32(&b_, read(x1e_patch::factors, add(offset, c(8)), 2, 16)), scale)
++                 : nir_vec2(&b_, channel(edges, 3), channel(edges, 3));
++        Level edge = partition(edges), inner = partition(inside);
++        nir_def *enabled = nir_flt(&b_, f(0), channel(edges, 0));
++        nir_def *unit = nir_ieq_imm(&b_, channel(edge.n, 0), 1);
++        for (unsigned i = 1; i < count; i++) {
++            enabled = nir_iand(&b_, enabled, nir_flt(&b_, f(0), channel(edges, i)));
++            unit = nir_iand(&b_, unit, nir_ieq_imm(&b_, channel(edge.n, i), 1));
++        }
++        for (unsigned i = 0; i < 2; i++)
++            unit = nir_iand(&b_, unit, nir_ieq_imm(&b_, channel(inner.n, i), 1));
++        // Any non-minimal mesh needs one interior ring. Odd partitioning
++        // approaches 1 through the lower endpoint of the [1,3] interval.
++        nir_def *ring = pick(odd, c(3), c(2));
++        nir_def *forced = nir_ult(&b_, inner.n, ring);
++        inner.weight = pick(nir_iand(&b_, odd, forced), f(2), inner.weight);
++        inner.n = pick(unit, inner.n, nir_umax(&b_, inner.n, ring));
++        nir_def *u = channel(inner.n, 0), *v = channel(inner.n, 1);
++        nir_def *wu = channel(inner.weight, 0), *wv = channel(inner.weight, 1);
++        nir_def *id = nir_isub(&b_, vid, mul(per, local));
++        nir_def *corner = nir_umod(&b_, id, c(3));
++        id = pick(nir_ine_imm(&b_, channel(step, 3), 0), nir_isub(&b_, add(id, c(2)), mul(c(2), corner)), id);
++
++        // Walk the transition strips. The remaining indices belong to the
++        // center, which is independent of all outside tessellation factors.
++        nir_def *row = add(limit, c(1)), *plane = mul(c(2), mul(row, row));
++        auto entry = [&](nir_def *x, nir_def *y) { return mul(c(2), add(mul(x, row), y)); };
++        nir_def *base = add(mul(plane, c(2)), entry(u, v));
++        nir_def *side = c(4), *at = id, *end = c(0), *weight = f(0);
++        for (unsigned i = 0; i < count; i++) {
++            nir_def *n = !quad || (i & 1) ? u : v;
++            nir_def *m = channel(edge.n, i);
++            nir_def *next = add(end, mul(c(3), add(add(n, m), c(-2))));
++            nir_def *use = nir_iand(&b_, nir_uge(&b_, id, end), nir_ult(&b_, id, next));
++            base = pick(use, add(plane, entry(n, m)), base);
++            side = pick(use, c(i), side);
++            weight = pick(use, channel(edge.weight, i), weight);
++            at = pick(use, nir_isub(&b_, id, end), at);
++            end = next;
++        }
++        at = pick(nir_uge(&b_, id, end), nir_isub(&b_, id, end), at);
++        nir_def *range = lookup(base, 2), *first = channel(range, 0);
++        enabled = nir_iand(&b_, enabled, nir_ult(&b_, at, channel(range, 1)));
++        nir_if *active = nir_push_if(&b_, enabled);
++        nir_def *uv;
++        if (!quad) {
++            nir_if *strip = nir_push_if(&b_, nir_ine_imm(&b_, side, 4));
++            nir_def *code = lookup(add(first, at), 1);
++            nir_def *outer = nir_ilt(&b_, code, c(0));
++            nir_def *point = add(nir_iand_imm(&b_, code, 0x7fffffff), mul(side, c(4)));
++            nir_def *w = pick(outer, weight, wu);
++            nir_push_else(&b_, strip);
++            nir_def *center = add(first, mul(at, c(4)));
++            nir_pop_if(&b_, strip);
++            nir_def *address = nir_if_phi(&b_, point, center);
++            nir_def *t = nir_if_phi(&b_, w, wu);
++            nir_def *pt = lookup(address, 4);
++            nir_def *x = nir_fmad(&b_, channel(pt, 2), t, channel(pt, 0));
++            nir_def *y = nir_fmad(&b_, channel(pt, 3), t, channel(pt, 1));
++            uv = nir_vec2(&b_, x, y);
++        } else {
++            // Resolve the two 1D coordinates of a center cell, or rotate
++            // the canonical u=0 transition strip to the requested side.
++            auto axis = [&](nir_def *n, nir_def *i, nir_def *w) {
++                nir_def *p = lookup(entry(n, i), 2);
++                return nir_fmad(&b_, channel(p, 1), w, channel(p, 0));
++            };
++            nir_if *interior = nir_push_if(&b_, nir_ieq_imm(&b_, side, 4));
++            nir_def *cell = nir_udiv(&b_, at, c(6)), *vc = nir_umod(&b_, at, c(6));
++            nir_def *columns = pick(unit, c(1), add(u, c(-2)));
++            nir_def *bits = lookup(add(first, nir_ushr_imm(&b_, cell, 5)), 1);
++            auto bit = [&](nir_def *x, nir_def *i) { return nir_iand_imm(&b_, nir_ushr(&b_, x, i), 1); };
++            nir_def *diag = bit(bits, nir_iand_imm(&b_, cell, 31));
++            nir_def *dx = bit(pick(nir_ine_imm(&b_, diag, 0), c(0x16), c(0x1a)), vc);
++            nir_def *dy = bit(c(0x34), vc), *begin = pick(unit, c(0), c(1));
++            nir_def *ix = add(add(begin, nir_umod(&b_, cell, columns)), dx);
++            nir_def *iy = add(add(begin, nir_udiv(&b_, cell, columns)), dy);
++            nir_def *center = nir_vec2(&b_, axis(u, ix, wu), axis(v, iy, wv));
++            nir_push_else(&b_, interior);
++            nir_def *code = lookup(add(first, at), 1);
++            nir_def *outside = nir_ilt(&b_, code, c(0));
++            nir_def *flip = nir_ine_imm(&b_, nir_iand_imm(&b_, side, 1), 0);
++            nir_def *e = nir_vector_extract(&b_, edge.n, side);
++            nir_def *along = axis(pick(outside, e, pick(flip, u, v)), nir_iand_imm(&b_, code, 127),
++                                  pick(outside, weight, pick(flip, wu, wv)));
++            nir_def *across = pick(outside, f(0), axis(pick(flip, v, u), c(1), pick(flip, wv, wu)));
++            nir_def *x = pick(flip, mirror(along), across);
++            nir_def *y = pick(flip, across, along);
++            nir_def *rotate = nir_uge(&b_, side, c(2));
++            nir_def *strip = nir_vec2(&b_, pick(rotate, mirror(x), x), pick(rotate, mirror(y), y));
++            nir_pop_if(&b_, interior);
++            uv = nir_if_phi(&b_, center, strip);
++        }
++        nir_push_else(&b_, active);
++        nir_def *zero = nir_imm_zero(&b_, 2, 32);
++        nir_pop_if(&b_, active);
++        uv = nir_if_phi(&b_, uv, zero);
++        nir_def *x = channel(uv, 0), *y = channel(uv, 1);
++        av.ssa = quad ? uv : nir_vec3(&b_, x, y, mirror(nir_fadd(&b_, x, y)));
+         return true;
+     }
