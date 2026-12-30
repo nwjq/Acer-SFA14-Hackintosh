@@ -11,7 +11,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input tessellation depth_bounds barycentric multisample)
+probes=(geometry stage_input tessellation depth_bounds barycentric multisample mip_stores mip_writes_threadgroup)
 for probe in "${probes[@]}"; do
     xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal \
         "$here/probes/$probe.mm" -o "$probe"
@@ -54,6 +54,8 @@ if [ "$1" = check ]; then
 fi
 run barycentric
 run multisample
+run mip_stores
+run mip_writes_threadgroup
 SCRIPT
 bash run write
 COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run geometry.bin tessellation.bin |
