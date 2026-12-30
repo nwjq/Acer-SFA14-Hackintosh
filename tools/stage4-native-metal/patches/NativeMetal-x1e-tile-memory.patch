@@ -1,0 +1,142 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1728,6 +1728,17 @@
+         meta_.bindings.push_back(b);
+     }
+
++    bool tile_memory_stage() const {
++        const auto *layout = x1e_stage::current();
++        return entry_.stage == AirStage::Fragment || (entry_.stage == AirStage::Compute && layout && layout->tile);
++    }
++
++    nir_def *fragment_tile_index(nir_def *pixel, nir_def *dims) {
++        auto *tile = nir_udiv(&b_, pixel, dims);
++        auto *cols = patch_read(x1e_stage::sampleSlot, nir_imm_int(&b_, 12), 1, 32);
++        return nir_iadd(&b_, nir_channel(&b_, tile, 0), nir_imul(&b_, nir_channel(&b_, tile, 1), cols));
++    }
++
+     nir_def *stage_words(unsigned offset, unsigned count) {
+         AirArgMeta region{};
+         region.arg_name = "__nm_stage_region";
+@@ -1928,6 +1939,7 @@
+         internal.location_index = UINT32_MAX;
+         internal.arg_name = slot == x1e_stage::viewSlot ? "__nm_view" :
+                             slot == x1e_stage::sampleSlot ? "__nm_samples" :
++                            slot == x1e_stage::tileParams(entry_.stage == AirStage::Fragment) ? "__nm_tile_params" :
+                             (slot < x1e_patch::topology || slot > x1e_patch::lastSlot) ? "__nm_sampler_limit" :
+                             "__nm_patch";
+         internal.access = NM_AIR_ACCESS_READ;
+@@ -2605,6 +2617,31 @@
+                         }
+                         record_binding(NM_AIR_BIND_BUFFER_DEVICE, sub_arg, sub_arg.location_index);
+                     }
++                } else if (arg.address_space == 3 && tile_memory_stage()) {
++                    // Dynamic arguments persist across render/compute pass splits.
++                    // Static threadgroup variables still use native shared memory.
++                    if (!opts_.bindless || arg.location_index >= 31)
++                        return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "invalid tile memory argument");
++                    const bool fs = entry_.stage == AirStage::Fragment;
++                    auto *group = fs ? fragment_tile_index(
++                        nir_f2u32(&b_, nir_channels(&b_, nir_load_frag_coord(&b_), 3)),
++                        patch_read(x1e_stage::sampleSlot, nir_imm_int(&b_, 4), 2, 32)) : mesh_linear_group();
++                    auto word = [&](unsigned offset) {
++                        return patch_read(x1e_stage::tileParams(fs), nir_imm_int(&b_, offset), 1, 32);
++                    };
++                    auto *offset = word(offsetof(x1e_stage::TileMemory, offsets) + 4 * arg.location_index);
++                    av.ptr.kind = PtrKind::DeviceBuffer;
++                    av.ptr.metal_index = av.ptr.desc_slot = x1e_stage::tileData(fs);
++                    av.ptr.address_space = 1;
++                    av.ptr.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
++                    av.ptr.byte_offset = nir_iadd(&b_, nir_imul(&b_, group, word(0)), offset);
++                    AirArgMeta data{};
++                    data.arg_name = "__nm_tile_data";
++                    data.location_index = UINT32_MAX;
++                    data.address_space = 1;
++                    data.access = av.ptr.access;
++                    record_binding(NM_AIR_BIND_BUFFER_DEVICE, data, av.ptr.desc_slot);
++                    record_binding(x1e_stage::tileArgument, arg, arg.location_index);
+                 } else if (arg.address_space == 3) {
+                     av.ptr.kind = PtrKind::ThreadgroupBuffer;
+                     if (arg.buffer_size > 0u) {
+@@ -3061,9 +3098,7 @@
+                     if (arg.stage_io_tag == "air.pixel_position_in_tile") {
+                         value = nir_umod(&b_, p, dims);
+                     } else if (arg.stage_io_tag == "air.tile_index") {
+-                        nir_def *tile = nir_udiv(&b_, p, dims);
+-                        value = nir_iadd(&b_, nir_channel(&b_, tile, 0),
+-                                         nir_imul(&b_, nir_channel(&b_, tile, 1), word(12, 1)));
++                        value = fragment_tile_index(p, dims);
+                     }
+                     av.ssa = cast_sysval_to_type(value, tid);
+                     break;
+@@ -7093,7 +7128,10 @@
+             if (flags_known && (mem_flags & ~0xFULL) == 0ULL) {
+                 uint32_t modes = 0u;
+                 if (mem_flags & 1ULL) modes |= (nir_var_mem_ssbo | nir_var_mem_global);
+-                if (mem_flags & 2ULL) modes |= nir_var_mem_shared;
++                if (mem_flags & 2ULL) {
++                    modes |= nir_var_mem_shared;
++                    if (tile_memory_stage()) modes |= nir_var_mem_ssbo;
++                }
+                 if (mem_flags & 4ULL) modes |= nir_var_image;
+                 if (mem_flags & 8ULL) modes |= nir_var_mem_shared | nir_var_mem_ssbo;
+                 idx.memory_modes = static_cast<nir_variable_mode>(modes);
+@@ -7397,11 +7435,13 @@
+
+         // Atomics: air.atomic.global.<op>.* / air.atomic.local.<op>.*
+         if (starts_with(name, "air.atomic.global.") || starts_with(name, "air.atomic.local.")) {
+-            const bool is_local = starts_with(name, "air.atomic.local.");
+             if (args.empty() || !args[0].is_ptr) {
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
+             }
+             const PointerRef &ptr = args[0].ptr;
++            const bool is_local = starts_with(name, "air.atomic.local.") &&
++                !(ptr.kind == PtrKind::DeviceBuffer &&
++                  ptr.desc_slot == x1e_stage::tileData(entry_.stage == AirStage::Fragment));
+             if (contains(name, ".load.")) {
+                 return lower_load(ptr, inst.type_id, 4, out);
+             }
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v87-x1e-fragment-block+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v88-x1e-tile-memory+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -29,7 +29,17 @@
+ }
+ // Fragment data shared with the compute implementation of tile kernels.
+ inline constexpr uint32_t imageblockSlot = samplerSlot(true, true) + 1;
+-inline constexpr uint32_t computeInternalMask = 7u; // stage-in and both sampler tables
++// Mid-render kernels and fragments share one allocation for the pass.
++// Keep the storage and binding offsets separate from application buffers.
++inline constexpr uint32_t tileData(bool graphics) {
++    return (graphics ? imageblockSlot : samplerSlot(false, true)) + 1;
++}
++inline constexpr uint32_t tileParams(bool graphics) { return tileData(graphics) + 1; }
++inline constexpr uint32_t tileArgument = 12; // internal reflection, one entry per binding
++struct TileMemory {
++    uint32_t stride, offsets[31];
++};
++inline constexpr uint32_t computeInternalMask = (1u << (tileParams(false) - regionSlot + 1)) - 1;
+ inline constexpr uint32_t maxViews = 8;
+ struct View {
+     uint32_t index, count, viewport, layer;
+@@ -51,7 +61,7 @@
+ struct Layout {
+     Attribute attr[31];
+     uint32_t mask, indexSlot;
+-    uint32_t patchPoints, pointIndexBits, barycentrics, amplification, icbBindings;
++    uint32_t patchPoints, pointIndexBits, barycentrics, amplification, icbBindings, tile;
+ };
+ inline const Layout *&current() {
+     static thread_local const Layout *layout = nullptr;

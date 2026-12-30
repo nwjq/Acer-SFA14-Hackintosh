@@ -1,0 +1,246 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9375,7 +9375,7 @@
+     uint64_t _rwTexSlotMaskHi;
+     uint32_t _fbFetchMask;
+     uint8_t _tileSlots[8];
+-    uint32_t _explicitBytes, _explicitSlot;
++    uint32_t _explicitBytes, _explicitSlot, _tileMask;
+     uint32_t _subgroupSize;
+     // Highest bindless descriptor slot (< NM_A740_BINDLESS_SLOT_COUNT) the shader can read according to its
+     // binding reflection; graphics FAST_BINDLESS slices are sized to cover it even when nothing is bound there.
+@@ -10495,6 +10495,16 @@
+ @implementation NMV2DeclaredResourceEntry
+ @end
+
++@interface NMV2TileMemory : NSObject {
++@public
++    NMV2Buffer *_storage;
++    x1e_stage::TileMemory _params;
++    uint32_t _bound;
++}
++@end
++@implementation NMV2TileMemory
++@end
++
+ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+ @public
+     NSMutableSet<NMV2Texture *> *_convertedVideo;
+@@ -10502,6 +10512,7 @@
+     std::vector<NMV2CounterSample> _endSamples;
+     BOOL _ended;
+     BOOL _patchPrepass;
++    NMV2TileMemory *_tileMemory;
+     BOOL _tileDispatch;
+     NSUInteger _imageblockWidth, _imageblockHeight;
+     BOOL _icbGrid;
+@@ -10591,6 +10602,7 @@
+     uint32_t _singleSampleResolveCount;
+     NMV2RenderSlotTable *_slots;
+     NMV2ComputeCommandEncoder *_meshEncoder, *_objectEncoder, *_tileEncoder;
++    NMV2TileMemory *_tileMemory;
+     NMV2RenderPipelineState *_tileState;
+     NSUInteger _tileWidth, _tileHeight, _imageblockStride;
+     NMV2Buffer *_explicitStorage;
+@@ -16914,6 +16926,7 @@
+         fn->_rwTexSlotMaskLo = 0;
+         fn->_rwTexSlotMaskHi = 0;
+         fn->_fbFetchMask = r.fb_fetch_mask;
++        fn->_tileMask = 0;
+         fn->_explicitBytes = 0;
+         fn->_subgroupSize = r.subgroup_size;
+         fn->_maxReflectedBindlessSlot = 0u;
+@@ -16930,7 +16943,7 @@
+         // memsetting the full 10-16 KiB table. Framebuffer fetch (OPT-NM1) uses non-bindless SB6_FS_TEX.
+         auto noteReflectedSlot = [fn](uint32_t slot) {
+             if (slot < NM_A740_BINDLESS_SLOT_COUNT ||
+-                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::imageblockSlot)) {
++                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::tileParams(true))) {
+                 fn->_reflectedSlotMask[slot >> 6u] |= (1ULL << (slot & 63u));
+                 if (slot > fn->_maxReflectedBindlessSlot) {
+                     fn->_maxReflectedBindlessSlot = slot;
+@@ -16951,6 +16964,10 @@
+             if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH && b.metal_index < 8 &&
+                 b.desc_slot >= 32 && b.desc_slot < 32 + kNMV2MaxTextureSlots) {
+                 fn->_tileSlots[b.metal_index] = b.desc_slot - 32;
++                continue;
++            }
++            if (b.kind == x1e_stage::tileArgument) {
++                if (b.metal_index < 31) fn->_tileMask |= 1u << b.metal_index;
+                 continue;
+             }
+             if (b.kind == x1e_mip::binding) {
+@@ -18783,6 +18800,7 @@
+     fn->_rwTexSlotMaskLo = src->_rwTexSlotMaskLo;
+     fn->_rwTexSlotMaskHi = src->_rwTexSlotMaskHi;
+     fn->_fbFetchMask = src->_fbFetchMask;
++    fn->_tileMask = src->_tileMask;
+     fn->_explicitBytes = src->_explicitBytes;
+     fn->_explicitSlot = src->_explicitSlot;
+     memcpy(fn->_tileSlots, src->_tileSlots, sizeof(fn->_tileSlots));
+@@ -26013,6 +26031,10 @@
+     }
+     enc->_samplePositions = samplePositions;
+     enc->_icbSamples = passSampleCount;
++    if (desc.threadgroupMemoryLength && desc.threadgroupMemoryLength <= _device.maxThreadgroupMemoryLength) {
++        enc->_tileMemory = [NMV2TileMemory new];
++        enc->_tileMemory->_params.stride = (uint32_t)desc.threadgroupMemoryLength;
++    }
+     enc->_imageblockStride = desc.imageblockSampleLength;
+     enc->_tileWidth = desc.tileWidth ?: 32;
+     enc->_tileHeight = desc.tileHeight ?: 32;
+@@ -28627,10 +28649,33 @@
+ @end
+
+ // Single-level image descriptors are shared by compute, vertex and fragment stores.
++static_assert(x1e_stage::tileParams(false) < x1e_mip::slot(2));
++static_assert(x1e_stage::tileParams(true) < x1e_mip::slot(1, true));
++static_assert((x1e_stage::tileParams(true) + 1) * NM_A740_BINDLESS_DESC_BYTES <= NM_A740_BINDLESS_TABLE_BYTES);
++
++// The allocation is shared across tile kernels and fragments, but each
++// dispatch or draw snapshots its own binding offsets in the command buffer.
++template<class Slot, class Ref>
++static bool nm_v2_bind_tile_memory(NMV2CommandBuffer *cb, NMV2TileMemory *memory, uint32_t mask,
++                                   bool fs, size_t size, Slot &slot, Ref &ref) {
++    auto data = x1e_stage::tileData(fs), params = x1e_stage::tileParams(fs);
++    if (!memory || !memory->_storage || !mask || (memory->_bound & mask) != mask ||
++        (params + 1) * NM_A740_BINDLESS_DESC_BYTES > size) return false;
++    auto *bo = memory->_storage;
++    __unsafe_unretained NMV2TransientBO *slice = nil;
++    uint64_t offset = 0;
++    constexpr size_t bytes = sizeof(x1e_stage::TileMemory);
++    if (!nm_v2_cb_data_arena_slice_fast(cb, &memory->_params, bytes, bytes, &slice, &offset) || !slice ||
++        nm_a740_pack_buffer_descriptor(bo->_res.gpu_va, bo->_length, slot(data)) != NM_EMIT_OK ||
++        nm_a740_pack_buffer_descriptor(slice->_res.gpu_va + offset, bytes, slot(params)) != NM_EMIT_OK)
++        return false;
++    ref(bo->_res, 1);
++    ref(slice->_res, 0);
++    return true;
++}
++
+ // Only shaders with min_lod_clamp need to read back the bound sampler's
+ // maximum. Alias the existing descriptors, including per-draw LOD overrides.
+-static_assert(x1e_stage::samplerSlot(false, true) < x1e_mip::slot(2));
+-static_assert(x1e_stage::imageblockSlot < x1e_mip::slot(1, true));
+ static bool nm_v2_sampler_range(NMV2DeviceState *state, bool heap, uint64_t address, size_t bytes,
+                                 uint32_t slot, uint32_t *dest) {
+     if ((slot + 1) * NM_A740_BINDLESS_DESC_BYTES > bytes) return false;
+@@ -30375,6 +30420,15 @@
+         _cachedCsBoundCount = boundCount;
+         _cachedCsPushConstBytes = pushConstBytes;
+
++        constexpr uint32_t tileSlot = x1e_stage::tileData(false);
++        if ((_pipeline->_reflectedSlotMask[tileSlot / 64] & (1ull << (tileSlot % 64))) &&
++            !nm_v2_bind_tile_memory(_cmdBuf, _tileMemory, _pipeline->_function->_tileMask, false,
++                                    csPoolBytes, slotPtr, pushRef)) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"cannot bind tile kernel memory");
++            }
++            return;
++        }
+         constexpr uint32_t gridSlot = x1e_stage::regionSlot;
+         static_assert(gridSlot == NM_A740_SLOT_FB_FETCH_BASE && gridSlot == 192);
+         if (_pipeline->_reflectedSlotMask[gridSlot / 64] & (1ull << (gridSlot % 64))) {
+@@ -32347,7 +32401,7 @@
+             uint64_t writtenSlotMask[4] = {};
+             auto markWritten = [&](uint32_t slot) {
+                 if (slot < NM_A740_BINDLESS_SLOT_COUNT ||
+-                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::imageblockSlot)) {
++                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::tileParams(true))) {
+                     writtenSlotMask[slot >> 6u] |= (1ULL << (slot & 63u));
+                 }
+             };
+@@ -32526,6 +32580,16 @@
+                 markWritten(NM_A740_SLOT_BUF_VA_TABLE);
+                 pushRef(data->_res, 0);
+             }
++            constexpr uint32_t tileSlot = x1e_stage::tileData(true);
++            if (bindlessSlot == 1u && (reflSlotMask[tileSlot / 64] & (1ULL << (tileSlot % 64)))) {
++                if (!nm_v2_bind_tile_memory(_cmdBuf, _tileMemory, _pipeline->_fragmentFunction->_tileMask,
++                                            true, poolBytes, slotPtr, pushRef)) {
++                    [self _recordError:NM_V2_ERR_INVALID_ARG message:@"cannot bind fragment tile memory"];
++                    return NO;
++                }
++                markWritten(tileSlot);
++                markWritten(x1e_stage::tileParams(true));
++            }
+             constexpr uint32_t sampleSlot = x1e_stage::sampleSlot;
+             static_assert(sampleSlot < x1e_mip::slot(1, true) && sampleSlot < 256);
+             if (bindlessSlot == 1u && (reflSlotMask[sampleSlot / 64] & (1ULL << (sampleSlot % 64)))) {
+@@ -34665,11 +34729,32 @@
+     [[self _tileEncoder] setSamplerStates:s lodMinClamps:a lodMaxClamps:b withRange:r];
+ }
+ - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+-    if (offset) {
+-        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"persistent tile memory is unavailable"];
++    if (_ended || ![self _flushPendingIndexedDraws]) return;
++    if (!length && !_tileMemory) return;
++    if (!_tileMemory || index >= 31 || offset > _tileMemory->_params.stride ||
++        length > _tileMemory->_params.stride - offset || !_tileWidth || !_tileHeight ||
++        !_renderWidth || !_renderHeight || _icbSamples > 1) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid tile memory binding"];
+         return;
+     }
+-    [[self _tileEncoder] setThreadgroupMemoryLength:length atIndex:index];
++    if (length && !_tileMemory->_storage) {
++        uint64_t count = uint64_t(1 + (_renderWidth - 1) / _tileWidth) * (1 + (_renderHeight - 1) / _tileHeight);
++        if (!count || _tileMemory->_params.stride > UINT32_MAX / count) {
++            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"tile memory exceeds address range"];
++            return;
++        }
++        _tileMemory->_storage = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:count * _tileMemory->_params.stride
++                                                                            options:MTLResourceStorageModePrivate]);
++        if (!_tileMemory->_storage) {
++            [self _recordError:NM_V2_ERR_BACKEND message:@"cannot allocate tile memory"];
++            return;
++        }
++        nm_v2_cb_retain_fast(_cmdBuf, _tileMemory->_storage);
++    }
++    _tileMemory->_params.offsets[index] = (uint32_t)offset;
++    if (length) _tileMemory->_bound |= 1u << index;
++    else _tileMemory->_bound &= ~(1u << index);
++    _fsBindlessDirty = YES;
+ }
+ // A fragment tile function covers every pixel independently of the
+ // application's draw state. Share the batch but isolate all slot tables.
+@@ -34687,6 +34772,7 @@
+     auto *cs = [self _tileEncoder];
+     if (![self _ensureImageblock:draw->_fragmentFunction->_explicitBytes]) return;
+     auto *tile = [NMV2RenderCommandEncoder new];
++    tile->_tileMemory = _tileMemory;
+     tile->_explicitStorage = _explicitStorage;
+     tile->_imageblockStride = _imageblockStride;
+     tile->_cmdBuf = _cmdBuf;
+@@ -34767,6 +34853,7 @@
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"tile dispatch outside render pass"];
+         return;
+     }
++    cs->_tileMemory = _tileMemory;
+     [cs _resetComputeBatchStateOnSplit];
+     [cs setComputePipelineState:kernel];
+     // Explicit imageblocks survive across tile kernels in this encoder.
+@@ -41202,13 +41289,16 @@
+         pso->_backendBox = pso->_tileDraw->_backendBox;
+         pso->_tileMax = 1024;
+     } else {
+-        MTLComputePipelineDescriptor *cs = [MTLComputePipelineDescriptor new];
+-        cs.computeFunction = fn;
+-        cs.maxTotalThreadsPerThreadgroup = desc.maxTotalThreadsPerThreadgroup;
+-        cs.linkedFunctions = desc.linkedFunctions;
+-        cs.preloadedLibraries = desc.preloadedLibraries;
+-        auto *kernel = (NMV2ComputePipelineState *)[self newComputePipelineStateWithDescriptor:cs
+-            options:0 reflection:nil error:error];
++        // A kernel may also be used as an ordinary compute function. Keep
++        // the two translations and their dynamic memory ABIs distinct.
++        x1e_stage::Layout layout{};
++        layout.tile = 1;
++        x1e_stage::Scope scope(&layout);
++        auto *kernel = (NMV2ComputePipelineState *)[self _newComputePipelineStateWithFunction:fn
++            linkedFunctions:desc.linkedFunctions preloadedLibraries:desc.preloadedLibraries
++            label:desc.label localSizeOverride:nullptr globalAddrBufferMask:0u
++            uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
++            allowIndirect:NO extendableDescriptor:nil error:error];
+         if (!kernel) return nil;
+         pso->_backendBox = kernel->_backendBox;
+         pso->_tilePSO = kernel;

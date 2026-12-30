@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Exercise explicit and implicit imageblocks, render ordering and partial tiles.
+// Exercise imageblocks, persistent tile memory, render ordering and partial tiles.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cstdio>
@@ -112,6 +112,25 @@ kernel void snapshot(imageblock<FI,imageblock_layout_explicit> block,ushort2 lid
  if(p.x>=37||p.y>=29)return;
  auto a=block.data(lid);
  dst[p.x+p.y*37]=uint4(uint2(a->color.xy),a->index,uint(a->scale));
+}
+kernel void first(threadgroup uint *v [[threadgroup(1)]], threadgroup atomic_uint *n [[threadgroup(4)]],
+                  uint i [[thread_index_in_threadgroup]], uint2 g [[threadgroup_position_in_grid]],
+                  device uint *out [[buffer(1)]]) {
+    if (!i) atomic_store_explicit(n, 0, memory_order_relaxed);
+    v[i] = g.x + 10 * g.y + i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    atomic_fetch_add_explicit(n, 1, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!i) out[g.x + 3 * g.y] = v[255] + atomic_load_explicit(n, memory_order_relaxed);
+}
+fragment uint4 readit(threadgroup uint *v [[threadgroup(0)]], threadgroup uint *n [[threadgroup(4)]],
+                      uint2 p [[pixel_position_in_tile]], uint ti [[tile_index]]) {
+    return uint4(v[p.y * 16 + p.x], *n, p.y, ti);
+}
+
+kernel void advance(threadgroup uint *v [[threadgroup(3)]], threadgroup uint *w [[threadgroup(2)]],
+                    uint i [[thread_index_in_threadgroup]]) {
+    w[i] = v[255 - i] + 2000;
 }
 )";
 static bool test(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, int mode, bool fragment = false) {
@@ -619,6 +638,156 @@ static bool fragmentIB(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> 
     printf("explicit fragments mode %d mismatch %d\n", mode, bad);
     return !bad;
 }
+static bool checkGroups(id<MTLBuffer> buf) {
+    auto values = static_cast<const uint32_t *>(buf.contents);
+    for (unsigned i = 0; i < 6; i++)
+        if (values[i] != 511 + i % 3 + 10 * (i / 3)) {
+            printf("group %u got %u want %u\n", i, values[i], 511 + i % 3 + 10 * (i / 3));
+            return false;
+        }
+    return true;
+}
+// Use precisely the same MTLFunction on both sides of the tile test.
+// Its ordinary compute pipeline must still use dynamic shared memory.
+static bool ordinary(id<MTLDevice> d, id<MTLFunction> first, id<MTLCommandQueue> q) {
+    NSError *err = nil;
+    auto pipe = [d newComputePipelineStateWithFunction:first error:&err];
+    if (!pipe) {
+        NSLog(@"compute %@", err);
+        return false;
+    }
+    auto buf = [d newBufferWithLength:6 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!buf)
+        return false;
+    auto cb = [q commandBuffer];
+    auto e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pipe];
+    [e setBuffer:buf offset:0 atIndex:1];
+    [e setThreadgroupMemoryLength:1024 atIndex:1];
+    [e setThreadgroupMemoryLength:16 atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(3, 2, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"compute %@", cb.error);
+        return false;
+    }
+    return checkGroups(buf);
+}
+static bool persistent(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLFunction> first, id<MTLCommandQueue> q,
+                       int mode) {
+    constexpr int W = 37, H = 29;
+    auto p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.tileWidth = 16;
+    p.tileHeight = 16;
+    p.threadgroupMemoryLength = 2304;
+    auto r = [MTLRenderPipelineDescriptor new];
+    r.vertexFunction = [lib newFunctionWithName:@"v"];
+    r.fragmentFunction = [lib newFunctionWithName:@"readit"];
+    auto fmt = MTLPixelFormatRGBA32Uint;
+    r.colorAttachments[0].pixelFormat = fmt;
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    auto a = p.colorAttachments[0];
+    a.texture = [d newTextureWithDescriptor:td];
+    a.loadAction = MTLLoadActionDontCare;
+    a.storeAction = MTLStoreActionStore;
+    NSError *err = nil;
+    auto draw = [d newRenderPipelineStateWithDescriptor:r error:&err];
+    if (!draw) {
+        NSLog(@"pipeline %@", err);
+        return false;
+    }
+    auto t = [MTLTileRenderPipelineDescriptor new];
+    t.rasterSampleCount = 1;
+    t.threadgroupSizeMatchesTileSize = YES;
+    t.colorAttachments[0].pixelFormat = fmt;
+    t.tileFunction = first;
+    auto seed = [d newRenderPipelineStateWithTileDescriptor:t
+                                                    options:MTLPipelineOptionNone
+                                                 reflection:nil
+                                                      error:&err];
+    if (!seed) {
+        NSLog(@"seed %@", err);
+        return false;
+    }
+    t.tileFunction = [lib newFunctionWithName:@"advance"];
+    auto advance = [d newRenderPipelineStateWithTileDescriptor:t
+                                                       options:MTLPipelineOptionNone
+                                                    reflection:nil
+                                                         error:&err];
+    if (!advance) {
+        NSLog(@"advance %@", err);
+        return false;
+    }
+    t.tileFunction = r.fragmentFunction;
+    auto show = [d newRenderPipelineStateWithTileDescriptor:t
+                                                    options:MTLPipelineOptionNone
+                                                 reflection:nil
+                                                      error:&err];
+    if (!show) {
+        NSLog(@"show %@", err);
+        return false;
+    }
+    auto buf = [d newBufferWithLength:6 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!buf)
+        return false;
+    auto cb = [q commandBuffer];
+    auto e = [cb renderCommandEncoderWithDescriptor:p];
+    [e setRenderPipelineState:seed];
+    [e setTileBuffer:buf offset:0 atIndex:1];
+    [e setThreadgroupMemoryLength:1024 offset:128 atIndex:1];
+    [e setThreadgroupMemoryLength:16 offset:0 atIndex:4];
+    [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    if (mode) {
+        [e setRenderPipelineState:advance];
+        [e setThreadgroupMemoryLength:1024 offset:128 atIndex:3];
+        [e setThreadgroupMemoryLength:1024 offset:1152 atIndex:2];
+        [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    }
+    [e setRenderPipelineState:mode == 2 ? show : draw];
+    [e setThreadgroupMemoryLength:1024 offset:mode ? 1152 : 128 atIndex:0];
+    if (mode == 2)
+        [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    else {
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        if (mode == 3) {
+            [e setRenderPipelineState:advance];
+            [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+            [e setRenderPipelineState:draw];
+            [e setScissorRect:(MTLScissorRect){13, 0, W - 13, H}];
+            [e setThreadgroupMemoryLength:1024 offset:128 atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+    }
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"command %@", cb.error);
+        return false;
+    }
+    uint32_t bytes[H][W][4];
+    [a.texture getBytes:bytes bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    int bad = 0;
+    if (!checkGroups(buf))
+        return false;
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 0; x < W; x++) {
+            auto v = bytes[y][x];
+            unsigned lane = y % 16 * 16 + x % 16;
+            unsigned want = x / 16 + 10 * (y / 16) + ((mode && (mode != 3 || x < 13)) ? 2255 - lane : lane);
+            if (v[0] != want || v[1] != 256 || v[2] != y % 16 || v[3] != x / 16 + 3 * (y / 16)) {
+                if (bad++ < 3)
+                    printf("pixel %u,%u got %u %u %u %u want %u 256 %u %u\n", x, y, v[0], v[1], v[2], v[3], want,
+                           y % 16, x / 16 + 3 * (y / 16));
+            }
+        }
+    printf("persistent tile mode %d mismatches=%d\n", mode, bad);
+    return !bad;
+}
 int main() {
     @autoreleasepool {
         auto d = MTLCreateSystemDefaultDevice();
@@ -629,7 +798,11 @@ int main() {
             NSLog(@"%@", err);
             return 1;
         }
-        int ok = 0;
+        auto first = [lib newFunctionWithName:@"first"];
+        int ok = ordinary(d, first, q);
+        for (int mode = 0; mode < 4; mode++)
+            ok += persistent(d, lib, first, q, mode);
+        ok += ordinary(d, first, q);
         for (int mode = 0; mode < 4; ++mode)
             ok += fragmentIB(d, lib, q, mode);
         ok += explicitTiles(d, lib, q);
@@ -646,8 +819,8 @@ int main() {
         ok += smallFormats(d, lib, q);
         ok += addresses(d, lib, q, 16, 16);
         ok += addresses(d, lib, q, 0, 0);
-        printf("tile %s %d/19\n", d.name.UTF8String, ok);
-        printf("%d cases, %d failures\n", 19, 19 - ok);
-        return ok == 19 ? 0 : 1;
+        printf("tile %s %d/25\n", d.name.UTF8String, ok);
+        printf("%d cases, %d failures\n", 25, 25 - ok);
+        return ok == 25 ? 0 : 1;
     }
 }

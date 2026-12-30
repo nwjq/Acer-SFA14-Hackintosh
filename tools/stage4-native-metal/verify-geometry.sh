@@ -116,7 +116,7 @@ if [ "$1" = check ]; then
 fi
 run tessellation 93 "$1" tessellation.bin
 run mesh 16
-run tile 19
+run tile 25
 if [ "$1" = check ]; then
     run counters 8 strict
 else
