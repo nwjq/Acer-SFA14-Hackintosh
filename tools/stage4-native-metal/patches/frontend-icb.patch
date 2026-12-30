@@ -1,0 +1,258 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9516,6 +9516,7 @@
+ };
+ @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
+ @public
++    BOOL _allowsIndirect;
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     NMV2Function *_function;
+@@ -9599,6 +9600,7 @@
+
+ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+ @public
++    BOOL _allowsIndirect;
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     NMV2Function *_vertexFunction;
+@@ -10189,6 +10191,7 @@
+     NMV2BackendBox *_backendBox;
+     NMV2CommandQueue *_queue;
+     NmV2CommandBatch *_batch;
++    NSMutableArray *_indirectEdits;
+     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
+     BOOL _renderSlotTableInUse;
+     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
+@@ -10692,6 +10695,7 @@
+                                                        uboSpecSlots:(const uint32_t *)uboSpecSlots
+                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
+                                                       uboSpecValues:(const uint32_t *)uboSpecValues
++                                                     allowIndirect:(BOOL)allowIndirect
+                                                               error:(NSError **)error;
+ @end
+
+@@ -19040,7 +19044,7 @@
+ }
+ - (NSUInteger)threadExecutionWidth { return _usesSimdgroupMatrix ? 32 : (_threadsizeMode ? 128 : 64); }
+ - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
+-- (BOOL)supportIndirectCommandBuffers { return NO; }
++- (BOOL)supportIndirectCommandBuffers { return _allowsIndirect; }
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+ - (NSInteger)shaderValidationState { return 0; }
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+@@ -19190,6 +19194,7 @@
+                                                           uboSpecSlots:uboSpecSlots
+                                                         uboSpecOffsets:uboSpecOffsets
+                                                          uboSpecValues:uboSpecValues
++                                                        allowIndirect:_allowsIndirect
+                                                                  error:&specErr];
+     NMV2ComputePipelineState *result =
+         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
+@@ -19287,7 +19292,7 @@
+     (void)imageblockDimensions;
+     return 0;
+ }
+-- (BOOL)supportIndirectCommandBuffers { return NO; }
++- (BOOL)supportIndirectCommandBuffers { return _allowsIndirect; }
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+ - (NSInteger)shaderValidationState { return 0; }
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+@@ -20778,6 +20783,8 @@
+     (q ? yes : no).store(pc, std::memory_order_relaxed);
+     return q;
+ }
++
++#include "X1EIndirect.hpp"
+
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+@@ -23660,6 +23667,7 @@
+ }
+ - (void)commit {
+     [self _waitForActiveEncodersBeforeCommit];
++    if (_indirectEdits && !_error) nm_icb::commitEdits(self);
+     if (_gpuTsState == 1u) [self _nmGpuTsEnd];
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+@@ -23762,6 +23770,7 @@
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
+     [self _waitForActiveEncodersBeforeCommit];
++    if (_indirectEdits && !_error) nm_icb::commitEdits(self);
+     if (_gpuTsState == 1u) [self _nmGpuTsEnd];
+     // The frame's last command buffer: hand it to the submit thread and let the swap follow at once. The display
+     // waits for the hold, so it never scans the surface out before this work is known to the GPU.
+@@ -25491,6 +25500,25 @@
+ }
+
+ @implementation NMV2BlitCommandEncoder
++- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    if (_ended) return;
++    if (!nm_icb::get(buffer, range)) return nm_icb::fail(_cmdBuf, @"invalid ICB reset");
++    nm_icb::edit(_cmdBuf, (NMV2IndirectList *)buffer, range);
++}
++- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)range
++                     destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)index {
++    if (_ended) return;
++    auto dstRange = NSMakeRange(index, range.length);
++    auto src = nm_icb::get(source, range);
++    auto dst = nm_icb::get(destination, dstRange);
++    if (!src || !dst || src.device != dst.device || src->_descriptor.commandTypes != dst->_descriptor.commandTypes)
++        return nm_icb::fail(_cmdBuf, @"incompatible ICB copy");
++    nm_icb::edit(_cmdBuf, dst, dstRange, nm_icb::snapshot(_cmdBuf, src, range));
++}
++- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    // Holes are already skipped by the sparse host list.
++    if (!_ended && !nm_icb::get(buffer, range)) nm_icb::fail(_cmdBuf, @"invalid ICB optimization range");
++}
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBlitCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+ - (void)insertDebugSignpost:(NSString *)string { (void)string; }
+@@ -27899,6 +27927,14 @@
+ }
+
+ @implementation NMV2ComputeCommandEncoder
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    nm_icb::execute(self, buffer, range);
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)ranges
++           indirectBufferOffset:(NSUInteger)offset {
++    if (!ranges) return nm_icb::fail(_cmdBuf, @"missing GPU ICB range");
++    nm_icb::execute(self, buffer, NSMakeRange(0, buffer.size), ranges, offset);
++}
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+ - (MTLDispatchType)dispatchType { return _dispatchType; }
+@@ -28844,7 +28880,8 @@
+                         _newComputePipelineStateWithFunction:origPipe->_function
+                         linkedFunctions:origPipe->_linkedFunctionsDescriptor preloadedLibraries:nil
+                         label:origPipe->_label localSizeOverride:key.dims globalAddrBufferMask:wantGaMask
+-                        uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr error:&err];
++                        uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
++                        allowIndirect:origPipe->_allowsIndirect error:&err];
+                 }
+                 if (!variant || !variant->_exactTgLayout || variant->_sharedSizeBytes < sum ||
+                     variant->_sharedSizeBytes > x1e_tg::limit) {
+@@ -29832,6 +29869,14 @@
+ @end
+
+ @implementation NMV2RenderCommandEncoder
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    nm_icb::execute(self, buffer, range);
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)ranges
++           indirectBufferOffset:(NSUInteger)offset {
++    if (!ranges) return nm_icb::fail(_cmdBuf, @"missing GPU ICB range");
++    nm_icb::execute(self, buffer, NSMakeRange(0, buffer.size), ranges, offset);
++}
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+ - (NSUInteger)tileWidth { return 32; }
+@@ -33130,6 +33175,15 @@
+ @end
+
+ @implementation NMV2DeferredRenderCommandEncoder
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e executeCommandsInBuffer:buffer withRange:range]; }];
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)ranges
++           indirectBufferOffset:(NSUInteger)offset {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e executeCommandsInBuffer:buffer indirectBuffer:ranges indirectBufferOffset:offset];
++    }];
++}
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
+ - (id<MTLDevice>)device { return _device; }
+ - (NSUInteger)tileWidth { return 32; }
+@@ -38799,6 +38853,7 @@
+                                          uboSpecSlots:nullptr
+                                        uboSpecOffsets:nullptr
+                                         uboSpecValues:nullptr
++                                            allowIndirect:NO
+                                                 error:error];
+ }
+ - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+@@ -38811,6 +38866,7 @@
+                                                        uboSpecSlots:(const uint32_t *)uboSpecSlots
+                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
+                                                       uboSpecValues:(const uint32_t *)uboSpecValues
++                                                     allowIndirect:(BOOL)allowIndirect
+                                                               error:(NSError **)error {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev) {
+@@ -38959,7 +39015,7 @@
+         }
+         return nil;
+     }
+-    NSString *cacheKey = [NSString stringWithFormat:@"cs:%@", nm_v2_hex16(cacheDigest)];
++    NSString *cacheKey = [NSString stringWithFormat:allowIndirect ? @"ic:%@" : @"cs:%@", nm_v2_hex16(cacheDigest)];
+     NMV2_LOCK(st) {
+         id cached = st->_pipelineCache[cacheKey];
+         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
+@@ -39001,6 +39057,7 @@
+     isAirCompiled = fn->_hasAirCompiled;
+ #endif
+     NMV2ComputePipelineState *pso = [[NMV2ComputePipelineState alloc] init];
++    pso->_allowsIndirect = allowIndirect;
+     pso->_device = (id<MTLDevice>)self;
+     pso->_backendBox = st->_backendBox;
+     pso->_function = fn;
+@@ -39227,11 +39284,12 @@
+         }
+     }
+     x1e_stage::Scope scope(layout.mask ? &layout : nullptr);
+-    id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
+-                                                                 linkedFunctions:descriptor.linkedFunctions
+-                                                              preloadedLibraries:descriptor.preloadedLibraries
+-                                                                           label:descriptor.label
+-                                                                           error:error];
++    id<MTLComputePipelineState> pso = [self
++        _newComputePipelineStateWithFunction:descriptor.computeFunction
++        linkedFunctions:descriptor.linkedFunctions preloadedLibraries:descriptor.preloadedLibraries
++        label:descriptor.label localSizeOverride:nullptr globalAddrBufferMask:0u
++        uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
++        allowIndirect:descriptor.supportIndirectCommandBuffers error:error];
+     if (pso && reflection) *reflection = pso.reflection;
+     return pso;
+ }
+@@ -39838,7 +39896,7 @@
+     }
+     static const char kHexDigits[] = "0123456789abcdef";
+     char keyBuf[35];
+-    keyBuf[0] = 'g'; keyBuf[1] = 'r'; keyBuf[2] = ':';
++    keyBuf[0] = descriptor.supportIndirectCommandBuffers ? 'i' : 'g'; keyBuf[1] = 'r'; keyBuf[2] = ':';
+     for (size_t i = 0; i < 16u; ++i) {
+         keyBuf[3u + i * 2u] = kHexDigits[(cacheDigest[i] >> 4u) & 0xFu];
+         keyBuf[4u + i * 2u] = kHexDigits[cacheDigest[i] & 0xFu];
+@@ -40103,6 +40161,7 @@
+     tpl.alpha_blend_op = alphaOp;
+
+     NMV2RenderPipelineState *pso = [[NMV2RenderPipelineState alloc] init];
++    pso->_allowsIndirect = descriptor.supportIndirectCommandBuffers;
+     pso->_device = (id<MTLDevice>)self;
+     pso->_backendBox = st->_backendBox;
+     pso->_vertexFunction = vsFn;
+@@ -40556,18 +40615,16 @@
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout {
+     return [self newIndirectArgumentEncoderWithLayout:layout];
+ }
+-// No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
++// CPU encoding is available for explicit use. Do not report GPU encoding.
+ - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                        maxCommandCount:(NSUInteger)maxCount
+                                                                options:(MTLResourceOptions)options {
+-    (void)descriptor; (void)maxCount; (void)options;
+-    return nil;
++    return nm_icb::create(self,descriptor,maxCount,options);
+ }
+ - (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                     maxCount:(NSUInteger)maxCount
+                                      options:(MTLResourceOptions)options {
+-    (void)descriptor; (void)maxCount; (void)options;
+-    return nil;
++    return nm_icb::create(self,descriptor,maxCount,options);
+ }
+ - (id)newIndirectRenderCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
+     (void)buffer;

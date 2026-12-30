@@ -1,0 +1,969 @@
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -409,6 +409,7 @@
+         pipeline: u32,
+     },
+     DispatchCompute {
++        predicate: Option<(NmResourceToken, u64)>,
+         groups: [u32; 3],
+         local_size: [u32; 3],
+         last_local_size: [u32; 3],
+@@ -1984,6 +1985,20 @@
+         self.ops.push(PlannedOp::BindComputePipeline { pipeline });
+     }
+
++    /// Attach one GPU visibility word to the immediately preceding dispatch.
++    /// This leaves all of its state setup unconditional, including partial groups.
++    pub fn predicate_last_dispatch(&mut self, buffer: NmResourceToken, offset: u64) -> bool {
++        let Some(PlannedOp::DispatchCompute { predicate, .. }) = self.ops.last_mut() else {
++            return false;
++        };
++        if predicate.is_some() || offset & 3 != 0 || buffer.id == 0 {
++            return false;
++        }
++        *predicate = Some((buffer, offset));
++        self.explicit_leases.add(buffer, ACCESS_READ);
++        true
++    }
++
+     pub fn dispatch_compute(
+         &mut self,
+         groups: [u32; 3],
+@@ -2034,6 +2049,7 @@
+         let bound_resources = push_range(&mut self.arenas.resource_refs, bound_resources);
+         let push_constants = push_range(&mut self.arenas.bytes, push_constants);
+         self.ops.push(PlannedOp::DispatchCompute {
++            predicate: None,
+             groups,
+             local_size,
+             last_local_size,
+@@ -5066,6 +5082,7 @@
+                     }
+                 }
+                 PlannedOp::DispatchCompute {
++                    predicate,
+                     groups,
+                     local_size,
+                     last_local_size,
+@@ -5099,6 +5116,20 @@
+                         bindless_ridx = Some(idx);
+                         accum_cs_hazard(pool, ACCESS_READ);
+                     }
++                    // The first relocation carries the predicate. Register it as
++                    // an ordinary read so earlier GPU writes are visible to CP.
++                    let condition = if let Some((buffer, offset)) = predicate {
++                        let idx = ensure_res(buffer, &mut resources, res_index_by_id)?;
++                        let addr = resources[idx as usize].gpu_addr;
++                        if offset.checked_add(4).ok_or(EmitStatus::BoundsOverflow)? > addr.size_bytes {
++                            return Err(EmitStatus::BoundsOverflow.into());
++                        }
++                        let va = addr.va.checked_add(offset).ok_or(EmitStatus::BoundsOverflow)?;
++                        accum_cs_hazard(buffer, ACCESS_READ);
++                        Some((idx, offset, va))
++                    } else {
++                        None
++                    };
+                     bound_indices.clear();
+                     for &(tok, mask) in bound_resources {
+                         let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
+@@ -5137,9 +5168,21 @@
+                     }
+
+                     let cmd_idx = commands.len() as u32;
++                    let mut flags = base_flags;
++                    if let Some((idx, offset, va)) = condition {
++                        flags |= command_flags::PREDICATED_DISPATCH;
++                        relocs.push(NmRelocEntry {
++                            command_index: cmd_idx,
++                            resource_index: idx,
++                            offset_in_resource: offset,
++                            expected_va: va,
++                            access_flags: ACCESS_READ,
++                            reserved: 0,
++                        });
++                    }
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::DispatchCompute as u16,
+-                        flags: base_flags,
++                        flags,
+                         pass_id: cur_pass_id,
+                         resource_start: bindless_ridx.unwrap_or(0),
+                         resource_count: u32::from(bindless_ridx.is_some()),
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5664,6 +5664,28 @@
+             };
+         }
+         NM_V2_OK
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_predicate_last_dispatch(
++    batch: *mut NmV2CommandBatch,
++    buffer: u64,
++    generation: u32,
++    kind: u16,
++    flags: u16,
++    offset: u64,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let token = token_from_raw(buffer, generation, kind, flags);
++        if p.predicate_last_dispatch(token, offset) { NM_V2_OK } else { NM_V2_ERR_INVALID_ARG }
+     })
+ }
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5005,8 +5005,20 @@
+                 const uint32_t const_vec4s = (cmd.payload_bytes + 15u) / 16u;
+                 const uint32_t const_dwords = const_vec4s * 4u;
+                 const bool cs_instrlen_wa = (writer.compute_state().instrlen > 127u);
++                uint64_t condition = 0;
++                if (cmd.flags & NM_CMD_FLAG_PREDICATED_DISPATCH) {
++                    if (cmd_relocs.empty()) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    const auto &rel = *cmd_relocs.begin();
++                    if (rel.resource_index >= hdr.resource_count) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    const auto &addr = resources[rel.resource_index].gpu_addr;
++                    if (addr.size_bytes < 4 || rel.offset_in_resource > addr.size_bytes - 4 ||
++                        rel.expected_va < addr.va || rel.expected_va - addr.va != rel.offset_in_resource ||
++                        !rel.expected_va || (rel.expected_va & 3u))
++                        return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    condition = rel.expected_va;
++                }
+                 const uint32_t worst_case =
+-                    36u + (const_vec4s > 0 ? (4u + const_dwords) : 0u) + (cs_instrlen_wa ? 8u : 0u);
++                    36u + (condition ? 9u : 0u) + (const_vec4s > 0 ? (4u + const_dwords) : 0u) + (cs_instrlen_wa ? 8u : 0u);
+
+                 st = writer.ensure_budget(worst_case, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
+                 if (st != NM_EMIT_OK) return st;
+@@ -5113,6 +5125,19 @@
+                 if ((env_cs_dispatch_max >= 0 && static_cast<int32_t>(my_cs_idx) >= env_cs_dispatch_max) ||
+                     (env_cs_dispatch_skip >= 0 && static_cast<int32_t>(my_cs_idx) == env_cs_dispatch_skip)) {
+                     break;
++                }
++                if (condition) {
++                    // CP may prefetch the predicate ahead of the compute fence.
++                    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++                    if (st != NM_EMIT_OK) return st;
++                    st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
++                    if (st != NM_EMIT_OK) return st;
++                    // As in Mesa tu_query_pool.cc: both addresses refer to a
++                    // boolean. Execute the five following dwords iff 0 < word < 2.
++                    const uint32_t lo = uint32_t(condition), hi = uint32_t(condition >> 32);
++                    const uint32_t gate[] = {lo, hi, lo, hi, 2u, 5u};
++                    st = writer.emit_pkt7(CP_COND_EXEC, gate, 6);
++                    if (st != NM_EMIT_OK) return st;
+                 }
+                 const uint32_t exec_cs[4] = {0, gx, gy, gz};
+                 st = writer.emit_pkt7(CP_EXEC_CS, exec_cs, 4);
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -583,6 +583,8 @@
+ int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format,
+                                         uint32_t mip_levels, uint32_t array_layers,
+                                         NmV2LinearMipLayout *out_layout);
++int32_t nm_v2_batch_predicate_last_dispatch(NmV2CommandBatch *batch, uint64_t buffer, uint32_t generation,
++                                            uint16_t kind, uint16_t flags, uint64_t offset);
+ int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
+                                  uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
+ int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch,
+diff --git a/schema/command_batch.schema b/schema/command_batch.schema
+--- a/schema/command_batch.schema
++++ b/schema/command_batch.schema
+@@ -86,7 +86,8 @@
+         "IN_UNSPLITTABLE_PASS": 1,
+         "SAFE_SPLIT_POINT": 2,
+         "REQUIRES_CACHE_FLUSH": 4,
+-        "REQUIRES_CACHE_INVALIDATE": 8
++        "REQUIRES_CACHE_INVALIDATE": 8,
++        "PREDICATED_DISPATCH": 16
+       }
+     },
+     "NmBatchFlags": {
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -219,6 +219,7 @@
+     NM_CMD_FLAG_SAFE_SPLIT_POINT          = 1u << 1,
+     NM_CMD_FLAG_REQUIRES_CACHE_FLUSH      = 1u << 2,
+     NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE = 1u << 3,
++    NM_CMD_FLAG_PREDICATED_DISPATCH       = 1u << 4,
+ };
+
+ enum NmBatchFlags {
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -228,6 +228,7 @@
+     pub const SAFE_SPLIT_POINT: u16 = 1 << 1;
+     pub const REQUIRES_CACHE_FLUSH: u16 = 1 << 2;
+     pub const REQUIRES_CACHE_INVALIDATE: u16 = 1 << 3;
++    pub const PREDICATED_DISPATCH: u16 = 1 << 4;
+ }
+
+ pub mod batch_flags {
+diff --git a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+new file mode 100644
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+@@ -0,0 +1,748 @@
++// SPDX-License-Identifier: MIT
++// CPU-recorded ICBs. The records are host objects, never GPU addresses.
++// Expand them through the normal encoders so resource tracking, specializations
++// and the ordinary draw/dispatch validation remain in one place.
++#pragma once
++#include <map>
++
++namespace nm_icb {
++struct Binding {
++    NSUInteger index, offset, stride;
++    id<MTLBuffer> buffer;
++};
++using Bindings = std::vector<Binding>;
++inline void bind(Bindings &bindings, Binding b) {
++    for (auto &prev : bindings)
++        if (prev.index == b.index) {
++            prev = b;
++            return;
++        }
++    bindings.push_back(b);
++}
++struct Record {
++    MTLIndirectCommandType type{};
++    id<MTLRenderPipelineState> render;
++    id<MTLComputePipelineState> compute;
++    Bindings vertex, fragment, kernel;
++    std::map<NSUInteger, NSUInteger> threadgroup;
++    bool barrier = false, hasRegion = false, unsupported = false;
++    MTLRegion region{};
++    MTLSize grid{}, group{};
++    MTLPrimitiveType primitive{};
++    MTLIndexType indexType{};
++    id<MTLBuffer> indices, points, factors;
++    NSUInteger start = 0, count = 0, instances = 0, baseInstance = 0, indexOffset = 0;
++    NSInteger baseVertex = 0;
++    NSUInteger controls = 0, pointOffset = 0, factorOffset = 0, factorStride = 0;
++    id<MTLDepthStencilState> depth;
++    float bias = 0, slope = 0, clamp = 0;
++    MTLDepthClipMode clip = MTLDepthClipModeClip;
++    MTLCullMode cull = MTLCullModeNone;
++    MTLWinding winding = MTLWindingClockwise;
++    MTLTriangleFillMode fill = MTLTriangleFillModeFill;
++};
++static void fail(NMV2CommandBuffer *cb, NSString *message) {
++    if (!cb)
++        return;
++    NMV2_LOCK(cb) {
++        if (!cb->_error)
++            cb->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, message);
++    }
++}
++} // namespace nm_icb
++
++@interface NMV2IndirectSlot : NSObject <MTLIndirectRenderCommand, MTLIndirectComputeCommand> {
++  @public
++    nm_icb::Record _r;
++}
++@end
++
++@implementation NMV2IndirectSlot
++- (void)reset {
++    _r = nm_icb::Record{};
++}
++- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p {
++    _r.render = p;
++}
++- (void)setComputePipelineState:(id<MTLComputePipelineState>)p {
++    _r.compute = p;
++}
++- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++    nm_icb::bind(_r.vertex, {i, o, NSNotFound, b});
++}
++- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i {
++    nm_icb::bind(_r.vertex, {i, o, s, b});
++}
++- (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++    nm_icb::bind(_r.fragment, {i, o, NSNotFound, b});
++}
++- (void)setKernelBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++    nm_icb::bind(_r.kernel, {i, o, NSNotFound, b});
++}
++- (void)setKernelBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i {
++    nm_icb::bind(_r.kernel, {i, o, s, b});
++}
++- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)i {
++    _r.threadgroup[i] = length;
++}
++- (void)setStageInRegion:(MTLRegion)r {
++    _r.region = r;
++    _r.hasRegion = true;
++}
++- (void)setBarrier {
++    _r.barrier = true;
++}
++- (void)clearBarrier {
++    _r.barrier = false;
++}
++- (void)concurrentDispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
++    _r.type = MTLIndirectCommandTypeConcurrentDispatch;
++    _r.grid = grid;
++    _r.group = group;
++}
++- (void)concurrentDispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
++    _r.type = MTLIndirectCommandTypeConcurrentDispatchThreads;
++    _r.grid = grid;
++    _r.group = group;
++}
++- (void)setDepthStencilState:(id<MTLDepthStencilState>)s {
++    _r.depth = s;
++}
++- (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c {
++    _r.bias = b;
++    _r.slope = s;
++    _r.clamp = c;
++}
++- (void)setDepthClipMode:(MTLDepthClipMode)m {
++    _r.clip = m;
++}
++- (void)setCullMode:(MTLCullMode)m {
++    _r.cull = m;
++}
++- (void)setFrontFacingWinding:(MTLWinding)w {
++    _r.winding = w;
++}
++- (void)setTriangleFillMode:(MTLTriangleFillMode)m {
++    _r.fill = m;
++}
++- (void)drawPrimitives:(MTLPrimitiveType)p
++           vertexStart:(NSUInteger)s
++           vertexCount:(NSUInteger)c
++         instanceCount:(NSUInteger)n
++          baseInstance:(NSUInteger)base {
++    _r.type = MTLIndirectCommandTypeDraw;
++    _r.primitive = p;
++    _r.start = s;
++    _r.count = c;
++    _r.instances = n;
++    _r.baseInstance = base;
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)p
++                   indexCount:(NSUInteger)c
++                    indexType:(MTLIndexType)t
++                  indexBuffer:(id<MTLBuffer>)b
++            indexBufferOffset:(NSUInteger)o
++                instanceCount:(NSUInteger)n
++                   baseVertex:(NSInteger)v
++                 baseInstance:(NSUInteger)base {
++    _r.type = MTLIndirectCommandTypeDrawIndexed;
++    _r.primitive = p;
++    _r.count = c;
++    _r.indexType = t;
++    _r.indices = b;
++    _r.indexOffset = o;
++    _r.instances = n;
++    _r.baseVertex = v;
++    _r.baseInstance = base;
++}
++- (void)drawPatches:(NSUInteger)cp
++                                patchStart:(NSUInteger)s
++                                patchCount:(NSUInteger)c
++                          patchIndexBuffer:(id<MTLBuffer>)i
++                    patchIndexBufferOffset:(NSUInteger)o
++                             instanceCount:(NSUInteger)n
++                              baseInstance:(NSUInteger)base
++                  tessellationFactorBuffer:(id<MTLBuffer>)f
++            tessellationFactorBufferOffset:(NSUInteger)fo
++    tessellationFactorBufferInstanceStride:(NSUInteger)stride {
++    _r.type = MTLIndirectCommandTypeDrawPatches;
++    _r.controls = cp;
++    _r.start = s;
++    _r.count = c;
++    _r.indices = i;
++    _r.indexOffset = o;
++    _r.instances = n;
++    _r.baseInstance = base;
++    _r.factors = f;
++    _r.factorOffset = fo;
++    _r.factorStride = stride;
++}
++- (void)drawIndexedPatches:(NSUInteger)cp
++                                patchStart:(NSUInteger)s
++                                patchCount:(NSUInteger)c
++                          patchIndexBuffer:(id<MTLBuffer>)i
++                    patchIndexBufferOffset:(NSUInteger)o
++                   controlPointIndexBuffer:(id<MTLBuffer>)points
++             controlPointIndexBufferOffset:(NSUInteger)po
++                             instanceCount:(NSUInteger)n
++                              baseInstance:(NSUInteger)base
++                  tessellationFactorBuffer:(id<MTLBuffer>)f
++            tessellationFactorBufferOffset:(NSUInteger)fo
++    tessellationFactorBufferInstanceStride:(NSUInteger)stride {
++    [self drawPatches:cp
++                                    patchStart:s
++                                    patchCount:c
++                              patchIndexBuffer:i
++                        patchIndexBufferOffset:o
++                                 instanceCount:n
++                                  baseInstance:base
++                      tessellationFactorBuffer:f
++                tessellationFactorBufferOffset:fo
++        tessellationFactorBufferInstanceStride:stride];
++    _r.type = MTLIndirectCommandTypeDrawIndexedPatches;
++    _r.points = points;
++    _r.pointOffset = po;
++}
++// No mesh descriptor is accepted. Imageblocks and mesh commands cannot be replayed.
++- (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {
++    _r.unsupported = true;
++}
++- (void)setObjectThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i {
++    _r.unsupported = true;
++}
++- (void)setObjectBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++    _r.unsupported = true;
++}
++- (void)setMeshBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++    _r.unsupported = true;
++}
++- (void)drawMeshThreads:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
++    _r.unsupported = true;
++}
++- (void)drawMeshThreadgroups:(MTLSize)g
++    threadsPerObjectThreadgroup:(MTLSize)o
++      threadsPerMeshThreadgroup:(MTLSize)m {
++    _r.unsupported = true;
++}
++@end
++
++@interface NMV2IndirectList : NMV2Object <MTLIndirectCommandBuffer> {
++  @public
++    MTLIndirectCommandBufferDescriptor *_descriptor;
++    NSUInteger _count;
++    id<MTLDevice> _device;
++    MTLResourceOptions _options;
++    std::map<NSUInteger, NMV2IndirectSlot *> _slots;
++}
++@property(copy, atomic) NSString *label;
++@end
++
++namespace nm_icb {
++constexpr NSUInteger graphics = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed |
++                                MTLIndirectCommandTypeDrawPatches | MTLIndirectCommandTypeDrawIndexedPatches;
++constexpr NSUInteger compute =
++    MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
++static NMV2IndirectList *create(id dev, MTLIndirectCommandBufferDescriptor *d, NSUInteger n,
++                                MTLResourceOptions options) {
++    const auto types = d.commandTypes;
++    if (!d || !n || n > UINT32_MAX || !types || (types & ~(graphics | compute)) ||
++        ((types & graphics) && (types & compute)) || d.supportRayTracing || d.supportColorAttachmentMapping ||
++        d.maxKernelBufferBindCount > kNMV2MaxComputeBufferSlots ||
++        d.maxVertexBufferBindCount > kNMV2MaxComputeBufferSlots ||
++        d.maxFragmentBufferBindCount > kNMV2MaxComputeBufferSlots ||
++        (options & MTLResourceStorageModeMask) == MTLResourceStorageModeMemoryless)
++        return nil;
++    auto list = [NMV2IndirectList new];
++    list->_descriptor = [d copy];
++    list->_device = dev;
++    list->_count = n;
++    list->_options = options;
++    return list;
++}
++static NMV2IndirectList *get(id object, NSRange range) {
++    if (![object isKindOfClass:[NMV2IndirectList class]])
++        return nil;
++    NMV2IndirectList *list = object;
++    return range.location <= list->_count && range.length <= list->_count - range.location ? list : nil;
++}
++static NMV2IndirectSlot *slot(NMV2IndirectList *list, NSUInteger i) {
++    if (i >= list->_count)
++        return nil;
++    @synchronized(list) {
++        auto &s = list->_slots[i];
++        if (!s)
++            s = [NMV2IndirectSlot new];
++        return s;
++    }
++}
++using Records = std::vector<std::pair<NSUInteger, Record>>;
++} // namespace nm_icb
++
++@interface NMV2IndirectEdit : NSObject {
++  @public
++    NMV2IndirectList *_destination;
++    NSRange _range;
++    nm_icb::Records _records;
++}
++@end
++@implementation NMV2IndirectEdit
++@end
++
++namespace nm_icb {
++// Blit copies and resets are visible to later encoders in this command
++// buffer. Discarding an uncommitted command buffer must leave the ICB intact.
++static void edit(NMV2CommandBuffer *cb, NMV2IndirectList *list, NSRange range, Records records = {}) {
++    auto change = [NMV2IndirectEdit new];
++    change->_destination = list;
++    change->_range = range;
++    change->_records = std::move(records);
++    if (!cb->_indirectEdits)
++        cb->_indirectEdits = [NSMutableArray new];
++    [cb->_indirectEdits addObject:change];
++}
++static void commitEdits(NMV2CommandBuffer *cb) {
++    for (NMV2IndirectEdit *change in cb->_indirectEdits) {
++        auto list = change->_destination;
++        @synchronized(list) {
++            [list resetWithRange:change->_range];
++            for (auto &[i, r] : change->_records)
++                slot(list, change->_range.location + i)->_r = std::move(r);
++        }
++    }
++    cb->_indirectEdits = nil;
++}
++static Records snapshot(NMV2CommandBuffer *cb, NMV2IndirectList *list, NSRange range) {
++    Records result;
++    @synchronized(list) {
++        for (auto i = list->_slots.lower_bound(range.location);
++             i != list->_slots.end() && i->first < NSMaxRange(range); ++i)
++            if (i->second->_r.type || i->second->_r.unsupported)
++                result.emplace_back(i->first - range.location, i->second->_r);
++    }
++    for (NMV2IndirectEdit *change in cb->_indirectEdits) {
++        if (change->_destination != list || !NSIntersectionRange(range, change->_range).length)
++            continue;
++        std::erase_if(result, [&](const auto &entry) {
++            return NSLocationInRange(entry.first + range.location, change->_range);
++        });
++        for (auto &[offset, record] : change->_records) {
++            NSUInteger i = change->_range.location + offset;
++            if (NSLocationInRange(i, range))
++                result.emplace_back(i - range.location, record);
++        }
++        std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
++    }
++    return result;
++}
++static bool valid(const Bindings &bindings, NSUInteger limit, id<MTLDevice> dev) {
++    for (auto &b : bindings)
++        if (b.index >= limit || b.index >= kNMV2MaxComputeBufferSlots || b.buffer.device != dev ||
++            b.offset > b.buffer.length)
++            return false;
++    return true;
++}
++} // namespace nm_icb
++
++@implementation NMV2IndirectList
++- (NSUInteger)size {
++    return _count;
++}
++- (id<MTLDevice>)device {
++    return _device;
++}
++- (MTLResourceOptions)resourceOptions {
++    return _options;
++}
++- (MTLStorageMode)storageMode {
++    return MTLStorageMode((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
++}
++- (MTLCPUCacheMode)cpuCacheMode {
++    return MTLCPUCacheMode((_options & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift);
++}
++- (MTLHazardTrackingMode)hazardTrackingMode {
++    auto mode =
++        MTLHazardTrackingMode((_options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
++    return mode == MTLHazardTrackingModeDefault ? MTLHazardTrackingModeTracked : mode;
++}
++- (NSUInteger)allocatedSize {
++    @synchronized(self) {
++        return _slots.size() * sizeof(nm_icb::Record);
++    }
++}
++- (id<MTLHeap>)heap {
++    return nil;
++}
++- (NSUInteger)heapOffset {
++    return 0;
++}
++- (void)makeAliasable {
++}
++- (BOOL)isAliasable {
++    return NO;
++}
++- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
++    return MTLPurgeableStateNonVolatile;
++}
++- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)task {
++    return KERN_NOT_SUPPORTED;
++}
++- (MTLResourceID)gpuResourceID {
++    return MTLResourceID{};
++}
++- (void)resetWithRange:(NSRange)range {
++    if (!nm_icb::get(self, range))
++        return;
++    @synchronized(self) {
++        for (auto i = _slots.lower_bound(range.location); i != _slots.end() && i->first < NSMaxRange(range); ++i)
++            [i->second reset];
++    }
++}
++- (id<MTLIndirectRenderCommand>)indirectRenderCommandAtIndex:(NSUInteger)i {
++    return _descriptor.commandTypes & nm_icb::graphics ? nm_icb::slot(self, i) : nil;
++}
++- (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)i {
++    return _descriptor.commandTypes & nm_icb::compute ? nm_icb::slot(self, i) : nil;
++}
++@end
++namespace nm_icb {
++// Each active host slot has one 32-byte packet. Its first word is either
++// a compute predicate or the count of a Metal indirect draw.
++static id<MTLComputePipelineState> rangePipeline(id<MTLDevice> dev) {
++    auto st = nm_v2_state(dev);
++    NSString *key = @"nm-icb-range";
++    NMV2_LOCK(st) {
++        if (id<MTLComputePipelineState> p = st->_pipelineCache[key])
++            return p;
++    }
++    auto source = @R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++kernel void nmSelectICB(device const uint *range [[buffer(0)]],device uint *args [[buffer(1)]],
++                        constant uint &count [[buffer(2)]],uint i [[thread_position_in_grid]]){
++    if(i>=count)return;
++    uint slot=args[i*8+7];
++    if(slot<range[0] || slot-range[0]>=range[1])args[i*8]=0;
++}
++)MSL";
++    NSError *err = nil;
++    auto lib = [dev newLibraryWithSource:source options:nil error:&err];
++    auto fn = [lib newFunctionWithName:@"nmSelectICB"];
++    auto p = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
++    if (p) {
++        NMV2_LOCK(st) { st->_pipelineCache[key] = p; }
++    }
++    return p;
++}
++static NMV2Buffer *selectRange(NMV2CommandBuffer *cb, const Records &records, id<MTLBuffer> ranges,
++                               NSUInteger offset, bool render) {
++    auto src = nm_v2_as_buffer(ranges);
++    if (!src || src.device != cb->_device || offset % 4 || offset > src.length || src.length - offset < 8 ||
++        records.empty() || records.size() > UINT32_MAX / 8)
++        return nil;
++    size_t mark = 0;
++    if (render && (nm_v2_batch_patch_mark(cb->_batch, src->_res.token_id, 0, &mark) != NM_V2_OK || !mark))
++        return nil;
++    auto pso = rangePipeline(cb->_device);
++    auto out =
++        nm_v2_as_buffer([cb->_device newBufferWithLength:records.size() * 32 options:MTLResourceStorageModeShared]);
++    if (!pso || !out)
++        return nil;
++    auto dst = (uint32_t *)out.contents;
++    if (!dst)
++        return nil;
++    for (const auto &[slot, r] : records) {
++        if (r.count > UINT32_MAX || r.instances > UINT32_MAX || r.start > UINT32_MAX ||
++            r.baseInstance > UINT32_MAX || r.baseVertex < INT32_MIN || r.baseVertex > INT32_MAX)
++            return nil;
++        dst[0] = render ? uint32_t(r.count) : 1;
++        dst[1] = uint32_t(r.instances);
++        dst[2] = uint32_t(r.start);
++        dst[3] = uint32_t(r.baseInstance);
++        if (r.type == MTLIndirectCommandTypeDrawIndexed) {
++            dst[2] = 0;
++            dst[3] = uint32_t(r.baseVertex);
++            dst[4] = uint32_t(r.baseInstance);
++        }
++        dst[7] = uint32_t(slot);
++        dst += 8;
++    }
++    if (!render && nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK)
++        return nil;
++    auto cs = [NMV2ComputeCommandEncoder new];
++    cs->_cmdBuf = cb;
++    cs->_patchPrepass = YES;
++    cs->_dispatchType = MTLDispatchTypeSerial;
++    cs->_csBindlessDirty = YES;
++    [cs setComputePipelineState:pso];
++    [cs setBuffer:src offset:offset atIndex:0];
++    [cs setBuffer:out offset:0 atIndex:1];
++    uint32_t count = uint32_t(records.size());
++    [cs setBytes:&count length:4 atIndex:2];
++    [cs dispatchThreadgroups:MTLSizeMake((count + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++    [cs endEncoding];
++    int32_t rc = render ? nm_v2_batch_finish_patch(cb->_batch, mark) : nm_v2_batch_barrier(cb->_batch, 1u, 1u);
++    return rc == NM_V2_OK ? out : nil;
++}
++static void execute(NMV2ComputeCommandEncoder *parent, id<MTLIndirectCommandBuffer> object, NSRange range,
++                    id<MTLBuffer> ranges = nil, NSUInteger rangeOffset = 0) {
++    auto cb = parent->_cmdBuf;
++    auto list = get(object, range);
++    if (!cb || !cb->_batch || parent->_ended)
++        return;
++    if (!list || list.device != cb->_device || !(list->_descriptor.commandTypes & compute)) {
++        fail(cb, @"invalid indirect compute range");
++        return;
++    }
++    auto desc = list->_descriptor;
++    const bool inherit = desc.inheritBuffers;
++    const auto records = snapshot(cb, list, range);
++    if (records.empty())
++        return;
++    auto args = ranges ? selectRange(cb, records, ranges, rangeOffset, false) : nil;
++    if (ranges && !args)
++        return fail(cb, @"invalid GPU compute range");
++    NSUInteger packetIndex = 0;
++    // Record every dispatch with fresh slots. A per-command binding must
++    // neither fall through to the next command nor overwrite parent state.
++    [parent memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++    for (auto &[index, r] : records)
++        @autoreleasepool {
++            const NSUInteger packet = packetIndex++ * 32;
++            if (!r.grid.width || !r.grid.height || !r.grid.depth)
++                continue;
++            auto pso = desc.inheritPipelineState ? (id<MTLComputePipelineState>)parent->_pipeline : r.compute;
++            if (r.unsupported || !(r.type & desc.commandTypes) || !pso || pso.device != cb->_device ||
++                (!inherit && !valid(r.kernel, desc.maxKernelBufferBindCount, cb->_device))) {
++                fail(cb, @"invalid indirect compute command");
++                break;
++            }
++            auto cs = [NMV2ComputeCommandEncoder new];
++            cs->_cmdBuf = cb;
++            cs->_dispatchType = parent->_dispatchType;
++            cs->_declaredResources = parent->_declaredResources;
++            cs->_declaredHeaps = parent->_declaredHeaps;
++            cs->_csBindlessDirty = YES;
++            cs->_csTexMaskLo = parent->_csTexMaskLo;
++            cs->_csTexMaskHi = parent->_csTexMaskHi;
++            cs->_csSampMask = parent->_csSampMask;
++            std::copy_n(parent->_boundTextures, kNMV2MaxTextureSlots, cs->_boundTextures);
++            std::copy_n(parent->_boundSamplers, kNMV2MaxSamplerSlots, cs->_boundSamplers);
++            [cs setComputePipelineState:pso];
++            if (inherit) {
++                cs->_csBufMask = cs->_csDirtyBufMask = parent->_csBufMask;
++                cs->_csVftMask = parent->_csVftMask;
++                for (unsigned i = 0; i < kNMV2MaxComputeBufferSlots; i++) {
++                    cs->_boundBuffers[i] = parent->_boundBuffers[i];
++                    cs->_boundTransientBuffers[i] = parent->_boundTransientBuffers[i];
++                    cs->_boundOffsets[i] = parent->_boundOffsets[i];
++                    cs->_boundSizes[i] = parent->_boundSizes[i];
++                    cs->_boundInlineBytes[i] = parent->_boundInlineBytes[i];
++                    cs->_boundVFTs[i] = parent->_boundVFTs[i];
++                }
++            } else
++                for (auto &b : r.kernel) {
++                    if (b.stride != NSNotFound) {
++                        fail(cb, @"dynamic ICB kernel stride unavailable");
++                        return;
++                    }
++                    [cs setBuffer:b.buffer offset:b.offset atIndex:b.index];
++                }
++            for (auto [i, length] : r.threadgroup) {
++                if (i >= desc.maxKernelThreadgroupMemoryBindCount || i >= kNMV2MaxComputeBufferSlots) {
++                    fail(cb, @"invalid indirect threadgroup slot");
++                    return;
++                }
++                [cs setThreadgroupMemoryLength:length atIndex:i];
++            }
++            if (r.hasRegion)
++                [cs setStageInRegion:r.region];
++            if (r.type == MTLIndirectCommandTypeConcurrentDispatch)
++                [cs dispatchThreadgroups:r.grid threadsPerThreadgroup:r.group];
++            else
++                [cs dispatchThreads:r.grid threadsPerThreadgroup:r.group];
++            if (args) {
++                auto &a = args->_res;
++                if (nm_v2_batch_predicate_last_dispatch(cb->_batch, a.token_id, a.token_generation, a.token_kind,
++                                                        a.token_flags, packet) != NM_V2_OK) {
++                    fail(cb, @"cannot attach GPU dispatch predicate");
++                    break;
++                }
++            }
++            if (r.barrier || parent->_dispatchType == MTLDispatchTypeSerial)
++                [cs memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++        }
++    [parent memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++    [parent _resetComputeBatchStateOnSplit];
++}
++
++// A render pass cannot be split for replay. Save the parent bindings and
++// fixed-function state while keeping pass-global resource and hazard tracking.
++static void execute(NMV2RenderCommandEncoder *e, id<MTLIndirectCommandBuffer> object, NSRange range,
++                    id<MTLBuffer> ranges = nil, NSUInteger rangeOffset = 0) {
++    auto cb = e->_cmdBuf;
++    auto list = get(object, range);
++    if (!cb || !cb->_batch || !e->_slots || e->_ended)
++        return;
++    if (!list || list.device != cb->_device || !(list->_descriptor.commandTypes & graphics)) {
++        fail(cb, @"invalid indirect render range");
++        return;
++    }
++    const auto records = snapshot(cb, list, range);
++    if (records.empty() || ![e _flushPendingIndexedDraws])
++        return;
++    auto desc = list->_descriptor;
++    auto args = ranges ? selectRange(cb, records, ranges, rangeOffset, true) : nil;
++    if (ranges && !args)
++        return fail(cb, @"invalid GPU render range");
++    NSUInteger packetIndex = 0;
++    NMV2RenderSlotTable *parent = e->_slots;
++    NMV2RenderSlotTable slots = *parent;
++    auto pipeline = e->_pipeline;
++    auto ds = e->_depthStencil;
++    const auto vs = e->_vsBufMask, fs = e->_fsBufMask, strides = e->_vsStrideMask;
++    const auto cull = e->_cullMode, cw = e->_frontFacingCw, fill = e->_fillMode, clip = e->_depthClipClamp;
++    const float bias = e->_depthBias, slope = e->_depthSlopeScale, clamp = e->_depthBiasClamp;
++    auto factors = e->_patchFactors;
++    const auto offset = e->_patchOffset, stride = e->_patchInstanceStride;
++    e->_slots = &slots;
++    auto flushBindings = [&] {
++        e->_vsDirtyBufMask = e->_vsBufMask;
++        e->_fsDirtyBufMask = e->_fsBufMask;
++        e->_vertexBuffersDirty = e->_vsBindlessDirty = e->_fsBindlessDirty = YES;
++    };
++    const bool inherit = desc.inheritBuffers;
++    for (auto &[index, r] : records) {
++        auto pso = desc.inheritPipelineState ? (id<MTLRenderPipelineState>)pipeline : r.render;
++        if (r.unsupported || !(r.type & desc.commandTypes) || !pso || pso.device != cb->_device ||
++            (!inherit && (!valid(r.vertex, desc.maxVertexBufferBindCount, cb->_device) ||
++                          !valid(r.fragment, desc.maxFragmentBufferBindCount, cb->_device)))) {
++            fail(cb, @"invalid indirect render command");
++            break;
++        }
++        [e setRenderPipelineState:pso];
++        if (!inherit) {
++            for (uint32_t m = e->_vsBufMask | e->_vsStrideMask; m; m &= m - 1) {
++                auto i = __builtin_ctz(m);
++                [e setVertexBuffer:nil offset:0 attributeStride:0 atIndex:i];
++            }
++            for (uint32_t m = e->_fsBufMask; m; m &= m - 1)
++                [e setFragmentBuffer:nil offset:0 atIndex:__builtin_ctz(m)];
++            for (auto &b : r.vertex) {
++                if (b.stride == NSNotFound)
++                    [e setVertexBuffer:b.buffer offset:b.offset atIndex:b.index];
++                else
++                    [e setVertexBuffer:b.buffer offset:b.offset attributeStride:b.stride atIndex:b.index];
++            }
++            for (auto &b : r.fragment)
++                [e setFragmentBuffer:b.buffer offset:b.offset atIndex:b.index];
++            flushBindings();
++        }
++        if (!desc.inheritDepthStencilState)
++            [e setDepthStencilState:r.depth];
++        if (!desc.inheritDepthBias)
++            [e setDepthBias:r.bias slopeScale:r.slope clamp:r.clamp];
++        if (!desc.inheritDepthClipMode)
++            [e setDepthClipMode:r.clip];
++        if (!desc.inheritCullMode)
++            [e setCullMode:r.cull];
++        if (!desc.inheritFrontFacingWinding)
++            [e setFrontFacingWinding:r.winding];
++        if (!desc.inheritTriangleFillMode)
++            [e setTriangleFillMode:r.fill];
++        const NSUInteger packet = packetIndex++ * 32;
++        switch (r.type) {
++        case MTLIndirectCommandTypeDraw:
++            if (args)
++                [e drawPrimitives:r.primitive indirectBuffer:args indirectBufferOffset:packet];
++            else
++                [e drawPrimitives:r.primitive
++                      vertexStart:r.start
++                      vertexCount:r.count
++                    instanceCount:r.instances
++                     baseInstance:r.baseInstance];
++            break;
++        case MTLIndirectCommandTypeDrawIndexed:
++            if (args)
++                [e drawIndexedPrimitives:r.primitive
++                               indexType:r.indexType
++                             indexBuffer:r.indices
++                       indexBufferOffset:r.indexOffset
++                          indirectBuffer:args
++                    indirectBufferOffset:packet];
++            else
++                [e drawIndexedPrimitives:r.primitive
++                              indexCount:r.count
++                               indexType:r.indexType
++                             indexBuffer:r.indices
++                       indexBufferOffset:r.indexOffset
++                           instanceCount:r.instances
++                              baseVertex:r.baseVertex
++                            baseInstance:r.baseInstance];
++            break;
++        case MTLIndirectCommandTypeDrawPatches:
++        case MTLIndirectCommandTypeDrawIndexedPatches:
++            [e setTessellationFactorBuffer:r.factors offset:r.factorOffset instanceStride:r.factorStride];
++            if (args && r.type == MTLIndirectCommandTypeDrawPatches)
++                [e drawPatches:r.controls
++                          patchIndexBuffer:r.indices
++                    patchIndexBufferOffset:r.indexOffset
++                            indirectBuffer:args
++                      indirectBufferOffset:packet];
++            else if (args)
++                [e drawIndexedPatches:r.controls
++                                 patchIndexBuffer:r.indices
++                           patchIndexBufferOffset:r.indexOffset
++                          controlPointIndexBuffer:r.points
++                    controlPointIndexBufferOffset:r.pointOffset
++                                   indirectBuffer:args
++                             indirectBufferOffset:packet];
++            else if (r.type == MTLIndirectCommandTypeDrawPatches)
++                [e drawPatches:r.controls
++                                patchStart:r.start
++                                patchCount:r.count
++                          patchIndexBuffer:r.indices
++                    patchIndexBufferOffset:r.indexOffset
++                             instanceCount:r.instances
++                              baseInstance:r.baseInstance];
++            else
++                [e drawIndexedPatches:r.controls
++                                       patchStart:r.start
++                                       patchCount:r.count
++                                 patchIndexBuffer:r.indices
++                           patchIndexBufferOffset:r.indexOffset
++                          controlPointIndexBuffer:r.points
++                    controlPointIndexBufferOffset:r.pointOffset
++                                    instanceCount:r.instances
++                                     baseInstance:r.baseInstance];
++            break;
++        default:
++            fail(cb, @"unsupported command in render list");
++            break;
++        }
++        if (![e _flushPendingIndexedDraws])
++            break;
++        if (r.barrier)
++            [e memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
++                          afterStages:MTLRenderStageVertex | MTLRenderStageFragment
++                         beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
++    }
++    e->_slots = parent;
++    e->_pipeline = pipeline;
++    e->_depthStencil = ds;
++    e->_vsBufMask = vs;
++    e->_fsBufMask = fs;
++    e->_vsStrideMask = strides;
++    e->_cullMode = cull;
++    e->_frontFacingCw = cw;
++    e->_fillMode = fill;
++    e->_depthClipClamp = clip;
++    e->_depthBias = bias;
++    e->_depthSlopeScale = slope;
++    e->_depthBiasClamp = clamp;
++    e->_patchFactors = factors;
++    e->_patchOffset = offset;
++    e->_patchInstanceStride = stride;
++    e->_pipelineStateDirty = e->_depthStencilDirty = e->_depthBiasDirty = YES;
++    flushBindings();
++}
++} // namespace nm_icb

@@ -65,7 +65,8 @@ enum {
     Empty = 32768,
     Batch = 65536,
     Repeat = 131072,
-    Compute = 262144
+    Compute = 262144,
+    Recorded = 524288
 };
 static id<MTLLibrary> patchLib(bool quad, bool top) {
     auto code =
@@ -190,6 +191,7 @@ static void render(const Case &t) {
     }
     d.fragmentFunction = [lib newFunctionWithName:@"shade"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.supportIndirectCommandBuffers = !!(t.flags & Recorded);
     d.maxTessellationFactor = t.flags & Large ? 64 : 8;
     d.tessellationPartitionMode = t.mode;
     d.tessellationFactorStepFunction = t.step;
@@ -265,7 +267,7 @@ static void render(const Case &t) {
         [ce setBuffer:indirect offset:32 atIndex:1];
         [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [ce endEncoding];
-    } else if (t.flags & Indirect) {
+    } else if ((t.flags & Indirect) && !(t.flags & Recorded)) {
         // GPU-written arguments at a nonzero offset in a private resource.
         MTLDrawPatchIndirectArguments args = {(t.flags & Empty) ? 0u : patches, multi ? 2u : 1u, multi ? 1u : 0u,
                                               multi ? 2u : 0u};
@@ -291,7 +293,51 @@ static void render(const Case &t) {
         }
     id<MTLBuffer> cpIndex = t.flags & Points ? bindPoints(e, t.flags) : nil;
     unsigned count = (t.flags & Dynamic) ? 5 : (t.quad ? 4 : 3);
-    if (t.flags & Repeat) {
+    if (t.flags & Recorded) {
+        auto desc = [MTLIndirectCommandBufferDescriptor new];
+        desc.commandTypes = cpIndex ? MTLIndirectCommandTypeDrawIndexedPatches : MTLIndirectCommandTypeDrawPatches;
+        desc.inheritPipelineState = YES;
+        desc.inheritBuffers = YES;
+        auto list = [dev newIndirectCommandBufferWithDescriptor:desc
+                                                maxCommandCount:4
+                                                        options:MTLResourceStorageModeShared];
+        auto cmd = [list indirectRenderCommandAtIndex:2];
+        [e useResource:factor usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        if (remap)
+            [e useResource:idx usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        if (cpIndex)
+            [e useResource:cpIndex usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        if (cpIndex)
+            [cmd drawIndexedPatches:count
+                                            patchStart:multi ? 1 : 0
+                                            patchCount:patches
+                                      patchIndexBuffer:remap ? idx : nil
+                                patchIndexBufferOffset:remap ? 4 : 0
+                               controlPointIndexBuffer:cpIndex
+                         controlPointIndexBufferOffset:8
+                                         instanceCount:multi ? 2 : 1
+                                          baseInstance:multi ? 2 : 0
+                              tessellationFactorBuffer:factor
+                        tessellationFactorBufferOffset:stride
+                tessellationFactorBufferInstanceStride:0];
+        else
+            [cmd drawPatches:count
+                                            patchStart:multi ? 1 : 0
+                                            patchCount:patches
+                                      patchIndexBuffer:remap ? idx : nil
+                                patchIndexBufferOffset:remap ? 4 : 0
+                                         instanceCount:multi ? 2 : 1
+                                          baseInstance:multi ? 2 : 0
+                              tessellationFactorBuffer:factor
+                        tessellationFactorBufferOffset:stride
+                tessellationFactorBufferInstanceStride:0];
+        if (t.flags & Indirect) {
+            MTLIndirectCommandBufferExecutionRange range = {2, 1};
+            auto buf = [dev newBufferWithBytes:&range length:sizeof(range) options:MTLResourceStorageModeShared];
+            [e executeCommandsInBuffer:list indirectBuffer:buf indirectBufferOffset:0];
+        } else
+            [e executeCommandsInBuffer:list withRange:NSMakeRange(1, 2)];
+    } else if (t.flags & Repeat) {
         [e drawPatches:count
                         patchStart:0
                         patchCount:1
@@ -371,6 +417,10 @@ int main(int argc, char **argv) {
                        O = MTLTessellationPartitionModeFractionalOdd,
                        E = MTLTessellationPartitionModeFractionalEven;
         const Case cases[] = {
+            {"icb-quad", 1, I, {4, 4, 4, 4, 4, 4}, Recorded},
+            {"icb-tri16", 0, I, {4, 4, 4, 4}, Recorded | Points | Index16},
+            {"icb-quad-range", 1, P, {0}, Recorded | Indirect | Multi | Remap},
+            {"icb-tri32-range", 0, I, {0}, Recorded | Indirect | Points | Multi | Remap | Index32},
             {"quad", 1, I, {4, 4, 4, 4, 4, 4}},
             {"tri", 0, I, {4, 4, 4, 4}},
             {"quad-8", 1, I, {8, 8, 8, 8, 8, 8}},
