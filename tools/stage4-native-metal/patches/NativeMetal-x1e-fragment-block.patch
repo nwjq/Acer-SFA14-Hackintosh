@@ -1,0 +1,230 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2308,12 +2308,66 @@
+                          nir_bcsel(&b_, rotate2, nir_vec3(&b_, j, k, i), nir_vec3(&b_, k, i, j)));
+     }
+
++    bool fragment_imageblock(const AirImageblock &layout, uint32_t tid, AirVal *read, const AirVal *write) {
++        if (entry_.stage != AirStage::Fragment || !opts_.bindless || !opts_.fs_desc_set_1 ||
++            !layout.bytes || layout.fields.empty() || tid >= cur_mod_->types.size())
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "invalid fragment imageblock layout");
++        auto &st = cur_mod_->types[tid];
++        if (st.kind != TypeKind::Struct || st.fields.size() != layout.fields.size() ||
++            (write && (!write->is_agg || write->agg.size() != st.fields.size())))
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "incompatible fragment imageblock fields");
++        if (fragment_imageblock_bytes_ && fragment_imageblock_bytes_ != layout.bytes)
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "different fragment imageblock master sizes");
++        fragment_imageblock_bytes_ = layout.bytes;
++        constexpr unsigned slot = x1e_stage::imageblockSlot;
++        AirArgMeta buffer{};
++        buffer.location_index = UINT32_MAX;
++        buffer.arg_name = "$imageblock";
++        buffer.type_size = layout.bytes;
++        buffer.address_space = 1;
++        buffer.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
++        record_binding(NM_AIR_BIND_BUFFER_DEVICE, buffer, slot);
++        // Match the padded, tile-major addressing used by air.imageblock_data.
++        auto *params = patch_read(x1e_stage::sampleSlot, nir_imm_int(&b_, 4), 4, 32);
++        auto *dims = nir_channels(&b_, params, 3);
++        auto *xy = nir_f2u32(&b_, nir_channels(&b_, nir_load_frag_coord(&b_), 3));
++        auto *tile = nir_udiv(&b_, xy, dims);
++        auto *local = nir_umod(&b_, xy, dims);
++        auto *id = nir_iadd(&b_, nir_channel(&b_, tile, 0),
++                            nir_imul(&b_, nir_channel(&b_, tile, 1), nir_channel(&b_, params, 2)));
++        auto *row = nir_iadd(&b_, nir_imul(&b_, id, nir_channel(&b_, dims, 1)), nir_channel(&b_, local, 1));
++        auto *index = nir_iadd(&b_, nir_imul(&b_, row, nir_channel(&b_, dims, 0)), nir_channel(&b_, local, 0));
++        auto *base = nir_imul(&b_, index, nir_channel(&b_, params, 3));
++        if (read) {
++            read->type_id = tid;
++            read->is_agg = true;
++            read->agg.resize(st.fields.size());
++        }
++        for (unsigned i = 0; i < st.fields.size(); ++i) {
++            auto f = layout.fields[i];
++            if (cur_mod_->type_size_bytes(st.fields[i]) != f.bytes)
++                return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "packed fragment imageblock field");
++            PointerRef ref{};
++            ref.kind = PtrKind::DeviceBuffer;
++            ref.metal_index = ref.desc_slot = slot;
++            ref.pointee_tid = st.fields[i];
++            ref.access = buffer.access;
++            ref.byte_offset = nir_iadd_imm(&b_, base, f.offset);
++            if (read && !lower_load(ref, st.fields[i], 1, read->agg[i])) return false;
++            if (write && !lower_store(ref, write->agg[i], 1)) return false;
++        }
++        return true;
++    }
++    uint32_t fragment_imageblock_bytes_ = 0;
++
+     bool bind_single_entry_arg(const AirArgMeta &arg,
+                                uint32_t tid,
+                                std::unordered_set<uint32_t> &explicit_frag_vars,
+                                uint32_t &next_frag_var,
+                                uint32_t &next_vert_attr,
+                                AirVal &av) {
++        if (arg.stage_io_tag == "air.imageblock_data")
++            return fragment_imageblock(arg.imageblock, tid, &av, nullptr);
+         // An imageblock is passed as an opaque AIR struct. Its loads and stores
+         // carry the attachment index directly, without using the struct value.
+         if (arg.kind == AirArgKind::Unknown && entry_.stage == AirStage::Compute &&
+@@ -8747,6 +8801,8 @@
+         uint32_t psize_tid = 0;
+
+         auto emit_one = [&](const AirOutputMeta &raw_om, const AirVal &val) -> bool {
++            if (raw_om.stage_io_tag == "air.imageblock_data")
++                return fragment_imageblock(raw_om.imageblock, val.type_id, nullptr, &val);
+             AirOutputMeta om = raw_om;
+             if (om.fc_pred_global_val_id != UINT32_MAX) {
+                 uint32_t pv = 1;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v86-x1e-imageblock+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v87-x1e-fragment-block+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -445,6 +445,7 @@
+ constexpr uint32_t kMtlArgThreadgroupMemory    = 1u;
+ constexpr uint32_t kMtlArgTexture              = 2u;
+ constexpr uint32_t kMtlArgSampler              = 3u;
++constexpr uint32_t kMtlArgImageblockData       = 16u;
+ constexpr uint32_t kMtlArgImageblock           = 17u;
+ constexpr uint32_t kMtlArgVisibleFunctionTable = 24u;
+
+@@ -1366,7 +1367,8 @@
+             raw_a.type_name.rfind("imageblock<", 0) == 0 &&
+             (raw_a.type_name.find("layout_implicit>") != std::string::npos ||
+              raw_a.type_name.find("layout_explicit>") != std::string::npos);
+-        if (!imageblock && raw_a.kind != nm::air::AirArgKind::Buffer &&
++        const bool imageData = raw_a.stage_io_tag == "air.imageblock_data";
++        if (!imageblock && !imageData && raw_a.kind != nm::air::AirArgKind::Buffer &&
+             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
+             raw_a.kind != nm::air::AirArgKind::Texture &&
+             raw_a.kind != nm::air::AirArgKind::Sampler &&
+@@ -1408,8 +1410,8 @@
+             }
+         }
+
+-        if (imageblock) {
+-            ra.type = kMtlArgImageblock;
++        if (imageblock || imageData) {
++            ra.type = imageData ? kMtlArgImageblockData : kMtlArgImageblock;
+             ra.index = 0;
+             ra.access = kMtlAccessReadOnly;
+         } else if (raw_a.kind == nm::air::AirArgKind::Buffer && raw_a.address_space == 3u) {
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -131,6 +131,44 @@
+     }
+ }
+
++// Map each field of a fragment's view to the matching field of the
++// imageblock shared with tile kernels. AIR spells [[user]] names as user(...).
++static AirImageblock parse_imageblock(const AirModule &mod, const AirMetadata &node, bool &ordered) {
++    AirImageblock result;
++    const AirMetadata *layout = nullptr, *master = nullptr;
++    for (size_t i = 0; i + 1 < node.operands.size(); ++i) {
++        std::string key;
++        if (!md_is_string(mod, node.operands[i], key)) continue;
++        uint64_t size = 0;
++        if (key == "air.imageblock_data_size" && md_is_uint(mod, node.operands[i+1], size) && size <= 32768)
++            result.bytes = uint32_t(size);
++        if (key == "air.struct_type_info") layout = get_md(mod, node.operands[i+1]);
++        if (key == "air.imageblock_master") master = get_md(mod, node.operands[i+1]);
++    }
++    if (!layout || !result.bytes) return {};
++    if (!master) master = layout;
++    for (auto id : master->operands) {
++        std::string tag;
++        if (md_is_string(mod, id, tag) && tag == "air.raster_order_group") ordered = true;
++    }
++    std::vector<AirArgBufField> fields, view;
++    parse_struct_type_info(mod, *master, 0, fields);
++    parse_struct_type_info(mod, *layout, 0, view);
++    for (const auto &a : view) {
++        const AirArgBufField *found = nullptr;
++        for (const auto &b : fields) {
++            if (a.field_name != b.field_name || a.type_name != b.type_name || a.byte_size != b.byte_size)
++                continue;
++            if (found || !b.byte_size || b.byte_offset >= result.bytes || b.byte_size > result.bytes - b.byte_offset)
++                return {};
++            found = &b;
++        }
++        if (!found) return {};
++        result.fields.push_back({found->byte_offset, found->byte_size});
++    }
++    return result;
++}
++
+ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+     AirArgMeta arg;
+     if (node.operands.empty()) return arg;
+@@ -145,7 +183,10 @@
+         std::string key;
+         if (!md_is_string(mod, node.operands[i], key)) { ++i; continue; }
+         ++i;
+-        if (key == "air.buffer") {
++        if (key == "air.imageblock_data") {
++            arg.stage_io_tag = key;
++            arg.imageblock = parse_imageblock(mod, node, arg.raster_order_group);
++        } else if (key == "air.buffer") {
+             arg.kind = AirArgKind::Buffer;
+         } else if (key == "air.constant") {
+             arg.kind = AirArgKind::Buffer;
+@@ -407,7 +448,10 @@
+         std::string key;
+         if (!md_is_string(mod, node.operands[i], key)) { ++i; continue; }
+         ++i;
+-        if (key == "air.position") {
++        if (key == "air.imageblock_data") {
++            out.stage_io_tag = key;
++            out.imageblock = parse_imageblock(mod, node, out.raster_order_group);
++        } else if (key == "air.position") {
+             out.kind = AirOutputKind::Position;
+         } else if (key == "air.vertex_output") {
+             out.kind = AirOutputKind::VertexOutput;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -265,7 +265,14 @@
+     bool tex_depth = false;
+ };
+
++struct AirImageblock {
++    struct Field { uint32_t offset, bytes; };
++    uint32_t bytes = 0;
++    std::vector<Field> fields;
++};
++
+ struct AirArgMeta {
++    AirImageblock imageblock;
+     bool raster_order_group = false;
+     uint32_t arg_index = 0;
+     AirArgKind kind = AirArgKind::Unknown;
+@@ -317,6 +324,7 @@
+ };
+
+ struct AirOutputMeta {
++    AirImageblock imageblock;
+     bool raster_order_group = false;
+     uint32_t struct_elem_index = 0;
+     AirOutputKind kind = AirOutputKind::Unknown;
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -27,6 +27,8 @@
+ inline constexpr uint32_t samplerSlot(bool graphics, bool heap) {
+     return (graphics ? sampleSlot : regionSlot) + 1u + unsigned(heap);
+ }
++// Fragment data shared with the compute implementation of tile kernels.
++inline constexpr uint32_t imageblockSlot = samplerSlot(true, true) + 1;
+ inline constexpr uint32_t computeInternalMask = 7u; // stage-in and both sampler tables
+ inline constexpr uint32_t maxViews = 8;
+ struct View {

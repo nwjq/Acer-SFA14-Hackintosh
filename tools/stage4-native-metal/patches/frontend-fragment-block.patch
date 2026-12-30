@@ -1,0 +1,161 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -16930,7 +16930,7 @@
+         // memsetting the full 10-16 KiB table. Framebuffer fetch (OPT-NM1) uses non-bindless SB6_FS_TEX.
+         auto noteReflectedSlot = [fn](uint32_t slot) {
+             if (slot < NM_A740_BINDLESS_SLOT_COUNT ||
+-                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::samplerSlot(true, true))) {
++                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::imageblockSlot)) {
+                 fn->_reflectedSlotMask[slot >> 6u] |= (1ULL << (slot & 63u));
+                 if (slot > fn->_maxReflectedBindlessSlot) {
+                     fn->_maxReflectedBindlessSlot = slot;
+@@ -16942,7 +16942,8 @@
+             if (b.desc_set == 1u) {
+                 fn->_usesDescSet1 = YES;
+             }
+-            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index < 31 &&
++            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE &&
++                (b.metal_index < 31 || b.desc_slot == x1e_stage::imageblockSlot) &&
+                 strcmp(b.name, "$imageblock") == 0) {
+                 fn->_explicitBytes = b.type_size;
+                 fn->_explicitSlot = b.metal_index;
+@@ -28629,7 +28630,7 @@
+ // Only shaders with min_lod_clamp need to read back the bound sampler's
+ // maximum. Alias the existing descriptors, including per-draw LOD overrides.
+ static_assert(x1e_stage::samplerSlot(false, true) < x1e_mip::slot(2));
+-static_assert(x1e_stage::samplerSlot(true, true) < x1e_mip::slot(1, true));
++static_assert(x1e_stage::imageblockSlot < x1e_mip::slot(1, true));
+ static bool nm_v2_sampler_range(NMV2DeviceState *state, bool heap, uint64_t address, size_t bytes,
+                                 uint32_t slot, uint32_t *dest) {
+     if ((slot + 1) * NM_A740_BINDLESS_DESC_BYTES > bytes) return false;
+@@ -31381,6 +31382,33 @@
+     }
+ }
+
++// Render and tile encoders see one allocation for this Metal pass, even
++// when the planner splits it into multiple hardware passes.
++- (BOOL)_ensureImageblock:(uint32_t)bytes {
++    if (!bytes) return YES;
++    if (!_tileWidth || !_tileHeight || _tileWidth > 32 || _tileHeight > 32 ||
++        !_renderWidth || !_renderHeight || _icbSamples > 1 || bytes > _imageblockStride) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid explicit imageblock configuration"];
++        return NO;
++    }
++    if (_explicitStorage) return YES;
++    uint64_t cols = 1 + (_renderWidth - 1) / _tileWidth;
++    uint64_t rows = 1 + (_renderHeight - 1) / _tileHeight;
++    uint64_t pixels = cols * _tileWidth * rows * _tileHeight;
++    if (!pixels || _imageblockStride > UINT32_MAX / pixels) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"explicit imageblock exceeds address range"];
++        return NO;
++    }
++    _explicitStorage = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:pixels * _imageblockStride
++                                                                    options:MTLResourceStorageModePrivate]);
++    if (!_explicitStorage) {
++        [self _recordError:NM_V2_ERR_BACKEND message:@"cannot allocate explicit imageblock storage"];
++        return NO;
++    }
++    nm_v2_cb_retain_fast(_cmdBuf, _explicitStorage);
++    return YES;
++}
++
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+     __unsafe_unretained NMV2RenderPipelineState *pso = nm_v2_as_render_pso(pipelineState);
+@@ -32319,7 +32347,7 @@
+             uint64_t writtenSlotMask[4] = {};
+             auto markWritten = [&](uint32_t slot) {
+                 if (slot < NM_A740_BINDLESS_SLOT_COUNT ||
+-                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::samplerSlot(true, true))) {
++                    (slot >= x1e_stage::sampleSlot && slot <= x1e_stage::imageblockSlot)) {
+                     writtenSlotMask[slot >> 6u] |= (1ULL << (slot & 63u));
+                 }
+             };
+@@ -32505,7 +32533,8 @@
+                 uint64_t offset = 0;
+                 // The first word retains the existing packed MSAA sample ABI.
+                 uint32_t tw = (uint32_t)_tileWidth ?: 32, th = (uint32_t)_tileHeight ?: 32;
+-                uint32_t params[] = {_samplePositions, tw, th, (_renderWidth + tw - 1) / tw};
++                uint32_t params[] = {_samplePositions, tw, th, (_renderWidth + tw - 1) / tw,
++                                     (uint32_t)_imageblockStride};
+                 if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, params, sizeof(params),
+                                                     64, &data, &offset) || !data ||
+                     nm_a740_pack_buffer_descriptor(data->_res.gpu_va + offset, sizeof(params),
+@@ -32515,6 +32544,18 @@
+                 }
+                 markWritten(sampleSlot);
+                 pushRef(data->_res, 0);
++                constexpr uint32_t image = x1e_stage::imageblockSlot;
++                if (reflSlotMask[image / 64] & (1ULL << (image % 64))) {
++                    auto *fn = _pipeline->_fragmentFunction;
++                    if (!fn || !fn->_explicitBytes || ![self _ensureImageblock:fn->_explicitBytes]) return NO;
++                    if (nm_a740_pack_buffer_descriptor(_explicitStorage->_res.gpu_va, _explicitStorage->_length,
++                                                       slotPtr(image)) != NM_EMIT_OK) {
++                        [self _recordError:NM_V2_ERR_BACKEND message:@"cannot bind fragment imageblock"];
++                        return NO;
++                    }
++                    markWritten(image);
++                    pushRef(_explicitStorage->_res, 1);
++                }
+             }
+             if (amplify) {
+                 static_assert(x1e_stage::viewSlot > x1e_patch::lastSlot);
+@@ -34644,7 +34685,10 @@
+         return;
+     }
+     auto *cs = [self _tileEncoder];
++    if (![self _ensureImageblock:draw->_fragmentFunction->_explicitBytes]) return;
+     auto *tile = [NMV2RenderCommandEncoder new];
++    tile->_explicitStorage = _explicitStorage;
++    tile->_imageblockStride = _imageblockStride;
+     tile->_cmdBuf = _cmdBuf;
+     tile->_renderWidth = _renderWidth;
+     tile->_renderHeight = _renderHeight;
+@@ -34730,20 +34774,7 @@
+     std::optional<NMV2InternalBufferSlot> savedStorage;
+     uint32_t bytes = kernel->_function->_explicitBytes;
+     if (bytes) {
+-        uint64_t cols = 1 + (_renderWidth - 1) / _tileWidth;
+-        uint64_t rows = 1 + (_renderHeight - 1) / _tileHeight;
+-        uint64_t pixels = cols * _tileWidth * rows * _tileHeight;
+-        if (bytes > _imageblockStride || _imageblockStride > UINT32_MAX / pixels) {
+-            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid imageblock size or render extent"];
+-            return;
+-        }
+-        if (!_explicitStorage)
+-            _explicitStorage = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:pixels * _imageblockStride
+-                                                                           options:MTLResourceStorageModePrivate]);
+-        if (!_explicitStorage) {
+-            [self _recordError:NM_V2_ERR_BACKEND message:@"cannot allocate explicit imageblock storage"];
+-            return;
+-        }
++        if (![self _ensureImageblock:bytes]) return;
+         auto slot = kernel->_function->_explicitSlot;
+         savedStorage.emplace(cs, slot);
+         [cs setBuffer:_explicitStorage offset:0 atIndex:slot];
+@@ -41188,7 +41219,8 @@
+         pso->_tileMax = MIN(pso->_tileMax, desc.maxTotalThreadsPerThreadgroup);
+     if (@available(macOS 26.0, *)) pso->_tileRequired = desc.requiredThreadsPerThreadgroup;
+     pso->_label = [desc.label copy];
+-    NSUInteger bytes = pso->_tilePSO ? pso->_tilePSO->_function->_explicitBytes : 0;
++    NSUInteger bytes = pso->_tilePSO ? pso->_tilePSO->_function->_explicitBytes
++                                    : pso->_tileDraw->_fragmentFunction->_explicitBytes;
+     for (unsigned i = 0; i < 8; ++i) {
+         MTLPixelFormat fmt = pso->_tileFormats[i] = desc.colorAttachments[i].pixelFormat;
+         if (fmt != MTLPixelFormatInvalid)
+@@ -42240,6 +42272,14 @@
+         pso->_patchTable = patchTable;
+     }
+     pso->_fragmentFunction = fsFn;
++    if (fsFn->_explicitBytes) {
++        NSUInteger bytes = fsFn->_explicitBytes;
++        for (unsigned i = 0; i < 8; ++i) {
++            MTLPixelFormat fmt = descriptor.colorAttachments[i].pixelFormat;
++            if (fmt != MTLPixelFormatInvalid) bytes += nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(fmt));
++        }
++        pso->_tileSampleBytes = (bytes + 7) & ~NSUInteger(7);
++    }
+     if (descriptor.supportAddingVertexBinaryFunctions || descriptor.supportAddingFragmentBinaryFunctions)
+         pso->_extendableDescriptor = [descriptor copy];
+     pso->_vertexLinkedFunctions = [vsResolvedLinked copy];

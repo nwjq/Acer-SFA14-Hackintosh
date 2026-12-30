@@ -81,6 +81,38 @@ kernel void swap_payload(imageblock<Payload,imageblock_layout_explicit> block,
  auto at=block.data(ushort2(lid.y,lid.x));
  dest[pos.y*48+pos.x]=uint4(uint2(at->color.xy),at->index,block.get_width()*block.get_height());
 }
+struct FI {
+ half4 color [[raster_order_group(0)]];
+ uint index [[user(id),raster_order_group(0)]];
+ float scale [[raster_order_group(0)]];
+};
+struct Output {half4 pixel [[color(0)]];FI data [[imageblock_data(FI)]];};
+struct Partial { float scale; uint serial [[user(id)]]; };
+struct Updated { half4 pixel [[color(0)]]; Partial data [[imageblock_data(FI)]]; };
+fragment Output initialize(float4 p [[position]],constant uint &base [[buffer(0)]]) {
+ Output o;
+ o.pixel=half4(0,0,0,1);
+ o.data.color=half4(half(uint(p.x)),half(uint(p.y)),0,1);
+ o.data.index=base+uint(p.x)+64*uint(p.y);
+ o.data.scale=1;
+ return o;
+}
+fragment Updated increment(Partial old [[imageblock_data(FI)]], constant uint &amount [[buffer(1)]]) {
+ Updated o;
+ o.data.serial=old.serial+amount;
+ o.data.scale=old.scale+1;
+ o.pixel=half4(o.data.serial&255,old.scale,0,255)/255.h;
+ return o;
+}
+fragment half4 read_values(FI data [[imageblock_data(FI)]]) {
+ return half4(data.color.xy,half(data.index&255),half(data.scale))/255.h;
+}
+kernel void snapshot(imageblock<FI,imageblock_layout_explicit> block,ushort2 lid [[thread_position_in_threadgroup]],
+ uint2 p [[thread_position_in_grid]], device uint4 *dst [[buffer(0)]]) {
+ if(p.x>=37||p.y>=29)return;
+ auto a=block.data(lid);
+ dst[p.x+p.y*37]=uint4(uint2(a->color.xy),a->index,uint(a->scale));
+}
 )";
 static bool test(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, int mode, bool fragment = false) {
     constexpr int W = 37, H = 25;
@@ -482,6 +514,111 @@ static bool explicitCompute(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQu
     printf("compute explicit mismatches=%d\n", bad);
     return !bad;
 }
+static bool fragmentIB(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, int mode) {
+    const int W = 37, H = 29;
+    auto p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.tileWidth = 16;
+    p.tileHeight = 16;
+    auto fmt = MTLPixelFormatRGBA8Unorm;
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    auto a = p.colorAttachments[0];
+    a.texture = [d newTextureWithDescriptor:td];
+    a.loadAction = MTLLoadActionClear;
+    a.storeAction = MTLStoreActionStore;
+    auto make = [&](NSString *name, bool tile) {
+        NSError *error = nil;
+        id<MTLRenderPipelineState> state = nil;
+        auto f = [lib newFunctionWithName:name];
+        if (tile) {
+            auto t = [MTLTileRenderPipelineDescriptor new];
+            t.tileFunction = f;
+            t.rasterSampleCount = 1;
+            t.threadgroupSizeMatchesTileSize = YES;
+            t.colorAttachments[0].pixelFormat = fmt;
+            state = [d newRenderPipelineStateWithTileDescriptor:t
+                                                        options:MTLPipelineOptionNone
+                                                     reflection:nil
+                                                          error:&error];
+        } else {
+            auto r = [MTLRenderPipelineDescriptor new];
+            r.vertexFunction = [lib newFunctionWithName:@"v"];
+            r.fragmentFunction = f;
+            r.colorAttachments[0].pixelFormat = fmt;
+            state = [d newRenderPipelineStateWithDescriptor:r error:&error];
+        }
+        if (!state)
+            NSLog(@"%@ %@", name, error);
+        return state;
+    };
+    auto init = make(@"initialize", false), inc = make(@"increment", mode == 2), snap = make(@"snapshot", true),
+         last = make(@"read_values", false);
+    if (!init || !inc || !snap || !last)
+        return false;
+    printf("lengths %lu %lu %lu %lu\n", init.imageblockSampleLength, inc.imageblockSampleLength,
+           snap.imageblockSampleLength, last.imageblockSampleLength);
+    p.imageblockSampleLength = MAX(MAX(init.imageblockSampleLength, inc.imageblockSampleLength),
+                                   MAX(last.imageblockSampleLength, snap.imageblockSampleLength));
+    if (init.imageblockSampleLength < 16 || init.imageblockSampleLength != last.imageblockSampleLength ||
+        inc.imageblockSampleLength != init.imageblockSampleLength ||
+        snap.imageblockSampleLength != inc.imageblockSampleLength)
+        return false;
+    auto out = [d newBufferWithLength:W * H * 16 options:MTLResourceStorageModeShared];
+    memset(out.contents, 0, out.length);
+    auto cb = [q commandBuffer];
+    auto e = [cb renderCommandEncoderWithDescriptor:p];
+    unsigned base = 1256, delta = 17;
+    [e setRenderPipelineState:init];
+    [e setFragmentBytes:&base length:4 atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (mode == 1 || mode == 3) {
+        [e setRenderPipelineState:inc];
+        [e setScissorRect:MTLScissorRect{2, 4, 26, 16}];
+        [e setFragmentBytes:&delta length:4 atIndex:1];
+        if (mode == 3)
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:9];
+        else
+            for (int t = 0; t < 3; t++)
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e setScissorRect:MTLScissorRect{0, 0, W, H}];
+    } else if (mode == 2) {
+        [e setRenderPipelineState:inc];
+        [e setTileBytes:&delta length:4 atIndex:1];
+        [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    }
+    [e setRenderPipelineState:snap];
+    [e setTileBuffer:out offset:0 atIndex:0];
+    [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [e setRenderPipelineState:last];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"command %@", cb.error);
+        return false;
+    }
+    unsigned char bytes[H][W][4];
+    [a.texture getBytes:bytes bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    int bad = 0;
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 0; x < W; x++) {
+            auto v = (const uint32_t *)out.contents + (x + y * W) * 4;
+            unsigned n = mode == 2                                                          ? 1
+                         : (mode == 1 || mode == 3) && x >= 2 && x < 28 && y >= 4 && y < 20 ? (mode == 3 ? 9 : 3)
+                                                                                            : 0;
+            unsigned expected[] = {x, y, base + x + 64 * y + delta * n, 1 + n};
+            for (unsigned i = 0; i < 4; i++)
+                if (v[i] != expected[i] || bytes[y][x][i] != (expected[i] & 255)) {
+                    if (bad++ < 4)
+                        printf("mode %d pixel %u,%u ch%u kernel %u fragment %u want %u\n", mode, x, y, i, v[i],
+                               bytes[y][x][i], expected[i]);
+                }
+        }
+    printf("explicit fragments mode %d mismatch %d\n", mode, bad);
+    return !bad;
+}
 int main() {
     @autoreleasepool {
         auto d = MTLCreateSystemDefaultDevice();
@@ -493,6 +630,8 @@ int main() {
             return 1;
         }
         int ok = 0;
+        for (int mode = 0; mode < 4; ++mode)
+            ok += fragmentIB(d, lib, q, mode);
         ok += explicitTiles(d, lib, q);
         ok += explicitCompute(d, lib, q, 16);
         ok += explicitCompute(d, lib, q, 8);
@@ -507,8 +646,8 @@ int main() {
         ok += smallFormats(d, lib, q);
         ok += addresses(d, lib, q, 16, 16);
         ok += addresses(d, lib, q, 0, 0);
-        printf("tile %s %d/15\n", d.name.UTF8String, ok);
-        printf("%d cases, %d failures\n", 15, 15 - ok);
-        return ok == 15 ? 0 : 1;
+        printf("tile %s %d/19\n", d.name.UTF8String, ok);
+        printf("%d cases, %d failures\n", 19, 19 - ok);
+        return ok == 19 ? 0 : 1;
     }
 }
