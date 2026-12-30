@@ -1,12 +1,20 @@
 # 宏碁 SFA14-11 实机基线
 
-2026-12-19 在一台 X1E-78-100、32 GB、1 TB 机器上实测，内置 NVMe 可启动 macOS 27.3（26C62）。保留 Adreno 加速，采用 GOP 时序和 sRGB，修正了只有指针可见时的主帧行跨度。经 USB 集线器接入的 ESP32 键鼠可操作桌面。WCN7850 连接 5 GHz 后，IPv4 和 IPv6 的 HTTPS 测试均返回 200。重启登录后自动重新联网。菜单睡眠后可用电源键唤醒。内置键盘和触控板已完成日常操作实测。启动观感、USB-C 外显和长时间待机仍待验证。
+[目录与实机对照](acer-workspace.md) · [当前目标](../../GOAL.md) · [控制台安装与回退](../../tools/acer-sfa14-11/helper/README.md)
+
+## 初始基线（2026-12-19）
+
+在一台 X1E-78-100、32 GB、1 TB 机器上实测，内置 NVMe 可启动 macOS 27.3（26C62）。保留 Adreno 加速，采用 GOP 时序和 sRGB，修正了只有指针可见时的主帧行跨度。经 USB 集线器接入的 ESP32 键鼠可操作桌面。WCN7850 连接 5 GHz 后，IPv4 和 IPv6 的 HTTPS 测试均返回 200。重启登录后自动重新联网。菜单睡眠后可用电源键唤醒。内置键盘和触控板已完成日常操作实测。启动观感、USB-C 外显和长时间待机仍待验证。
 
 [产品里程碑](../../MILESTONES.md) · [上游能力探索仓库](upstream-capabilities.md) · 本页记录 `acer/sfa14-11` 的分项实测。
 
 ## 本期体验进度
 
-[本轮体验重点](../../MILESTONES.md#12-月-21-日体验顺序)按用户反馈持续更新。下面保留各项实测依据。
+下文按日期和[验收编号](../../MILESTONES.md#逐项验收)保留实测依据。相同项目先看最近的记录。
+
+### 12 月 30 日，整理实机诊断环境
+
+将相机、截屏、音频回环、测试音和权限检查工具集中到 `/Applications/AcerDiagnostics/`，逐一核对应用文件和代码签名。已同步控制端的调用路径。归档 506 组旧睡眠联网测试脚本与日志，逐文件核对内容。控制台、听写和启动服务保持原位。此次仅检查文件、脚本和服务状态，未启动采集、播放测试音或重启。
 
 ### 12 月 30 日，隔离原生指纹认证实验
 
@@ -16,7 +24,7 @@
 
 ### 12 月 30 日，宏碁控制台 3.1 内置后台服务
 
-**应用程序目录只保留宏碁控制台。** 在「录制与偏好 → 指纹解锁设置」或菜单栏右键菜单进入原有设置。两个后台组件分别从应用包内的 `Contents/Library/LaunchServices` 和 `Contents/Library/LoginItems` 启动。[构建、升级与回退](../../tools/acer-sfa14-11/helper/README.md)。
+**控制台和两个后台组件现在共用一个应用包。** 在「录制与偏好 → 指纹解锁设置」或菜单栏右键菜单进入原有设置。两个后台组件分别从应用包内的 `Contents/Library/LaunchServices` 和 `Contents/Library/LoginItems` 启动。[构建、升级与回退](../../tools/acer-sfa14-11/helper/README.md)。
 
 实机从 3.0 热更新，确认旧版独立应用和服务目录已移走。内层 AcerUnlock 的代码签名保持不变，锁屏时系统服务已打开读头。控制台可以打开解锁设置，原权限和启用状态仍在，未重新输入或改写钥匙串密码。切换键灯后，硬件和保存值同步改变。点击「退出控制台」后两个后台进程的 PID 未变。此次未要求用户重新触摸读头，也未重启整机。
 
@@ -1885,14 +1893,14 @@ sudo ./camera capture 20 | ./camera preview
 
 **01:01–01:06，G01 系统相机取流未通过。** 对比照片亭和独立的 AVFoundation 程序。先用临时内核记录等时传输长度，1080p 和 640×480 各有一批 792 个微帧只有 12 字节的 UVC 头，随后均停在环末尾。另一次重启将首次视频请求延迟约 275 个轮询周期。部分传输已有负载迹象，照片亭仍黑屏。该试验只延迟首次打开，没有并入驱动。此后两次直接调用系统接口，均已授权并且会话报告运行，640×480 和 1920×1080 各测 12 秒，交给应用的有效视频帧都为 0。
 
-在控制端运行 `bash tools/acer-sfa14-11/build-capture.sh`，将 `build/acer-sfa14-11/AcerCapture.app` 复制到宏碁的 `/Applications`。使用 `acer-uvc=5` 登录后退出其他相机程序，执行以下命令。只统计 PC Camera 的递增时间戳，不保存图像。首次运行或重新签名后可能需要允许使用相机。
+在控制端运行 `bash tools/acer-sfa14-11/build-capture.sh`，将 `build/acer-sfa14-11/AcerCapture.app` 复制到宏碁的 `/Applications/AcerDiagnostics/`（初次安装先创建目录）。使用 `acer-uvc=5` 登录后退出其他相机程序，执行以下命令。只统计 PC Camera 的递增时间戳，不保存图像。首次运行或重新签名后可能需要允许使用相机。
 
 ```sh
 logfile=$(mktemp)
-open -n -W --stdout "$logfile" /Applications/AcerCapture.app
+open -n -W --stdout "$logfile" /Applications/AcerDiagnostics/AcerCapture.app
 cat "$logfile"
 : > "$logfile"
-open -n -W --stdout "$logfile" /Applications/AcerCapture.app --args --1080p
+open -n -W --stdout "$logfile" /Applications/AcerDiagnostics/AcerCapture.app --args --1080p
 cat "$logfile"
 rm -f "$logfile"
 ```

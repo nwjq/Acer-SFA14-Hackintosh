@@ -2,7 +2,7 @@
 
 2026-12-21 · [上游能力探索仓库](upstream-capabilities.md) · [宏碁实测](acer-sfa14-11.md) · [产品里程碑](../../MILESTONES.md)
 
-**安装优先参考一加平板 2 Pro，指纹已接入 NativeTouchID 系统目录与识别服务，系统解锁未接通。** 下文区分外部项目公开能力和宏碁实测。本次调研不改变本期 65 项范围或验收状态。
+本文保留早期调研和当时的验证范围。现用版本由[宏碁控制台内置后台](../../tools/acer-sfa14-11/helper/README.md)和[锁屏助手](../../tools/acer-sfa14-11/fingerprint/screen-unlock/README.md)处理已登录会话的指纹解锁。系统原生授权仍未接通。
 
 ## 安装与恢复
 

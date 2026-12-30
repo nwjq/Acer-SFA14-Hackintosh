@@ -14,7 +14,8 @@
 </p>
 
 <p align="center">
-  <a href="MILESTONES.md">宏碁产品里程碑</a> ·
+  <a href="docs/zh-CN/acer-workspace.md">宏碁目录与实机对照</a> ·
+  <a href="GOAL.md">当前目标</a> ·
   <a href="https://apple.sqlsec.com/">上游官网</a> ·
   <a href="docs/zh-CN/install.md">Yoga 安装教程</a> ·
   <a href="docs/zh-CN/benchmarks.md">跑分与优化</a> ·
@@ -29,7 +30,11 @@
 
 ## 宏碁 SFA14-11
 
-**已从内置 NVMe 进入加速桌面，外接键鼠和内置 Wi-Fi 通过实测。** 查看[产品里程碑](MILESTONES.md)及[实机基线、重建与回退](docs/zh-CN/acer-sfa14-11.md)。
+日常设置在「宏碁控制台」里。可调电源模式、GPU 曲线和键盘背光，也可进入指纹解锁设置。退出界面后，系统服务和锁屏助手继续运行。
+
+- 查某个目录装到了哪里、哪些后台会启动，先看[目录与实机对照](docs/zh-CN/acer-workspace.md)。
+- 查当前任务看 [GOAL.md](GOAL.md)，长期验收项目看[产品里程碑](MILESTONES.md)。
+- 查已验证的功能和版本看[实测记录](docs/zh-CN/acer-sfa14-11.md)。更新或回退控制台看[安装说明](tools/acer-sfa14-11/helper/README.md)。
 
 下文保留上游 Yoga Slim 7x 的技术说明、成绩和安装流程。宏碁使用不同的屏幕、相机、启动配置和磁盘布局，请以本分支文档为准。
 
@@ -99,6 +104,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 
 | 路径 | 内容 |
 | --- | --- |
+| [tools/acer-sfa14-11/](tools/acer-sfa14-11/) | 宏碁硬件适配、控制台、系统后台、安装与诊断工具 |
 | [patches/xnu-x1e/](patches/xnu-x1e/) | xnu-12377 内核补丁（SMP、控制台、PSCI、内存布局、macOS 27 适配、睡眠等） |
 | [patches/efi/](patches/efi/) | DarwinBoot 补丁（8 GiB 内存窗口、EBS 诊断） |
 | [patches/drivers/](patches/drivers/) | 上游驱动补丁（16 CPU、RTC 时钟、Ath12kWifi 完整改动） |
