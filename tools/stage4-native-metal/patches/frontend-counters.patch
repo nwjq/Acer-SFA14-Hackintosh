@@ -1,0 +1,527 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -2390,6 +2390,11 @@
+     // NM_GPU_TIMESTAMPS=1: one shared timestamp slot ring per device (allocated on first use).
+     NMV2Buffer *_gpuTsBuffer;
+     std::atomic<uint32_t> _gpuTsNext;
++    // MTLCounterSampleBuffer: set once a client creates one, so encoders skip pass descriptors until then.
++    std::atomic<bool> _counterSampling;
++    BOOL _counterClockValid; // GPU -> host clock offset, guarded by nm_v2_counter_clock_offset()
++    int64_t _counterClockOffsetNs;
++    int64_t _counterClockSleptNs;
+     NMV2Lock _ioSurfaceTimerUnfairLock;
+     NMV2BackendBox *_backendBox;
+     io_service_t _acceleratorPort;
+@@ -10234,6 +10239,29 @@
+     return *mp;
+ }
+
++// Timestamp counter sampling. Samples are raw CP_ALWAYS_ON_COUNTER ticks written by the GPU; resolving
++// converts them to nanoseconds on the clock that sampleTimestamps:gpuTimestamp: reports.
++@interface NMV2Counter : NSObject <MTLCounter>
++@end
++@interface NMV2CounterSet : NSObject <MTLCounterSet>
++@end
++@interface NMV2CounterSampleBuffer : NMV2Object <MTLCounterSampleBuffer> {
++@public
++    __weak id<MTLDevice> _device;
++    NMV2Buffer *_samples; // one tick value per sample, 0 = not sampled
++    NSString *_label;
++    NSUInteger _sampleCount;
++    MTLStorageMode _storageMode;
++    int64_t _clockOffsetNs;
++}
++@end
++// A sample due when an encoder ends; `invalid` clears the slot instead (it resolves to MTLCounterErrorValue).
++struct NMV2CounterSample {
++    id<MTLCounterSampleBuffer> buffer;
++    NSUInteger index;
++    BOOL invalid;
++};
++
+ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+ @public
+     NMV2Lock _lock;
+@@ -10445,6 +10473,7 @@
+ @public
+     NMV2CommandBuffer *_cmdBuf;
+     BOOL _ended;
++    std::vector<NMV2CounterSample> _endSamples;
+ }
+ @property(copy, nullable) NSString *label;
+ @end
+@@ -10462,6 +10491,7 @@
+ @public
+     NSMutableSet<NMV2Texture *> *_convertedVideo;
+     NMV2CommandBuffer *_cmdBuf;
++    std::vector<NMV2CounterSample> _endSamples;
+     BOOL _ended;
+     BOOL _patchPrepass;
+     BOOL _icbGrid;
+@@ -10537,6 +10567,7 @@
+ @public
+     NSMutableSet<NMV2Texture *> *_convertedVideo;
+     NMV2CommandBuffer *_cmdBuf;
++    std::vector<NMV2CounterSample> _endSamples;
+     NMV2RenderPipelineState *_pipeline;
+     NMV2DepthStencilState *_depthStencil;
+     // All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
+@@ -21135,6 +21166,192 @@
+ }
+
+ #include "X1EIndirect.hpp"
++
++// ============================================================================
++// Timestamp counter sampling
++// ============================================================================
++static_assert(kNMV2AlwaysOnCounterHz == 19200000.0 && sizeof(MTLCounterResultTimestamp) == sizeof(uint64_t));
++// 1e9 / 19.2e6 = 625 / 12, exact to the nanosecond and free of 64-bit overflow.
++static inline uint64_t nm_v2_always_on_ticks_to_ns(uint64_t ticks) {
++    return (ticks / 12u) * 625u + (ticks % 12u) * 625u / 12u;
++}
++
++// Constant offset from GPU ticks (as ns) to CLOCK_UPTIME_RAW. Each probe is a real GPU sample that must fall
++// between its submit and its completion, so the offset lies in the intersection of those windows. Raw batches
++// are used so that this never waits on a client queue or callback. The uptime clock stops during system sleep,
++// so sample buffers created after a sleep are calibrated again.
++static BOOL nm_v2_counter_clock_offset(NMV2DeviceState *st, id<MTLDevice> device, int64_t *outNs) {
++    static std::mutex *sMutex = new std::mutex();
++    std::lock_guard<std::mutex> guard(*sMutex);
++    const int64_t slept = (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) -
++                          (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    const int64_t sleptSince = slept - st->_counterClockSleptNs;
++    if (st->_counterClockValid && sleptSince < 1000000LL && sleptSince > -1000000LL) {
++        *outNs = st->_counterClockOffsetNs;
++        return YES;
++    }
++    // Precise lifetime: the loop reads the mapping after its last use of the object.
++    __attribute__((objc_precise_lifetime)) NMV2Buffer *probe =
++        nm_v2_as_buffer([device newBufferWithLength:4096u options:MTLResourceStorageModeShared]);
++    if (!probe || !probe->_res.cpu_ptr) return NO;
++    const NmV2ResourceInfo res = probe->_res;
++    memset(res.cpu_ptr, 0, 4096u);
++    nm_v2_resource_mark_cpu_written(st->_dev, res.token_id, res.token_generation, res.token_kind, res.token_flags);
++    const volatile uint64_t *ticks = (const volatile uint64_t *)res.cpu_ptr;
++    int64_t lo = INT64_MIN, hi = INT64_MAX;
++    for (uint32_t i = 0; i < 4u; ++i) {
++        NmV2CommandBatch *batch = nullptr;
++        if (nm_v2_batch_create(st->_dev, &batch) != NM_V2_OK || !batch) return NO;
++        uint64_t fence = 0ULL;
++        BOOL faulted = NO;
++        int32_t rc = nm_v2_batch_write_timestamp(batch, res.token_id, res.token_generation, res.token_kind,
++                                                 res.token_flags, (uint64_t)i * 8u);
++        const int64_t before = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (rc == NM_V2_OK) {
++            rc = [st _commitBatchWithDirectLease:0ULL batch:batch outFence:&fence outFaulted:&faulted];
++        }
++        if (fence != 0ULL) {
++            const int32_t wrc = nm_v2_wait_fence(st->_dev, fence, nm_v2_fence_wait_timeout_ns());
++            if (wrc != NM_V2_OK) {
++                // The GPU may still write the probe buffer: keep it like any other unretired resource.
++                NMV2_LOCK(st) { [st->_timedOutRetained addObject:probe]; }
++                rc = wrc;
++            }
++        }
++        const int64_t after = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        nm_v2_batch_destroy(batch);
++        if (rc != NM_V2_OK || fence == 0ULL ||
++            nm_v2_resource_prepare_cpu_read(st->_dev, res.token_id, res.token_generation, res.token_kind,
++                                            res.token_flags) != NM_V2_OK) {
++            return NO;
++        }
++        const uint64_t t = ticks[i];
++        if (t == 0ULL) return NO;
++        const int64_t gpuNs = (int64_t)nm_v2_always_on_ticks_to_ns(t);
++        lo = std::max(lo, before - gpuNs - 53); // one tick is 52.08 ns
++        hi = std::min(hi, after - gpuNs);
++    }
++    if (lo > hi) {
++        nm_v2_diag_logf("counter clock: GPU and host clocks disagree by %lld ns", (long long)(lo - hi));
++        return NO;
++    }
++    st->_counterClockOffsetNs = lo + (hi - lo) / 2;
++    st->_counterClockSleptNs = slept;
++    st->_counterClockValid = YES;
++    nm_v2_diag_logf("counter clock: offset=%lld ns +-%lld ns", (long long)st->_counterClockOffsetNs,
++                    (long long)((hi - lo) / 2));
++    *outNs = st->_counterClockOffsetNs;
++    return YES;
++}
++
++// Reads GPU-written samples back. The caller has checked `range`.
++static BOOL nm_v2_counter_resolve(NMV2DeviceState *st, NMV2CounterSampleBuffer *sb, NSRange range, uint64_t *out) {
++    const NmV2ResourceInfo res = sb->_samples->_res;
++    if (!st || !st->_dev || !res.cpu_ptr ||
++        nm_v2_resource_prepare_cpu_read(st->_dev, res.token_id, res.token_generation, res.token_kind,
++                                        res.token_flags) != NM_V2_OK) {
++        return NO;
++    }
++    const volatile uint64_t *ticks = (const volatile uint64_t *)res.cpu_ptr + range.location;
++    for (NSUInteger i = 0; i < range.length; ++i) {
++        const uint64_t t = ticks[i];
++        out[i] = t ? nm_v2_always_on_ticks_to_ns(t) + (uint64_t)sb->_clockOffsetNs : MTLCounterErrorValue;
++    }
++    return YES;
++}
++
++static NMV2CounterSampleBuffer *nm_v2_counter_buffer(NMV2CommandBuffer *cb, id<MTLCounterSampleBuffer> buffer,
++                                                     NSRange range) {
++    if ([buffer isKindOfClass:[NMV2CounterSampleBuffer class]]) {
++        NMV2CounterSampleBuffer *sb = (NMV2CounterSampleBuffer *)buffer;
++        if (nm_v2_state(sb->_device) == cb->_deviceState && range.location <= sb->_sampleCount &&
++            range.length <= sb->_sampleCount - range.location) {
++            return sb;
++        }
++    }
++    NMV2_LOCK(cb) {
++        if (!cb->_error) {
++            cb->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"counter sample buffer or sample index is invalid");
++        }
++    }
++    return nil;
++}
++
++// Never call inside a render pass: a GMEM pass replays its body once per tile. With `barrier` the GPU goes idle
++// first, so the sample covers all earlier work; without it the command processor may still be ahead of that work.
++static void nm_v2_counter_sample(NMV2CommandBuffer *cb, id<MTLCounterSampleBuffer> buffer, NSUInteger index,
++                                 BOOL barrier, BOOL invalid = NO) {
++    if (!cb || !cb->_batch) return;
++    NMV2CounterSampleBuffer *sb = nm_v2_counter_buffer(cb, buffer, NSMakeRange(index, 1));
++    if (!sb) return;
++    const NmV2ResourceInfo res = sb->_samples->_res;
++    int32_t rc = barrier ? nm_v2_batch_barrier(cb->_batch, 1u, 0u) : NM_V2_OK;
++    if (rc == NM_V2_OK) {
++        rc = invalid ? nm_v2_batch_blit_fill_buffer(cb->_batch, res.token_id, res.token_generation, res.token_kind,
++                                                    res.token_flags, (uint64_t)index * 8u, 8u, 0u)
++                     : nm_v2_batch_write_timestamp(cb->_batch, res.token_id, res.token_generation, res.token_kind,
++                                                   res.token_flags, (uint64_t)index * 8u);
++    }
++    if (rc != NM_V2_OK) {
++        NMV2_LOCK(cb) {
++            if (!cb->_error) cb->_error = nm_make_error(rc, @"counter sample failed");
++        }
++        return;
++    }
++    nm_v2_cb_retain_fast(cb, sb->_samples);
++    cb->_hasGpuCommands = YES;
++}
++
++static void nm_v2_counter_end_samples(NMV2CommandBuffer *cb, std::vector<NMV2CounterSample> &samples) {
++    if (__builtin_expect(samples.empty(), 1)) return;
++    for (const NMV2CounterSample &s : samples) nm_v2_counter_sample(cb, s.buffer, s.index, YES, s.invalid);
++    samples.clear();
++}
++
++// Encoder start/end samples of a pass descriptor. AtStageBoundary is not reported because a render pass has no
++// separate vertex and fragment phases to sample, but whole encoders can be timed for clients that ask anyway.
++static constexpr NSUInteger kNMV2MaxPassSampleBuffers = 4u;
++static inline BOOL nm_v2_counter_sampling_used(NMV2CommandBuffer *cb) {
++    return cb->_deviceState && cb->_deviceState->_counterSampling.load(std::memory_order_relaxed);
++}
++static void nm_v2_counter_encoder_samples(NMV2CommandBuffer *cb, id<MTLCounterSampleBuffer> buffer,
++                                          NSUInteger start, NSUInteger end, std::vector<NMV2CounterSample> &ends) {
++    if (start != MTLCounterDontSample) nm_v2_counter_sample(cb, buffer, start, YES);
++    if (end != MTLCounterDontSample) ends.push_back(NMV2CounterSample{buffer, end, NO});
++}
++
++@implementation NMV2Counter
++- (NSString *)name { return MTLCommonCounterTimestamp; }
++@end
++
++@implementation NMV2CounterSet
++- (NSString *)name { return MTLCommonCounterSetTimestamp; }
++- (NSArray<id<MTLCounter>> *)counters {
++    static NSArray<id<MTLCounter>> *sCounters = nil;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ sCounters = @[ [[NMV2Counter alloc] init] ]; });
++    return sCounters;
++}
++@end
++
++@implementation NMV2CounterSampleBuffer
++- (id<MTLDevice>)device { return _device; }
++- (NSString *)label { return _label; }
++- (NSUInteger)sampleCount { return _sampleCount; }
++- (NSData *)resolveCounterRange:(NSRange)range {
++    if (_storageMode != MTLStorageModeShared || range.location > _sampleCount ||
++        range.length > _sampleCount - range.location) {
++        return nil;
++    }
++    NSMutableData *data = [NSMutableData dataWithLength:range.length * sizeof(MTLCounterResultTimestamp)];
++    if (!data) return nil;
++    if (range.length > 0 &&
++        !nm_v2_counter_resolve(nm_v2_state(_device), self, range, (uint64_t *)data.mutableBytes)) {
++        return nil;
++    }
++    return data;
++}
++@end
+
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+@@ -24291,8 +24508,17 @@
+     return enc;
+ }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor {
+-    (void)descriptor;
+-    return [self blitCommandEncoder];
++    NMV2BlitCommandEncoder *enc = (NMV2BlitCommandEncoder *)[self blitCommandEncoder];
++    if (enc && descriptor && nm_v2_counter_sampling_used(self)) {
++        for (NSUInteger i = 0; i < kNMV2MaxPassSampleBuffers; ++i) {
++            MTLBlitPassSampleBufferAttachmentDescriptor *a = descriptor.sampleBufferAttachments[i];
++            if (a.sampleBuffer) {
++                nm_v2_counter_encoder_samples(self, a.sampleBuffer, a.startOfEncoderSampleIndex,
++                                              a.endOfEncoderSampleIndex, enc->_endSamples);
++            }
++        }
++    }
++    return enc;
+ }
+ - (id<MTLBlitCommandEncoder>)sampledBlitCommandEncoder:(void *)programInfoBuffer capacity:(NSUInteger)capacity {
+     (void)programInfoBuffer; (void)capacity;
+@@ -24301,8 +24527,8 @@
+ - (id<MTLBlitCommandEncoder>)sampledBlitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor
+                                                    programInfoBuffer:(void *)programInfoBuffer
+                                                             capacity:(NSUInteger)capacity {
+-    (void)descriptor; (void)programInfoBuffer; (void)capacity;
+-    return [self blitCommandEncoder];
++    (void)programInfoBuffer; (void)capacity;
++    return [self blitCommandEncoderWithDescriptor:descriptor];
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+     return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+@@ -24323,7 +24549,17 @@
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor {
+     const MTLDispatchType dt = descriptor ? descriptor.dispatchType : MTLDispatchTypeSerial;
+-    return [self computeCommandEncoderWithDispatchType:dt];
++    NMV2ComputeCommandEncoder *enc = (NMV2ComputeCommandEncoder *)[self computeCommandEncoderWithDispatchType:dt];
++    if (enc && descriptor && nm_v2_counter_sampling_used(self)) {
++        for (NSUInteger i = 0; i < kNMV2MaxPassSampleBuffers; ++i) {
++            MTLComputePassSampleBufferAttachmentDescriptor *a = descriptor.sampleBufferAttachments[i];
++            if (a.sampleBuffer) {
++                nm_v2_counter_encoder_samples(self, a.sampleBuffer, a.startOfEncoderSampleIndex,
++                                              a.endOfEncoderSampleIndex, enc->_endSamples);
++            }
++        }
++    }
++    return enc;
+ }
+ - (id<MTLComputeCommandEncoder>)sampledComputeCommandEncoderWithProgramInfoBuffer:(void *)programInfoBuffer
+                                                                          capacity:(NSUInteger)capacity {
+@@ -25666,6 +25902,20 @@
+             layerPitches[i] = t->_layerSizeBytes;
+         }
+     }
++    std::vector<NMV2CounterSample> endSamples;
++    if (__builtin_expect(nm_v2_counter_sampling_used(self), 0)) {
++        for (NSUInteger i = 0; i < kNMV2MaxPassSampleBuffers; ++i) {
++            MTLRenderPassSampleBufferAttachmentDescriptor *a = desc.sampleBufferAttachments[i];
++            id<MTLCounterSampleBuffer> sb = a.sampleBuffer;
++            if (!sb) continue;
++            // Vertex and fragment work overlap (or repeat per tile), so there is no time to report between them.
++            for (const NSUInteger mid : {a.endOfVertexSampleIndex, a.startOfFragmentSampleIndex}) {
++                if (mid != MTLCounterDontSample) nm_v2_counter_sample(self, sb, mid, NO, YES);
++            }
++            nm_v2_counter_encoder_samples(self, sb, a.startOfVertexSampleIndex, a.endOfFragmentSampleIndex,
++                                          endSamples);
++        }
++    }
+     [self _beginActiveEncoderKind:0u];
+     int32_t rc = (hasVisDesc || hasSepStencil)
+         ? nm_v2_batch_begin_render_pass_mrt_full(
+@@ -25701,6 +25951,7 @@
+
+     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
+     enc->_cmdBuf = self;
++    enc->_endSamples = std::move(endSamples);
+     enc->_visibilityResultBuffer = visBuf;
+     enc->_visibilityMode = MTLVisibilityResultModeDisabled;
+     enc->_visibilityOffset = 0u;
+@@ -26153,7 +26404,55 @@
+ - (void)endEncoding {
+     if (_ended) return;
+     _ended = YES;
++    nm_v2_counter_end_samples(_cmdBuf, _endSamples);
+     if (_cmdBuf) [_cmdBuf _endActiveEncoderKind:3u];
++}
++- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
++                 atSampleIndex:(NSUInteger)sampleIndex
++                   withBarrier:(BOOL)barrier {
++    if (!_ended) nm_v2_counter_sample(_cmdBuf, sampleBuffer, sampleIndex, barrier);
++}
++// The tick conversion runs on the CPU as an ordered segment (after the samples retire, before later commands of
++// this command buffer), then a GPU copy delivers it, so private destinations and later GPU reads work.
++- (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer
++                inRange:(NSRange)range
++      destinationBuffer:(id<MTLBuffer>)destinationBuffer
++      destinationOffset:(NSUInteger)destinationOffset {
++    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
++    NMV2CounterSampleBuffer *sb = nm_v2_counter_buffer(_cmdBuf, sampleBuffer, range);
++    if (!sb || range.length == 0) return;
++    NMV2Buffer *dst = nm_v2_as_buffer(destinationBuffer);
++    const NSUInteger bytes = range.length * sizeof(MTLCounterResultTimestamp);
++    NMV2Buffer *staging = nil;
++    if (dst && !dst->_isGpuRo && (destinationOffset & 7u) == 0 && destinationOffset <= dst->_length &&
++        bytes <= dst->_length - destinationOffset) {
++        staging = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:bytes options:MTLResourceStorageModeShared]);
++    }
++    if (!staging || !staging->_res.cpu_ptr) {
++        NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"resolveCounters: invalid destination");
++            }
++        }
++        return;
++    }
++    const BOOL queued = [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_buffer_root_token(staging)
++                                                      iosurfaceId:0u
++                                                            block:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId,
++                                                                        NSError **outErr) {
++        (void)selfLeaseId;
++        const NmV2ResourceInfo res = staging->_res;
++        if (!nm_v2_counter_resolve(st, sb, range, (uint64_t *)res.cpu_ptr)) {
++            if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"resolveCounters: cannot read samples");
++            return NO;
++        }
++        nm_v2_resource_mark_cpu_written(st->_dev, res.token_id, res.token_generation, res.token_kind,
++                                        res.token_flags);
++        return YES;
++    }];
++    if (queued) {
++        [self copyFromBuffer:staging sourceOffset:0 toBuffer:dst destinationOffset:destinationOffset size:bytes];
++    }
+ }
+ - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
+     if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+@@ -28546,7 +28845,13 @@
+     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+         _boundTransientBuffers[i] = nil;
+     }
++    nm_v2_counter_end_samples(_cmdBuf, _endSamples);
+     if (_cmdBuf && !_patchPrepass) [_cmdBuf _endActiveEncoderKind:2u];
++}
++- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
++                 atSampleIndex:(NSUInteger)sampleIndex
++                   withBarrier:(BOOL)barrier {
++    if (!_ended) nm_v2_counter_sample(_cmdBuf, sampleBuffer, sampleIndex, barrier);
+ }
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+     if (![state isKindOfClass:[NMV2ComputePipelineState class]] || !_cmdBuf || !_cmdBuf->_batch) {
+@@ -30749,6 +31054,15 @@
+     }
+ }
+ - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
++// AtDrawBoundary is not supported: a sample inside the pass would force GMEM passes to SYSMEM and time something
++// the application never runs. The slot is cleared after the pass so it cannot resolve to an older sample.
++- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
++                 atSampleIndex:(NSUInteger)sampleIndex
++                   withBarrier:(BOOL)barrier {
++    (void)barrier;
++    NM_V2_NOTE_UNSUPPORTED("draw-boundary counter sampling");
++    if (!_ended && sampleBuffer) _endSamples.push_back(NMV2CounterSample{sampleBuffer, sampleIndex, YES});
++}
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+     if (!_ended && _cmdBuf && _cmdBuf->_batch) {
+         // nm03 OPT-NM1: A fragment-only MTLBarrierScopeRenderTargets barrier (or textureBarrier)
+@@ -33239,8 +33553,13 @@
+     }
+     struct RenderTailGuard {
+         NMV2CommandBuffer *cb;
+-        ~RenderTailGuard() { if (cb) [cb _endActiveEncoderKind:0u]; }
+-    } renderTailGuard{_cmdBuf};
++        std::vector<NMV2CounterSample> &samples;
++        ~RenderTailGuard() {
++            if (!cb) return;
++            nm_v2_counter_end_samples(cb, samples); // after the pass and its resolve copies
++            [cb _endActiveEncoderKind:0u];
++        }
++    } renderTailGuard{_cmdBuf, _endSamples};
+     const uint32_t pendingCopyCount = _singleSampleResolveCount;
+     _singleSampleResolveCount = 0u;
+     if (pendingCopyCount > 0u && _cmdBuf && _cmdBuf->_batch) {
+@@ -34546,6 +34865,13 @@
+ - (void)textureBarrier {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
+ }
++- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
++                 atSampleIndex:(NSUInteger)sampleIndex
++                   withBarrier:(BOOL)barrier {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e sampleCountersInBuffer:sampleBuffer atSampleIndex:sampleIndex withBarrier:barrier];
++    }];
++}
+ - (void)endEncoding {
+     _ended = YES;
+ }
+@@ -34951,8 +35277,59 @@
+     return (primitiveType <= MTLPrimitiveTypeTriangleStrip);
+ }
+ - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
+-    (void)samplingPoint;
+-    return NO;
++    return samplingPoint == MTLCounterSamplingPointAtDispatchBoundary ||
++           samplingPoint == MTLCounterSamplingPointAtBlitBoundary;
++}
++- (NSArray<id<MTLCounterSet>> *)counterSets {
++    static NSArray<id<MTLCounterSet>> *sSets = nil;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ sSets = @[ [[NMV2CounterSet alloc] init] ]; });
++    return sSets;
++}
++- (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor
++                                                             error:(NSError **)error {
++    NMV2DeviceState *st = nm_v2_state(self);
++    const NSUInteger count = descriptor.sampleCount;
++    const MTLStorageMode mode = descriptor.storageMode;
++    MTLCounterSampleBufferError code = MTLCounterSampleBufferErrorInternal;
++    NSString *message = @"GPU timestamps are unavailable";
++    if (!descriptor || ![descriptor.counterSet isKindOfClass:[NMV2CounterSet class]] || count == 0 ||
++        count > [self maxBufferLength] / sizeof(uint64_t) ||
++        (mode != MTLStorageModeShared && mode != MTLStorageModePrivate)) {
++        code = MTLCounterSampleBufferErrorInvalid;
++        message = @"invalid counter set, sample count or storage mode";
++    } else if (st && st->_dev) {
++        const NSUInteger bytes = count * sizeof(uint64_t);
++        NMV2Buffer *samples = nm_v2_as_buffer([(id<MTLDevice>)self newBufferWithLength:bytes
++                                                                              options:MTLResourceStorageModeShared]);
++        int64_t clockOffsetNs = 0;
++        if (!samples || !samples->_res.cpu_ptr) {
++            code = MTLCounterSampleBufferErrorOutOfMemory;
++            message = @"cannot allocate counter samples";
++        } else if (nm_v2_counter_clock_offset(st, (id<MTLDevice>)self, &clockOffsetNs)) {
++            const NmV2ResourceInfo res = samples->_res;
++            memset(res.cpu_ptr, 0, bytes);
++            nm_v2_resource_mark_cpu_written(st->_dev, res.token_id, res.token_generation, res.token_kind,
++                                            res.token_flags);
++            samples->_gpuEverWritten.store(true, std::memory_order_release);
++            NMV2CounterSampleBuffer *sb = [[NMV2CounterSampleBuffer alloc] init];
++            sb->_device = (id<MTLDevice>)self;
++            sb->_samples = samples;
++            sb->_label = [descriptor.label copy];
++            sb->_sampleCount = count;
++            sb->_storageMode = mode;
++            sb->_clockOffsetNs = clockOffsetNs;
++            st->_counterSampling.store(true, std::memory_order_relaxed);
++            if (error) *error = nil;
++            return sb;
++        }
++    }
++    if (error) {
++        *error = [NSError errorWithDomain:MTLCounterErrorDomain
++                                     code:code
++                                 userInfo:@{NSLocalizedDescriptionKey: message}];
++    }
++    return nil;
+ }
+ - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount {
+     (void)layerCount;
+@@ -34965,6 +35342,7 @@
+         positions[i] = MTLSamplePositionMake(p.x, p.y);
+     }
+ }
++// Resolved counter samples are GPU ticks shifted onto this clock, so both values are the same instant on it.
+ - (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
+     const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (cpuTimestamp) *cpuTimestamp = (MTLTimestamp)ns;
