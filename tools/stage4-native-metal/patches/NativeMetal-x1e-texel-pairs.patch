@@ -1,0 +1,359 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -97,6 +97,7 @@
+     bool local_is_typed_array = false;
+     bool local_is_scalar_or_vec = false;
+     bool is_null_tex = false;
++    bool implicit_read_sampler = false;
+     bool is_null_or_dead_const = false;
+     nir_def *null_tex_cond = nullptr; // optional i1: true when texture is null
+     nir_def *sel_cond = nullptr;      // i1 condition for PtrKind::Selected
+@@ -456,6 +457,7 @@
+         default:
+             return a.metal_index == b.metal_index && a.desc_slot == b.desc_slot &&
+                    a.is_null_tex == b.is_null_tex &&
++                   a.implicit_read_sampler == b.implicit_read_sampler &&
+                    a.is_resource_array_ptr == b.is_resource_array_ptr &&
+                    a.array_length == b.array_length;
+     }
+@@ -1934,14 +1936,53 @@
+         return _nir_build_load_ssbo(&b_, lanes, bits, make_bindless_handle(stage_desc_set(), slot), offset, idx);
+     }
+
++    nir_def *sampler_word(const PointerRef &sampler, uint32_t dw) {
++        const bool heap = sampler.kind == PtrKind::GlobalAddr;
++        const auto slot = x1e_stage::samplerSlot(entry_.stage != AirStage::Compute, heap);
++        auto *index = heap ? make_clamped_tier2_slot(sampler, 4096u) : nir_imm_int(&b_, sampler.desc_slot);
++        return patch_read(slot, nir_iadd_imm(&b_, nir_imul_imm(&b_, index, 64), dw * 4), 1, 32);
++    }
++
++    // Metal 4.1 integer reads apply edge addressing after the texel offset
++    // and before appending array/face indices. A6XX_TEX_SAMP_0 stores three
++    // 3-bit address modes starting at bit 5, with CLAMP_TO_EDGE encoded as 1.
++    nir_def *address_read(nir_def *coord, nir_def *size, nir_def *wrap, nir_def *face_size) {
++        nir_def *result[3];
++        for (unsigned c = 0; c < coord->num_components; ++c) {
++            auto *v = nir_channel(&b_, coord, c);
++            auto *limit = nir_iadd_imm(&b_, nir_channel(&b_, size, c), -1);
++            auto *mode = nir_iand_imm(&b_, nir_ushr_imm(&b_, wrap, 5 + 3 * c), 7);
++            auto *edge = nir_imin(&b_, nir_imax(&b_, v, nir_imm_int(&b_, 0)), limit);
++            // Cube clamp-to-zero tests the requested face bounds even when
++            // mip_filter::none fetches level zero. Clamp-to-edge uses that
++            // base level's bounds instead, as on M1 Pro.
++            if (face_size) {
++                auto *inside = nir_ult(&b_, v, nir_channel(&b_, face_size, c));
++                v = nir_bcsel(&b_, inside, v, nir_imm_int(&b_, -1));
++            }
++            result[c] = nir_bcsel(&b_, nir_ieq_imm(&b_, mode, 1), edge, v);
++        }
++        return nir_vec(&b_, result, coord->num_components);
++    }
++
++    nir_def *read_size(nir_def *handle, glsl_sampler_dim dim, bool array, nir_def *lod) {
++        auto *tex = nir_tex_instr_create(b_.shader, 2);
++        tex->op = nir_texop_txs;
++        tex->sampler_dim = dim;
++        tex->is_array = array;
++        tex->dest_type = nir_type_uint32;
++        tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
++        tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
++        nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
++        nir_builder_instr_insert(&b_, &tex->instr);
++        return &tex->def;
++    }
++
+     nir_def *sample_min_lod(const PointerRef &sampler, nir_def *minimum) {
+         // Adreno's CLP modifier returns zero if the shader's minimum exceeds
+         // the sampler's maximum. Metal gives priority to the sampler range.
+         // TEX_SAMP_1.MAX_LOD is unsigned 4.8, including zero for mip_filter::none.
+-        const bool heap = sampler.kind == PtrKind::GlobalAddr;
+-        const auto slot = x1e_stage::samplerSlot(entry_.stage != AirStage::Compute, heap);
+-        auto *index = heap ? make_clamped_tier2_slot(sampler, 4096u) : nir_imm_int(&b_, sampler.desc_slot);
+-        auto *word = patch_read(slot, nir_iadd_imm(&b_, nir_imul_imm(&b_, index, 64), 4), 1, 32);
++        auto *word = sampler_word(sampler, 1);
+         auto *scaled = nir_iand_imm(&b_, nir_ushr_imm(&b_, word, 8), 0xfff);
+         auto *maximum = nir_fmul_imm(&b_, nir_u2f32(&b_, scaled), 1.0f / 256.0f);
+         return nir_fmin(&b_, nir_fmax(&b_, minimum, nir_imm_float(&b_, 0.0f)), maximum);
+@@ -5292,7 +5333,7 @@
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                             name + " selected texture/sampler missing dynamic condition");
+             }
+-            const bool is_void_op = starts_with(name, "air.write_texture_");
++            const bool is_void_op = starts_with(name, "air.write_texture_") || starts_with(name, "air.block_read_");
+             const bool is_sparse = (!is_void_op && inst.type_id < cur_mod_->types.size() &&
+                                     cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
+                                     cur_mod_->types[inst.type_id].fields.size() >= 2);
+@@ -5356,7 +5397,7 @@
+         if (args[0].ptr.null_tex_cond) {
+             nir_def *ncond = args[0].ptr.null_tex_cond;
+             bool const_null = false;
+-            const bool is_void_op = starts_with(name, "air.write_texture_");
++            const bool is_void_op = starts_with(name, "air.write_texture_") || starts_with(name, "air.block_read_");
+             const bool is_sparse = (!is_void_op && inst.type_id < cur_mod_->types.size() &&
+                                     cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
+                                     cur_mod_->types[inst.type_id].fields.size() >= 2);
+@@ -5425,7 +5466,10 @@
+         if (handled_sel) return true;
+         const bool query_lod = starts_with(name, "air.calculate_clamped_lod_") ||
+                                starts_with(name, "air.calculate_unclamped_lod_");
+-        const bool uses_sampler_arg = query_lod || starts_with(name, "air.sample_texture_") ||
++        const bool block = starts_with(name, "air.block_read_");
++        const bool read = starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_");
++        const bool uses_sampler_arg = query_lod || block || (read && args.size() > 1 && args[1].is_ptr) ||
++                                      starts_with(name, "air.sample_texture_") ||
+                                       starts_with(name, "air.sample_depth_") ||
+                                       starts_with(name, "air.sample_compare_") ||
+                                       starts_with(name, "air.gather_");
+@@ -5476,8 +5520,23 @@
+             return true;
+         }
+
++        // block_read returns void. The last operands are a two-element
++        // destination, optional sparse flags, and the constant (width, height).
++        uint32_t step_axis = 0;
++        const PointerRef *dest = nullptr;
++        if (block) {
++            uint64_t w, h;
++            auto *shape = args.back().ssa;
++            if (args.size() < 7 || !args[1].is_ptr || !args[args.size() - 3].is_ptr ||
++                !shape || shape->num_components != 2 || !eval_const_u64(shape, w, 0) ||
++                !eval_const_u64(shape, h, 1) || !((w == 2 && h == 1) || (w == 1 && h == 2)))
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid block dimensions");
++            dest = &args[args.size() - 3].ptr;
++            step_axis = h == 2;
++        }
++
+         // Determine destination type from inst.type_id (note sample/read return { <4 x T>, i8 } or <4 x T>)
+-        uint32_t color_tid = inst.type_id;
++        uint32_t color_tid = dest ? dest->pointee_tid : inst.type_id;
+         bool returns_sparse_struct = false;
+         if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
+             !cur_mod_->types[inst.type_id].fields.empty()) {
+@@ -5486,7 +5545,8 @@
+         }
+         uint32_t dnc = 4, dbs = 32;
+         bool dfp = true;
+-        get_vec_info(color_tid, dnc, dbs, dfp);
++        if (!get_vec_info(color_tid, dnc, dbs, dfp) && block)
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " block element type");
+         const nir_alu_type dest_alu = dfp ? static_cast<nir_alu_type>(nir_type_float | dbs)
+                                           : (contains(name, ".s.") ? static_cast<nir_alu_type>(nir_type_int | dbs)
+                                                                    : static_cast<nir_alu_type>(nir_type_uint | dbs));
+@@ -5836,7 +5896,7 @@
+         };
+
+         // 3. Read texture / depth -> txf / txf_ms
+-        if (starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_")) {
++        if (read || block) {
+             // Apple AIR 2.x passes:
+             //   read_texture_*: (tex, read_sampler_ptr, coord[, array_idx][, offset], lod_or_sample[, clamp_mode])
+             //   read_depth_*  : (tex, read_sampler_ptr, i32 mode_flag, coord[, array_idx][, offset], lod_or_sample[, clamp_mode])
+@@ -5875,62 +5935,108 @@
+                 if (is_array && !arr_idx) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "missing cube index");
+                 arr_idx = cube_layer(face, arr_idx);
+             }
+-            if (arr_idx) {
+-                nir_def *lanes[4];
+-                for (uint32_t i = 0; i < spatial_c; ++i) {
+-                    lanes[i] = nir_channel(&b_, coord, std::min<uint32_t>(i, static_cast<uint32_t>(coord->num_components - 1)));
+-                }
+-                lanes[spatial_c] = arr_idx;
+-                coord = nir_vec(&b_, lanes, coords);
+-            }
+-            nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
+-
+-            std::vector<nir_tex_src> srcs;
++            nir_def *operand = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
++            const bool lower_ms_to_1x = is_ms && opts_.single_sample;
++            nir_def *handle = nullptr, *wrap = nullptr, *size = nullptr, *face_size = nullptr;
+             if (opts_.bindless) {
+-                nir_def *h = cube ? image_level_handle(rtex_ptr, nir_imm_int(&b_, 0), true, false)
+-                                  : make_tex_bindless_handle(rtex_ptr);
+-                if (!h) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid cube read layout");
+-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, h));
+-            }
+-            const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
+-            uint64_t sample = 0;
+-            if (opts_.bindless && is_ms && !(eval_const_u64(extra, sample) && sample == 0)) {
+-                // ISAMM masks the sample index. Use an invalid coordinate for
+-                // missing samples so TPL1 still supplies the format's default alpha.
+-                auto *count = lower_ms_to_1x ? nir_imm_int(&b_, 1)
+-                    : texture_count(rtex_ptr, dim, is_array, nir_texop_texture_samples);
+-                auto *valid = nir_ult(&b_, extra, count);
+-                coord = nir_bcsel(&b_, valid, coord, resize_vec(nir_imm_int(&b_, -1), coords));
+-                extra = nir_bcsel(&b_, valid, extra, nir_imm_int(&b_, 0));
+-            }
+-            srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, coords)));
+-            if (lower_ms_to_1x) {
+-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0)));
+-            } else if (is_ms) {
+-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_ms_index, extra));
+-            } else if (dim != GLSL_SAMPLER_DIM_BUF) {
+-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, extra));
+-            }
+-
+-            nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
+-            tex->op = (is_ms && !lower_ms_to_1x) ? nir_texop_txf_ms : nir_texop_txf;
+-            tex->sampler_dim = (lower_ms_to_1x || cube) ? GLSL_SAMPLER_DIM_2D : dim;
+-            tex->is_array = cube || is_array;
+-            tex->is_shadow = false;
+-            tex->coord_components = static_cast<uint8_t>(coords);
+-            tex->dest_type = dest_alu;
+-            if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
+-            for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
+-            const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
+-            nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
+-            nir_builder_instr_insert(&b_, &tex->instr);
+-
+-            nir_def *color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
++                handle = cube ? image_level_handle(rtex_ptr, nir_imm_int(&b_, 0), true, false)
++                              : make_tex_bindless_handle(rtex_ptr);
++                if (!handle) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid read layout");
++                if (args.size() > 1 && args[1].is_ptr && !args[1].ptr.implicit_read_sampler) {
++                    const auto &smp = args[1].ptr;
++                    wrap = sampler_word(smp, 0);
++                    if (cube) face_size = read_size(handle, GLSL_SAMPLER_DIM_2D, true, operand);
++                    if (!is_ms && dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_1D) {
++                        auto *none = nir_ine_imm(&b_, nir_iand_imm(&b_, sampler_word(smp, 1), 64), 0);
++                        operand = nir_bcsel(&b_, none, nir_imm_int(&b_, 0), operand);
++                    }
++                    size = read_size(handle, (lower_ms_to_1x || cube) ? GLSL_SAMPLER_DIM_2D : dim,
++                                     cube || is_array, (is_ms || dim == GLSL_SAMPLER_DIM_BUF) ? nir_imm_int(&b_, 0) : operand);
++                }
++            }
++            if (spatial_c < 1 || spatial_c > 3 || step_axis >= spatial_c || (block && spatial_c == 3))
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid read dimensions");
++            auto read_one = [&](nir_def *coord) -> nir_def * {
++                nir_def *extra = operand;
++                if (wrap) coord = address_read(coord, size, wrap, face_size);
++                if (arr_idx) {
++                    nir_def *lanes[4];
++                    for (uint32_t i = 0; i < spatial_c; ++i) lanes[i] = nir_channel(&b_, coord, i);
++                    lanes[spatial_c] = arr_idx;
++                    coord = nir_vec(&b_, lanes, coords);
++                }
++                std::vector<nir_tex_src> srcs;
++                if (handle) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle));
++                uint64_t sample = 0;
++                if (opts_.bindless && is_ms && !(eval_const_u64(extra, sample) && sample == 0)) {
++                    // ISAMM masks the sample index. Use an invalid coordinate for
++                    // missing samples so TPL1 still supplies the format's default alpha.
++                    auto *count = lower_ms_to_1x ? nir_imm_int(&b_, 1)
++                        : texture_count(rtex_ptr, dim, is_array, nir_texop_texture_samples);
++                    auto *valid = nir_ult(&b_, extra, count);
++                    coord = nir_bcsel(&b_, valid, coord, resize_vec(nir_imm_int(&b_, -1), coords));
++                    extra = nir_bcsel(&b_, valid, extra, nir_imm_int(&b_, 0));
++                }
++                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, coords)));
++                if (lower_ms_to_1x) {
++                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0)));
++                } else if (is_ms) {
++                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_ms_index, extra));
++                } else if (dim != GLSL_SAMPLER_DIM_BUF) {
++                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, extra));
++                }
++
++                nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
++                tex->op = (is_ms && !lower_ms_to_1x) ? nir_texop_txf_ms : nir_texop_txf;
++                tex->sampler_dim = (lower_ms_to_1x || cube) ? GLSL_SAMPLER_DIM_2D : dim;
++                tex->is_array = cube || is_array;
++                tex->is_shadow = false;
++                tex->coord_components = static_cast<uint8_t>(coords);
++                tex->dest_type = dest_alu;
++                if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
++                for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
++                const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
++                nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
++                nir_builder_instr_insert(&b_, &tex->instr);
++
++                nir_def *color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
++                return color_res;
++            };
++            coord = resize_vec(coord, spatial_c);
++            auto *color_res = read_one(coord);
++            if (block) {
++                PointerRef dst = *dest;
++                AirVal pixel;
++                pixel.type_id = color_tid;
++                pixel.ssa = color_res;
++                if (!lower_store(dst, pixel, dbs / 8)) return false;
++                auto stride = cur_mod_->type_size_bytes(color_tid);
++                auto *base = dst.byte_offset ? dst.byte_offset : nir_imm_int(&b_, 0);
++                dst.byte_offset = nir_iadd_imm(&b_, base, stride);
++                auto *delta = spatial_c == 1 ? nir_imm_int(&b_, 1) :
++                              nir_imm_ivec2(&b_, step_axis == 0, step_axis == 1);
++                pixel.ssa = read_one(nir_iadd(&b_, coord, delta));
++                if (!lower_store(dst, pixel, dbs / 8)) return false;
++                // AIR returns one NACK byte per pixel. All resources that
++                // this driver can currently create have full backing.
++                const auto &flags = args[args.size() - 2];
++                if (flags.is_ptr && !flags.ptr.is_null_or_dead_const && flags.ptr.kind != PtrKind::Invalid) {
++                    PointerRef flag = flags.ptr;
++                    AirVal zero;
++                    zero.type_id = flag.pointee_tid;
++                    zero.ssa = nir_imm_intN_t(&b_, 0, 8);
++                    if (!lower_store(flag, zero, 1)) return false;
++                    auto *offset = flag.byte_offset ? flag.byte_offset : nir_imm_int(&b_, 0);
++                    flag.byte_offset = nir_iadd_imm(&b_, offset, 1);
++                    if (!lower_store(flag, zero, 1)) return false;
++                }
++                return true;
++            }
+             out.type_id = inst.type_id;
+             if (returns_sparse_struct) {
+                 out.is_agg = true;
+                 AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
+-                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
++                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 0, 8);
+                 out.agg = {cval, rval};
+             } else {
+                 out.ssa = color_res;
+@@ -6156,7 +6262,7 @@
+             if (returns_sparse_struct) {
+                 out.is_agg = true;
+                 AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
+-                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
++                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 0, 8);
+                 out.agg = {cval, rval};
+             } else {
+                 out.ssa = color_res;
+@@ -6429,6 +6535,7 @@
+             out.ptr.kind = PtrKind::Sampler;
+             out.ptr.metal_index = 0;
+             out.ptr.desc_slot = 160u;
++            out.ptr.implicit_read_sampler = true;
+             return true;
+         }
+
+@@ -6798,7 +6905,7 @@
+             starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
+             starts_with(name, "air.sample_compare_") ||
+             starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_") ||
+-            starts_with(name, "air.write_texture_") ||
++            starts_with(name, "air.write_texture_") || starts_with(name, "air.block_read_") ||
+             starts_with(name, "air.atomic_fetch_") ||
+             starts_with(name, "air.atomic_exchange_explicit_texture_") ||
+             starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_") ||
+@@ -10237,7 +10344,8 @@
+             (p.local_is_scalar_or_vec ? 16ULL : 0ULL) |
+             (p.is_null_tex ? 32ULL : 0ULL) |
+             (p.is_null_or_dead_const ? 64ULL : 0ULL) |
+-            (p.is_constant_space ? 128ULL : 0ULL);
++            (p.is_constant_space ? 128ULL : 0ULL) |
++            (p.implicit_read_sampler ? 256ULL : 0ULL);
+         append_u64_sig(out, (flags << 40) | (static_cast<uint64_t>(p.access) << 20) | p.address_space);
+         append_u64_sig(out, (static_cast<uint64_t>(p.fc_index) << 32) | p.shared_base);
+         append_u64_sig(out, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p.local_var)));
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v82-x1e-query-lod+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v83-x1e-texel-pairs+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
