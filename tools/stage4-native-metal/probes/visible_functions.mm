@@ -299,6 +299,16 @@ static bool incremental(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary>
         lf.binaryFunctions = @[ mul ];
         pd.linkedFunctions = lf;
     }
+    // Prime the cache with the same functions and extension disabled.
+    if (!empty) {
+        MTLComputePipelineDescriptor *fixed = [pd copy];
+        [fixed setSupportAddingBinaryFunctions:NO];
+        if (![dev newComputePipelineStateWithDescriptor:fixed
+                                                options:MTLPipelineOptionNone
+                                             reflection:nil
+                                                  error:&err])
+            return false;
+    }
     auto base = [dev newComputePipelineStateWithDescriptor:pd
                                                    options:MTLPipelineOptionNone
                                                 reflection:nil
@@ -484,6 +494,10 @@ static bool draw(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib, b
         desc.supportAddingFragmentBinaryFunctions = YES;
         desc.vertexLinkedFunctions = nil;
         desc.fragmentLinkedFunctions = nil;
+        MTLRenderPipelineDescriptor *vertexOnly = [desc copy];
+        [vertexOnly setSupportAddingFragmentBinaryFunctions:NO];
+        if (![dev newRenderPipelineStateWithDescriptor:vertexOnly error:&err])
+            return false;
     }
     auto p = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
     if (extend && p) {

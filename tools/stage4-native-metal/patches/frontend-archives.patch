@@ -1,0 +1,445 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9258,6 +9258,9 @@
+     uint8_t _glirBitcodeType;
+     BOOL _glirCompiled;
+     BOOL _isOpenCL;
++    NSData *_visibleBinary;
++    const uint8_t *_visibleCode;
++    size_t _visibleSize;
+     NSData *_specializedBitcodeData; // Cached wrapped AIR bitcode specialized via Apple _MTLLibrary for DAG stitching
+     BOOL _isStitched;
+     NMV2StitchGraphData *_stitchData;
+@@ -9858,9 +9861,11 @@
+ @interface NMV2BinaryArchive : NMV2Object <MTLBinaryArchive> {
+ @public
+     __weak id<MTLDevice> _device;
++    NSMutableDictionary<NSString *, NSData *> *_programs;
+ }
+ @property(copy, nullable) NSString *label;
+ @end
++#include "X1EBinaryArchive.hpp"
+
+ // ============================================================================
+ // Queue, CommandBuffer, Blit & Compute Encoders
+@@ -10712,6 +10717,7 @@
+                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
+                                                       uboSpecValues:(const uint32_t *)uboSpecValues
+                                                      allowIndirect:(BOOL)allowIndirect
++                                              extendableDescriptor:(MTLComputePipelineDescriptor *)extendable
+                                                               error:(NSError **)error;
+ @end
+
+@@ -16201,7 +16207,10 @@
+         al.symbol_name = internNS(effSym);
+         const uint8_t *lfBytes = (const uint8_t *)lf->_metallibData.bytes;
+         const size_t lfLen = lf->_metallibData.length;
+-        if (nm_v2_is_raw_llvm_bitcode(lfBytes, lfLen)) {
++        if (lf->_visibleBinary && lf->_visibleSize) {
++            al.bitcode_bytes = lf->_visibleCode;
++            al.bitcode_size = lf->_visibleSize;
++        } else if (nm_v2_is_raw_llvm_bitcode(lfBytes, lfLen)) {
+             al.bitcode_bytes = lfBytes;
+             al.bitcode_size = lfLen;
+         } else {
+@@ -16339,7 +16348,7 @@
+     NMV2_LOCK(fn) {
+         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
+         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
+-        if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u &&
++        if (!nm_archive::current && !constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u &&
+             !x1e_stage::current() && !x1e_tg::current() && !hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
+             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
+             return YES;
+@@ -16455,7 +16464,22 @@
+                 haveKey = true;
+             }
+         }
+-        if (haveKey && airPack) {
++        auto *archive = nm_archive::current;
++        NSString *archiveKey = nil;
++        if (archive) {
++            if (!captureDebug && !x1e_tg::current() &&
++                (haveKey || nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK))
++                archiveKey = nm_archive::Session::key(cacheKey);
++            if (archive->lookup(fn->_device, archiveKey, cacheChipId, cacheKey, compiled)) {
++                ast = NM_AIR_OK;
++                cacheHit = true;
++            } else if (archive->strict) {
++                nm_archive::fail(error, MTLBinaryArchiveErrorCompilationFailure,
++                    [NSString stringWithFormat:@"binary archive miss for %@", fn->_name]);
++                return NO;
++            }
++        }
++        if (!cacheHit && haveKey && airPack) {
+             std::vector<uint8_t> blob;
+             if (airPack->load(cacheKey.bytes, blob)) {
+                 if (nm_air_cache_decode_blob(blob.data(), blob.size(), cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+@@ -16556,6 +16580,12 @@
+                     [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+                 }
+             }
++        }
++        if (archive && archive->writes && ast == NM_AIR_OK &&
++            !archive->record(archiveKey, cacheKey, compiled)) {
++            nm_air_shader_free(&compiled);
++            nm_archive::fail(error, MTLBinaryArchiveErrorCompilationFailure, @"cannot serialize IR3 shader");
++            return NO;
+         }
+ #else
+         const char *cacheOnlyEnv = getenv("NATIVE_METAL_AIR_CACHE_ONLY");
+@@ -18528,6 +18558,9 @@
+         fn->_pluginReturnData = src->_pluginReturnData;
+         fn->_glirBitcodeType = src->_glirBitcodeType;
+         fn->_glirCompiled = src->_glirCompiled;
++        fn->_visibleBinary = src->_visibleBinary;
++        fn->_visibleCode = src->_visibleCode;
++        fn->_visibleSize = src->_visibleSize;
+         fn->_specializedBitcodeData = src->_specializedBitcodeData;
+         fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
+         fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
+@@ -18980,6 +19013,9 @@
+         if (descriptor.specializedName && descriptor.specializedName.length > 0) {
+             nvFn->_specializedName = [descriptor.specializedName copy];
+         }
++#if NM_V2_HAS_AIR_COMPILER
++        if (!nm_archive::prepareFunction(nvFn, descriptor, error)) return nil;
++#endif
+     }
+     return fn;
+ }
+@@ -19302,6 +19338,7 @@
+                                                         uboSpecOffsets:uboSpecOffsets
+                                                          uboSpecValues:uboSpecValues
+                                                         allowIndirect:_allowsIndirect
++                                                 extendableDescriptor:_extendableDescriptor
+                                                                  error:&specErr];
+     NMV2ComputePipelineState *result =
+         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
+@@ -19885,29 +19922,87 @@
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLBinaryArchive"; }
+ - (id<MTLDevice>)device { return _device; }
+ - (NSUInteger)options { return 0; }
++- (BOOL)_nmArchivePipeline:(id)descriptor compute:(BOOL)compute error:(NSError **)error {
++    if (!descriptor) {
++        nm_archive::fail(error, MTLBinaryArchiveErrorUnexpectedElement, @"missing pipeline descriptor");
++        return NO;
++    }
++    nm_archive::Session session(descriptor, nil, MTLPipelineOptionNone, true);
++    id<MTLDevice> device = _device;
++    id pipeline = compute ? (id)[device newComputePipelineStateWithDescriptor:descriptor
++                                                                    options:MTLPipelineOptionNone
++                                                                 reflection:nil error:error]
++                          : (id)[device newRenderPipelineStateWithDescriptor:descriptor error:error];
++    if (!pipeline) return NO;
++    if (!session.writes.count) {
++        nm_archive::fail(error, MTLBinaryArchiveErrorCompilationFailure, @"no archivable AIR functions");
++        return NO;
++    }
++    // Publish all stages together only after successful pipeline creation.
++    @synchronized (self) { [_programs addEntriesFromDictionary:session.writes]; }
++    return YES;
++}
+ - (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                             error:(NSError **)error {
+-    (void)descriptor;
+-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+-    return NO;
++    return [self _nmArchivePipeline:descriptor compute:YES error:error];
+ }
+ - (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                            error:(NSError **)error {
++    return [self _nmArchivePipeline:descriptor compute:NO error:error];
++}
++- (BOOL)addLibraryWithDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:(NSError **)error {
++    nm_archive::Session session(descriptor, nil, MTLPipelineOptionNone, true);
++    id<MTLLibrary> lib = [_device newLibraryWithStitchedDescriptor:descriptor error:error];
++    if (!lib) return NO;
++    if (!session.writes.count) {
++        nm_archive::fail(error, MTLBinaryArchiveErrorCompilationFailure, @"no archivable stitched AIR");
++        return NO;
++    }
++    @synchronized (self) { [_programs addEntriesFromDictionary:session.writes]; }
++    return YES;
++}
++- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
++                                              error:(NSError **)error {
+     (void)descriptor;
+-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
++    nm_archive::fail(error, MTLBinaryArchiveErrorUnexpectedElement, @"tile pipelines are unavailable");
++    return NO;
++}
++- (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
++                                              error:(NSError **)error {
++    (void)descriptor;
++    nm_archive::fail(error, MTLBinaryArchiveErrorUnexpectedElement, @"mesh pipelines are unavailable");
+     return NO;
+ }
+ - (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                           library:(id<MTLLibrary>)library
+                             error:(NSError **)error {
+-    (void)descriptor; (void)library;
+-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
++#if NM_V2_HAS_AIR_COMPILER
++    if (descriptor && [library isKindOfClass:[NMV2Library class]] && library.device == _device) {
++        MTLFunctionDescriptor *d = [descriptor copy];
++        d.binaryArchives = nil;
++        d.options = (d.options | MTLFunctionOptionCompileToBinary) & ~MTLFunctionOptionFailOnBinaryArchiveMiss;
++        NMV2Function *fn = (NMV2Function *)[library newFunctionWithDescriptor:d error:error];
++        if (!fn) return NO;
++        if (fn->_visibleBinary) {
++            @synchronized (self) { _programs[nm_archive::functionKey(fn)] = fn->_visibleBinary; }
++            return YES;
++        }
++    }
++#endif
++    nm_archive::fail(error, MTLBinaryArchiveErrorUnexpectedElement, @"expected a visible AIR function");
+     return NO;
+ }
+ - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+-    (void)url;
+-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+-    return NO;
++    if (!url.isFileURL) {
++        nm_archive::fail(error, MTLBinaryArchiveErrorInvalidFile, @"binary archives require a file URL");
++        return NO;
++    }
++    NSDictionary *snapshot = nil;
++    @synchronized (self) { snapshot = [_programs copy]; }
++    NSData *data = [NSPropertyListSerialization dataWithPropertyList:@{@"NMIR3-1":snapshot}
++                                                              format:NSPropertyListBinaryFormat_v1_0
++                                                             options:0 error:error];
++    return [data writeToURL:url options:NSDataWritingAtomic error:error];
+ }
+ @end
+
+@@ -29075,7 +29170,7 @@
+                         linkedFunctions:origPipe->_linkedFunctionsDescriptor preloadedLibraries:origPipe->_preloadedLibraries
+                         label:origPipe->_label localSizeOverride:key.dims globalAddrBufferMask:wantGaMask
+                         uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
+-                        allowIndirect:origPipe->_allowsIndirect error:&err];
++                        allowIndirect:origPipe->_allowsIndirect extendableDescriptor:origPipe->_extendableDescriptor error:&err];
+                 }
+                 if (!variant || !variant->_exactTgLayout || variant->_sharedSizeBytes < sum ||
+                     variant->_sharedSizeBytes > x1e_tg::limit) {
+@@ -34442,7 +34537,7 @@
+ - (BOOL)supportsInt64 { return YES; }
+ - (BOOL)supportsYCBCRFormats { return NO; }
+ - (BOOL)supportsBufferWithIOSurface { return YES; }
+-- (BOOL)supportsBinaryArchives { return NO; }
++- (BOOL)supportsBinaryArchives { return NM_V2_HAS_AIR_CACHE; }
+ - (BOOL)supportsPipelineLibraries { return NO; }
+ - (BOOL)supportsLargeFramebufferConfigs { return YES; }
+ - (BOOL)isLargeMRTSupported { return YES; }
+@@ -38531,6 +38626,8 @@
+     // Prevents CoreImage per-frame MTLCompiler XPC re-stitch storms (e.g. Photo Booth ~95 req/s).
+     NMV2DeviceState *stitchSt = nm_v2_state(self);
+     NSString *stitchCacheKey = nil;
++    NSString *archiveKey = nil;
++    auto *archive = nm_archive::current;
+     if (stitchSt && !request.empty()) {
+         uint8_t digest[CC_SHA256_DIGEST_LENGTH]{};
+         CC_SHA256(request.data(), (CC_LONG)request.size(), digest);
+@@ -38539,9 +38636,29 @@
+             snprintf(hex + i * 2, 3, "%02x", digest[i]);
+         }
+         stitchCacheKey = [NSString stringWithUTF8String:hex];
++        if (archive) {
++            archiveKey = [@"dag:" stringByAppendingString:stitchCacheKey];
++            for (id obj in archive->sources) {
++                if (![obj isKindOfClass:[NMV2BinaryArchive class]]) continue;
++                NMV2BinaryArchive *a = obj;
++                if (a->_device != (id<MTLDevice>)self) continue;
++                NSData *data = nil;
++                @synchronized (a) { data = a->_programs[archiveKey]; }
++                if (data) {
++                    auto lib = [self _newLibraryFromMetallibNSData:data error:nil];
++                    if (lib) return lib;
++                }
++            }
++            if (archive->strict) {
++                nm_archive::fail(error, MTLBinaryArchiveErrorCompilationFailure, @"stitched library archive miss");
++                return nil;
++            }
++        }
+         NMV2_LOCK(stitchSt) {
+-            id<MTLLibrary> cached = stitchSt->_stitchedLibCache[stitchCacheKey];
++            NMV2Library *cached = (NMV2Library *)stitchSt->_stitchedLibCache[stitchCacheKey];
+             if (cached) {
++                if (archive && archive->writes && cached->_metallibData)
++                    archive->writes[archiveKey] = cached->_metallibData;
+                 return cached;
+             }
+         }
+@@ -38570,6 +38687,8 @@
+         [metallib writeToFile:p atomically:NO];
+     }
+     id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
++    if (lib && archive && archive->writes && archiveKey)
++        archive->writes[archiveKey] = metallib;
+     if (lib && stitchSt && stitchCacheKey) {
+         NMV2_LOCK(stitchSt) {
+             if (!stitchSt->_stitchedLibCache) {
+@@ -38594,6 +38713,10 @@
+         return nil;
+     }
+ #if NM_V2_HAS_AIR_COMPILER
++    const bool strict = descriptor.binaryArchives.count &&
++        (descriptor.options & MTLStitchedLibraryOptionFailOnBinaryArchiveMiss);
++    nm_archive::Session archive(descriptor, descriptor.binaryArchives,
++        strict ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone);
+     NSArray<MTLFunctionStitchingGraph *> *graphs = descriptor.functionGraphs;
+     if (!graphs || graphs.count == 0) {
+         if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"MTLStitchedLibraryDescriptor has no functionGraphs");
+@@ -38646,6 +38769,10 @@
+         }
+     }
+
++    if (nm_archive::current && nm_archive::current->strict) {
++        nm_archive::fail(error, MTLBinaryArchiveErrorCompilationFailure, @"stitched library archive miss");
++        return nil;
++    }
+     NMV2Library *lib = [[NMV2Library alloc] init];
+     lib->_device = (id<MTLDevice>)self;
+     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:graphs.count];
+@@ -39002,6 +39129,9 @@
+         fn->_pluginReturnData = src->_pluginReturnData;
+         fn->_glirBitcodeType = src->_glirBitcodeType;
+         fn->_glirCompiled = src->_glirCompiled;
++        fn->_visibleBinary = src->_visibleBinary;
++        fn->_visibleCode = src->_visibleCode;
++        fn->_visibleSize = src->_visibleSize;
+         fn->_specializedBitcodeData = src->_specializedBitcodeData;
+     }
+     [fn _copyFunctionConstantMetadataFrom:src];
+@@ -39090,6 +39220,7 @@
+                                        uboSpecOffsets:nullptr
+                                         uboSpecValues:nullptr
+                                             allowIndirect:NO
++                                     extendableDescriptor:nil
+                                                 error:error];
+ }
+ - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+@@ -39103,6 +39234,7 @@
+                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
+                                                       uboSpecValues:(const uint32_t *)uboSpecValues
+                                                      allowIndirect:(BOOL)allowIndirect
++                                              extendableDescriptor:(MTLComputePipelineDescriptor *)extendable
+                                                               error:(NSError **)error {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev) {
+@@ -39134,7 +39266,7 @@
+             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
+     }
+     const BOOL needsCloneCompile =
+-        hasAirSource && (x1e_stage::current() || x1e_tg::current() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||
++        hasAirSource && (nm_archive::current || x1e_stage::current() || x1e_tg::current() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||
+                          (resolvedLinked.count > 0 && missingLinked == 0));
+     if (needsCloneCompile) {
+         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
+@@ -39239,7 +39371,7 @@
+     uint8_t cacheDigest[16]{};
+     const uint64_t featureBits =
+         (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
+-        (1ULL << 32); // Dynamic A740/A750 chip_id + bindless desc_set=0
++        (1ULL << 32) | (extendable ? 1ULL << 39 : 0ULL);
+     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
+     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
+         nm_v2_compiler_rev_str(), 2u, fn->_bitCodeHash, fn->_fcHash,
+@@ -39295,6 +39427,7 @@
+ #endif
+     NMV2ComputePipelineState *pso = [[NMV2ComputePipelineState alloc] init];
+     pso->_allowsIndirect = allowIndirect;
++    pso->_extendableDescriptor = [extendable copy];
+     pso->_device = (id<MTLDevice>)self;
+     pso->_backendBox = st->_backendBox;
+     pso->_function = fn;
+@@ -39479,7 +39612,7 @@
+                                                              options:(MTLPipelineOption)options
+                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
+                                                                error:(NSError **)error {
+-    (void)options;
++    nm_archive::Session archive(descriptor, descriptor.binaryArchives, options);
+     if (reflection) *reflection = nil;
+     if (!descriptor) {
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute pipeline descriptor is nil");
+@@ -39528,9 +39661,8 @@
+         linkedFunctions:descriptor.linkedFunctions preloadedLibraries:descriptor.preloadedLibraries
+         label:descriptor.label localSizeOverride:nullptr globalAddrBufferMask:0u
+         uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
+-        allowIndirect:descriptor.supportIndirectCommandBuffers error:error];
+-    if (pso && descriptor.supportAddingBinaryFunctions)
+-        ((NMV2ComputePipelineState *)pso)->_extendableDescriptor = [descriptor copy];
++        allowIndirect:descriptor.supportIndirectCommandBuffers
++        extendableDescriptor:descriptor.supportAddingBinaryFunctions ? descriptor : nil error:error];
+     if (pso && reflection) *reflection = pso.reflection;
+     return pso;
+ }
+@@ -39560,6 +39692,7 @@
+
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                              error:(NSError **)error {
++    nm_archive::Session archive(descriptor, descriptor.binaryArchives, MTLPipelineOptionNone);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev) {
+         if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
+@@ -39660,7 +39793,8 @@
+         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
+         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
+         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+-        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone || patchLayout.amplification) && fsHasAirSource) {
++        if ((nm_archive::current || (fsResolvedLinked.count > 0 && fsMissingLinked == 0) ||
++             needSampleClone || patchLayout.amplification) && fsHasAirSource) {
+             x1e_stage::Scope viewScope(patchLayout.amplification ? &patchLayout : nullptr);
+             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
+             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
+@@ -39698,7 +39832,7 @@
+         return nil;
+     }
+     const bool specializeVS = patchLayout.mask || patchLayout.barycentrics || patchLayout.amplification;
+-    if ((specializeVS || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
++    if ((nm_archive::current || specializeVS || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
+         x1e_stage::Scope scope(specializeVS ? &patchLayout : nullptr);
+         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+         if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+@@ -40122,7 +40256,9 @@
+     const uint64_t featureBits =
+         (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
+         (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
+-        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL);
++        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL) |
++        (descriptor.supportAddingVertexBinaryFunctions ? 1ULL << 39 : 0ULL) |
++        (descriptor.supportAddingFragmentBinaryFunctions ? 1ULL << 40 : 0ULL);
+     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
+     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
+         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,
+@@ -40565,7 +40701,7 @@
+                                                            options:(MTLPipelineOption)options
+                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
+                                                              error:(NSError **)error {
+-    (void)options;
++    nm_archive::Session archive(descriptor, descriptor.binaryArchives, options);
+     if (reflection) *reflection = nil;
+     id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+     if (pso && reflection) *reflection = pso.reflection;
+@@ -40763,12 +40899,13 @@
+
+ - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                                  error:(NSError **)error {
+-    (void)descriptor;
+-    // Contract 7 honesty: do not return a fake empty binary archive claiming success.
+-    if (error) {
+-        *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+-    }
+-    return nil;
++    if (!descriptor || !NM_V2_HAS_AIR_CACHE) {
++        nm_archive::fail(error, MTLBinaryArchiveErrorInvalidFile, @"binary archive unavailable");
++        return nil;
++    }
++    NMV2BinaryArchive *archive = [NMV2BinaryArchive new];
++    archive->_device = (id<MTLDevice>)self;
++    return nm_archive::restore(archive, descriptor.url, error) ? archive : nil;
+ }
+
+ // nm03 P0-1: Populate `_MTLDevice`'s embedded limits struct (read directly by macOS IconRendering /

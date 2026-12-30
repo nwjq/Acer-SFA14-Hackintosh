@@ -16,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input strides tessellation icb copybuf gpuicb visible_functions dynamic_libraries amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch mip_stores mip_writes_threadgroup
+probes=(geometry stage_input strides tessellation icb copybuf gpuicb visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch mip_stores mip_writes_threadgroup
         argument_buffers shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
@@ -46,7 +46,7 @@ run() {
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
-        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
+        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
         count=$(grep -c '^PASS ' geometry.log || true)
         printf 'geometry passes = %s\n' "$count"
     else
@@ -96,7 +96,7 @@ if [ "$1" = write ]; then
 else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
                       supportsShaderBarycentricCoordinates supportsPullModelInterpolation supportsDepthBoundsTesting supportsArgumentBuffers \
-                      supportsFunctionPointers supportsFunctionPointersFromRender supportsDynamicLibraries supportsRenderDynamicLibraries \
+                      supportsFunctionPointers supportsFunctionPointersFromRender supportsDynamicLibraries supportsRenderDynamicLibraries supportsBinaryArchives \
                       supportsMSAADepthResolve supportsMSAADepthResolveFilter \
                       supportsMSAAStencilResolve supportsMSAAStencilResolveFilter; do
         grep -qx "$capability=1" geometry.log || { echo "Missing $capability" >&2; exit 1; }
@@ -114,6 +114,14 @@ run copybuf 84
 run gpuicb 18
 run visible_functions 46
 run dynamic_libraries 28
+# The archive reader must run in a fresh process. In the extra Adreno pass,
+# prohibit cold AIR compilation and disable both the usual disk cache and
+# the optional dispatch-time workgroup specialization.
+run archives 8 store programs
+if [ "$1" = check ]; then
+    NATIVE_METAL_AIR_CACHE_ONLY=1 NATIVE_METAL_DISABLE_DISK_CACHE=1 NATIVE_METAL_DISABLE_CS_TPG_SPEC=1 run archives 11 strict programs
+fi
+run archives 18 load programs
 run amplification 116
 # Use application defaults. Barycentric also verifies partial coverage.
 if [ "$1" = check ]; then

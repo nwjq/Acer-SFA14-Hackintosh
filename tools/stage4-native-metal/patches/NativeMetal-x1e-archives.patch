@@ -1,0 +1,172 @@
+diff --git a/objc/NativeAdrenoMetalV2/X1EBinaryArchive.hpp b/objc/NativeAdrenoMetalV2/X1EBinaryArchive.hpp
+new file mode 100644
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/X1EBinaryArchive.hpp
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: MIT
++// Use the same IR3 and reflection format as the ordinary shader cache.
++// A strict lookup must not fall through to any other cache, including a
++// previously compiled MTLFunction in this process.
++#pragma once
++#if NM_V2_HAS_AIR_COMPILER
++static NSData *nm_v2_extract_function_bitcode(NSData *metallib, NSString *funcName);
++#endif
++namespace nm_archive {
++static void fail(NSError **out, MTLBinaryArchiveError code, NSString *message) {
++    if (out)
++        *out = [NSError errorWithDomain:MTLBinaryArchiveDomain
++                                   code:code
++                               userInfo:@{NSLocalizedDescriptionKey : message}];
++}
++
++struct Session;
++inline thread_local Session *current = nullptr;
++struct Session {
++    Session *previous;
++    __unsafe_unretained id descriptor;
++    NSArray *sources;
++    NSMutableDictionary<NSString *, NSData *> *writes;
++    bool strict;
++    // Scope covers only the synchronous implementation, also called by
++    // completion-handler variants on their worker thread.
++    Session(id d, NSArray *archives, MTLPipelineOption options, bool collect = false)
++        : previous(current), descriptor(d), sources(archives),
++          writes(collect ? [NSMutableDictionary dictionary] : nil),
++          strict(archives.count && (options & MTLPipelineOptionFailOnBinaryArchiveMiss)) {
++        if (!previous || previous->descriptor != d)
++            current = collect || archives.count ? this : nullptr;
++    }
++    ~Session() { current = previous; }
++    Session(const Session &) = delete;
++    Session &operator=(const Session &) = delete;
++#if NM_V2_HAS_AIR_CACHE
++    static NSString *key(const NmAirCacheKey &base) {
++        // Specialized vertex/compute inputs are external to NmAirCompileRequest.
++        auto layout = x1e_stage::current();
++        if (!layout)
++            return @(base.hex);
++        auto bytes = [NSData dataWithBytes:layout length:sizeof(*layout)];
++        return [NSString stringWithFormat:@"%s:%@", base.hex, [bytes base64EncodedStringWithOptions:0]];
++    }
++    bool lookup(id<MTLDevice> device, NSString *name, uint32_t chip, const NmAirCacheKey &key,
++                NmAirCompiledShader &compiled) const {
++        if (!name)
++            return false;
++        for (id source in sources) {
++            if (![source isKindOfClass:[NMV2BinaryArchive class]])
++                continue;
++            NMV2BinaryArchive *archive = source;
++            if (archive->_device != device)
++                continue;
++            NSData *data = nil;
++            @synchronized(archive) {
++                data = archive->_programs[name];
++            }
++            if (data && nm_air_cache_decode_blob((const uint8_t *)data.bytes, data.length, chip, &key, &compiled) ==
++                            NM_AIR_CACHE_HIT)
++                return true;
++        }
++        return false;
++    }
++    bool record(NSString *name, const NmAirCacheKey &key, const NmAirCompiledShader &compiled) {
++        uint8_t *blob = nullptr;
++        size_t count = 0;
++        if (!name || nm_air_cache_encode_blob(&key, &compiled, &blob, &count) != NM_AIR_CACHE_STORED)
++            return false;
++        NSData *payload = [NSData dataWithBytesNoCopy:blob length:count freeWhenDone:YES];
++        if (!payload)
++            return false;
++        writes[name] = payload;
++        return true;
++    }
++#endif
++};
++
++#if NM_V2_HAS_AIR_COMPILER
++// Visible functions are relocatable AIR. Keep the entry wrapper here,
++// then lower it together with the caller to produce the archived IR3.
++static NSString *functionKey(NMV2Function *fn) {
++    NSData *code = [NSData dataWithBytes:fn->_bitCodeHash length:32];
++    NSData *values = [NSData dataWithBytes:fn->_fcHash length:32];
++    return [NSString stringWithFormat:@"air:%@:%@:%@", [code base64EncodedStringWithOptions:0],
++                                      [values base64EncodedStringWithOptions:0], fn.name];
++}
++static bool prepareFunction(NMV2Function *fn, MTLFunctionDescriptor *descriptor, NSError **error) {
++    if (fn->_functionType != MTLFunctionTypeVisible || fn->_isStitched)
++        return true;
++    const auto archives = descriptor.binaryArchives;
++    const bool strict = archives.count && (descriptor.options & MTLFunctionOptionFailOnBinaryArchiveMiss);
++    if (!archives.count && !(descriptor.options & MTLFunctionOptionCompileToBinary))
++        return true;
++    NSString *key = archives.count ? functionKey(fn) : nil;
++    NSData *wrapper = nil;
++    for (id entry in archives) {
++        if (![entry isKindOfClass:[NMV2BinaryArchive class]])
++            continue;
++        NMV2BinaryArchive *archive = entry;
++        if (archive->_device != fn->_device)
++            continue;
++        NSData *bytes = nil;
++        @synchronized(archive) {
++            bytes = archive->_programs[key];
++        }
++        if (!bytes.length || bytes.length > UINT32_MAX)
++            continue;
++        uint8_t digest[32];
++        CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, digest);
++        if (!memcmp(digest, fn->_bitCodeHash, sizeof(digest))) {
++            wrapper = bytes;
++            break;
++        }
++    }
++    if (!wrapper && strict) {
++        fail(error, MTLBinaryArchiveErrorCompilationFailure, @"binary archive miss for visible function");
++        return false;
++    }
++    if (!wrapper)
++        wrapper = nm_v2_extract_function_bitcode(fn->_metallibData, fn->_name);
++    if (wrapper.length) {
++        const uint8_t *ptr = nullptr;
++        size_t len = 0;
++        std::string message;
++        if (nm::air::unwrap_bitcode((const uint8_t *)wrapper.bytes, wrapper.length, ptr, len, message)) {
++            fn->_visibleBinary = wrapper;
++            fn->_visibleCode = ptr;
++            fn->_visibleSize = len;
++        }
++    }
++    return true;
++}
++#endif
++static bool restore(NMV2BinaryArchive *archive, NSURL *url, NSError **error) {
++    archive->_programs = [NSMutableDictionary dictionary];
++    if (!url)
++        return true;
++    if (!url.isFileURL) {
++        fail(error, MTLBinaryArchiveErrorInvalidFile, @"binary archives require a file URL");
++        return false;
++    }
++    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
++    if (!data)
++        return false;
++    id root = [NSPropertyListSerialization propertyListWithData:data
++                                                        options:NSPropertyListImmutable
++                                                         format:nil
++                                                          error:error];
++    NSDictionary *programs = [root isKindOfClass:[NSDictionary class]] ? root[@"NMIR3-1"] : nil;
++    if (![programs isKindOfClass:[NSDictionary class]]) {
++        fail(error, MTLBinaryArchiveErrorInvalidFile, @"unrecognized Adreno binary archive");
++        return false;
++    }
++    for (id name in programs) {
++        NSData *data = programs[name];
++        if (![name isKindOfClass:[NSString class]] || [name length] < 64 || ![data isKindOfClass:[NSData class]] ||
++            data.length < 128) {
++            fail(error, MTLBinaryArchiveErrorUnexpectedElement, @"invalid Adreno program record");
++            return false;
++        }
++    }
++    [archive->_programs addEntriesFromDictionary:programs];
++    return true;
++}
++} // namespace nm_archive
