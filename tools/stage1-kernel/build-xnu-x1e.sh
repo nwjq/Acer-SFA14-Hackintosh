@@ -69,6 +69,9 @@ done
 
 # 内核配置变过，旧的目标文件是按旧配置编的，不能和新的混用
 master_sum="$(cat "$T"/config/MASTER "$T"/config/MASTER.arm64 "$T"/config/MASTER.arm64.bcm2837 | cksum)"
+if [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 && "$KCONF" == DEVELOPMENT ]]; then
+  master_sum+=" bsd-Os"
+fi
 if [ "$(cat "$OBJDIR/.master-sum" 2>/dev/null)" != "$master_sum" ]; then
   find "$OBJDIR" -type f \( -name '*.o' -o -name '*.cpo' -o -name '*.a' -o -name Makefile \) -delete
 fi
@@ -95,9 +98,15 @@ LDX="-Wl,-no_fixup_chains -Wl,-threaded_starts_section"
 run_kbuild() {
   local ld_archives="$1"
   local archive_deps="$2"
+  # The end of smbfs is fixed in the 26C60 fileset. Keep the kernel's
+  # __TEXT_EXEC clear of it without changing scheduler or driver codegen.
+  local opt=()
+  if [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 && "$KCONF" == DEVELOPMENT ]]; then
+    opt+=('CFLAGS_DEVELOPMENTARM64=$(if $(filter %/bsd/DEVELOPMENT,$(CURDIR)),-Os,-O2)')
+  fi
   make -C "$T" build SDKROOT=iphoneos ARCH_CONFIGS=ARM64 \
     MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS="$KCONF" KDKROOT="$X/kdk" \
-    CFLAGS_EXTRA="$X_CFLAGS" \
+    ${opt[@]+"${opt[@]}"} CFLAGS_EXTRA="$X_CFLAGS" \
     "start.o_SFLAGS_ADD=-DXNU_NATIVE_ARCH_TIMER=1" \
     "machine_routines.o_CFLAGS_ADD=-DXNU_VIRTUAL_TIMER_ONLY=1" \
     "pe_init.o_CFLAGS_ADD=-DXNU_DT_PANIC_REGION=1" \

@@ -746,9 +746,39 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
 - (NSUInteger)maxComputeLocalMemorySizes { return kNMV2MaxComputeBufferSlots; }""")
     text = sandbox_cache_and_ro_pcm(text)
     text = scanout_ubwc_panel_size(text)
+    text = approximate_bicubic_with_linear(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
+
+def approximate_bicubic_with_linear(text):
+    """Approximate SPI bicubic sampler filter (value 2) with LINEAR instead of NEAREST.
+
+    CoreAnimation/Dock Liquid Glass blurs request MTLSamplerMinMagFilter value 2 (SPI cubic).
+    Previously the strict `== MTLSamplerMinMagFilterLinear` comparison mapped value 2 to
+    NM_A740_FILTER_NEAREST, producing stepped nearest-neighbor scaling artifacts.
+    """
+    return replace_once(
+        text,
+        """        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
+        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
+        }
+        sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;""",
+        """        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
+        // Approximate bicubic with bilinear (LINEAR), never NEAREST.
+        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by linear");
+        }
+        sp.min_filter = (descriptor.minFilter != MTLSamplerMinMagFilterNearest)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        sp.mag_filter = (descriptor.magFilter != MTLSamplerMinMagFilterNearest)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;""",
+    )
+
 
 def sandbox_cache_and_ro_pcm(text):
     """Enable sandbox-safe Metal pack shader cache, persistent 16 MiB worker, and shared RO-PCM."""

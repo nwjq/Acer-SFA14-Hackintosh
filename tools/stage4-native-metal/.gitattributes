@@ -4,3 +4,5 @@ photos/*.sh text eol=lf
 photos/*.hpp text eol=lf
 photos/*.mm text eol=lf
 photos/*.cpp text eol=lf
+patches/NativeMetal-x1e-fix-*.patch text eol=lf -whitespace
+patches/frontend-*.patch text eol=lf -whitespace

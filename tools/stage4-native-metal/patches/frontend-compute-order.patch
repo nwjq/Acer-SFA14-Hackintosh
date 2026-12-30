@@ -1,0 +1,76 @@
+UniXNU/NativeMetal e162c42 and 044b9ce (MIT), adapted to the X1E compute encoder.
+
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10400,6 +10400,8 @@
+     uint32_t _cachedCsPushConstBytes;
+     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
+     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
++    // Argument-buffer pointees can be absent from the next dispatch's slot table.
++    BOOL _pendingDeclaredBufferWrite;
+     NSMutableArray<NMV2Heap *> *_declaredHeaps;
+     // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
+     // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
+@@ -18435,6 +18437,10 @@
+     memcpy(fn->_inlineSamplers, src->_inlineSamplers, sizeof(fn->_inlineSamplers));
+     fn->_inlineSamplerCount = src->_inlineSamplerCount;
+     fn->_uboSlotMask = src->_uboSlotMask;
++    fn->_uboSpecCount = src->_uboSpecCount;
++    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
++    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
++    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+     fn->_usedBufSlotMask = src->_usedBufSlotMask;
+     fn->_rwBufSlotMask = src->_rwBufSlotMask;
+     fn->_rwTexSlotMaskLo = src->_rwTexSlotMaskLo;
+@@ -27686,6 +27692,7 @@
+             }
+             return;
+         }
++        if (scope & MTLBarrierScopeBuffers) _pendingDeclaredBufferWrite = NO;
+         _cmdBuf->_hasGpuCommands = YES;
+     }
+ }
+@@ -28047,6 +28054,7 @@
+     }
+ }
+ - (void)_resetComputeBatchStateOnSplit {
++    _pendingDeclaredBufferWrite = NO;
+     if (_pipeline) _computePipelineDirty = YES;
+     _lastEmittedComputePso = nil;
+     _csBindlessDirty = YES;
+@@ -28579,6 +28587,7 @@
+         }
+     } restoreSpecPipe{self, origPipe, swappedSpecPipe};
+ 
++    bool declaresWritableBuffer = false;
+     // #510 P1 #2/#3: Collect EVERY resource touched by this dispatch via bitmasks (reusing
+     // _scratchPhysAcc with zero heap allocs!) and record them ATOMICALLY in one call.
+     {
+@@ -28629,6 +28638,7 @@
+                 const BOOL dw = (entry->_usage & MTLResourceUsageWrite) != 0;
+                 if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
+                     NMV2Buffer *db = (NMV2Buffer *)entry->_resource;
++                    declaresWritableBuffer |= dw;
+                     if (db->_physRange.byteExtent != 0ULL) {
+                         nm_v2_append_buffer_subrange_access(_scratchPhysAcc, db, 0ULL, (uint64_t)db->_length, dw);
+                     }
+@@ -28662,6 +28672,11 @@
+             return;
+         }
+         nm_v2_cb_retain_fast(_cmdBuf, indirectBuf);
++    }
++
++    if (_pendingDeclaredBufferWrite) {
++        [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
++        if (_pendingDeclaredBufferWrite) return; // barrier error is on the command buffer
+     }
+ 
+     const uint32_t csReflBufMask = _pipeline->_usedBufSlotMask;
+@@ -29388,6 +29403,7 @@
+             _hasLastDpWords = YES;
+         }
+     }
++    _pendingDeclaredBufferWrite = declaresWritableBuffer && _dispatchType == MTLDispatchTypeSerial;
+     if (nm_v2_prof_enabled() && _pipeline) {
+         const char *fnName = (_pipeline->_function && _pipeline->_function->_name)
+             ? _pipeline->_function->_name.UTF8String : "<unnamed>";

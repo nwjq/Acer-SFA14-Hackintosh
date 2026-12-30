@@ -10,6 +10,11 @@ file's header or in the upstream project, for example:
 - tools/stage4-native-metal/: patches to UniXNU NativeMetal (MIT, NativeMetal-x1e-v59.patch
   against f884d7e; the two *-smooth.patch files carry later upstream commits by
   Jelly10086, listed in prepare-sources-on-mac.sh, plus this project's changes) and Mesa (MIT, mesa-85fda3b-x1e-ir3.patch)
+  The X1E rendering, cache, depth, texture copy, sampler and ASTC fixes and probes are
+  adapted from sqlsec/Snapdragon-Hackintosh #123, #136 and #202. frontend-compute-order.patch
+  adapts UniXNU/NativeMetal e162c42 and 044b9ce (MIT).
+- tools/stage1-kc/: input timestamp and network filesystem changes adapted from
+  sqlsec/Snapdragon-Hackintosh #146 and #152.
 - patches/drivers/Ath12kWifi-*: patches to UniXNU Ath12kWifi (GPL-2.0;
   Ath12kWifi-x1e-overlay.patch against 61c3fac), built as a separate component
   under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream

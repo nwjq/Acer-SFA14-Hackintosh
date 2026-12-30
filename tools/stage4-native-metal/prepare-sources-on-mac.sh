@@ -92,6 +92,17 @@ if [ ! -f src/cpp/air-to-nir/include/air_to_nir/X1EThreadgroup.hpp ]; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-threadgroup-memory.patch"
 fi
 
+# Apply the X1E ports of sqlsec #136 and #202 in order, including on
+# machines with an older prepared source directory. Check the entire
+# series first so a conflict leaves the prepared source unchanged.
+fixes=()
+for fix in astc cache-tracking linear-row-copy lrz-stale-depth; do
+  fixes+=("$WORK/patches/NativeMetal-x1e-fix-$fix.patch")
+done
+if ! cat "${fixes[@]}" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
+  cat "${fixes[@]}" | git -C src apply --whitespace=nowarn
+fi
+
 if [ ! -d mesa ]; then
   git clone -q --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git mesa
   git -C mesa checkout -q 85fda3b36405bcaea8bffc64aa4f2651dc90770d
