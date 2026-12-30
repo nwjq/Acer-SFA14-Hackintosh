@@ -1,0 +1,341 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2314,6 +2314,13 @@
+                                uint32_t &next_frag_var,
+                                uint32_t &next_vert_attr,
+                                AirVal &av) {
++        // The implicit imageblock is an empty AIR struct. Its loads and stores
++        // carry the attachment index directly, without using the struct value.
++        if (arg.kind == AirArgKind::Unknown && entry_.stage == AirStage::Compute &&
++            starts_with(arg.type_name, "imageblock<") && contains(arg.type_name, "layout_implicit>")) {
++            av.type_id = tid;
++            return true;
++        }
+         auto alloc_frag_input_base = [&](uint32_t &out_base) -> bool {
+             while (explicit_frag_vars.count(next_frag_var)) ++next_frag_var;
+             if (next_frag_var >= 32u) {
+@@ -2985,6 +2992,27 @@
+                 break;
+             }
+             case AirArgKind::FragmentInput: {
++                if (arg.stage_io_tag == "air.pixel_position_in_tile" ||
++                    arg.stage_io_tag == "air.pixels_per_tile" || arg.stage_io_tag == "air.tile_index") {
++                    if (entry_.stage != AirStage::Fragment || !opts_.bindless)
++                        return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "tile input outside fragment shader");
++                    // Logical Metal tiles are independent of physical Adreno GMEM bin sizes.
++                    auto word = [&](int off, unsigned n) {
++                        return patch_read(x1e_stage::sampleSlot, nir_imm_int(&b_, off), n, 32);
++                    };
++                    nir_def *dims = word(4, 2);
++                    nir_def *p = nir_f2u32(&b_, nir_channels(&b_, nir_load_frag_coord(&b_), 3));
++                    nir_def *value = dims;
++                    if (arg.stage_io_tag == "air.pixel_position_in_tile") {
++                        value = nir_umod(&b_, p, dims);
++                    } else if (arg.stage_io_tag == "air.tile_index") {
++                        nir_def *tile = nir_udiv(&b_, p, dims);
++                        value = nir_iadd(&b_, nir_channel(&b_, tile, 0),
++                                         nir_imul(&b_, nir_channel(&b_, tile, 1), word(12, 1)));
++                    }
++                    av.ssa = cast_sysval_to_type(value, tid);
++                    break;
++                }
+                 if (arg.stage_io_tag == "air.barycentric_coord") {
+                     uint32_t nc = 0, bs = 0;
+                     bool fp = false;
+@@ -6419,11 +6447,90 @@
+         return true;
+     }
+
++    // Kernel tiles run as compute groups on Adreno. The existing stage-region
++    // descriptor carries tile dimensions and the clipped render extent. Do
++    // not derive the tile size from the number of threads in a group.
++    bool lower_tile(const std::string &name, const std::vector<AirVal> &args, AirVal &out) {
++        if (entry_.stage != AirStage::Compute || !opts_.bindless)
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "imageblock requires a kernel tile pipeline");
++        if (name == "air.get_imageblock_width" || name == "air.get_imageblock_height") {
++            out.ssa = nir_u2u16(&b_, stage_words(name == "air.get_imageblock_width" ? 0 : 4, 1));
++            return true;
++        }
++        bool store = starts_with(name, "air.store.");
++        unsigned n = store ? 1 : 0;
++        uint64_t rt, sample, layer;
++        if (args.size() != n + 4 || !args[n].ssa || !eval_const_u64(args[n].ssa, rt) || rt >= 8 ||
++            !args[n+1].ssa || args[n+1].ssa->num_components != 2 ||
++            !args[n+2].ssa || !eval_const_u64(args[n+2].ssa, sample) || sample ||
++            !args[n+3].ssa || !eval_const_u64(args[n+3].ssa, layer) || layer)
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " needs a single-sample attachment");
++        uint32_t nc, bits;
++        bool fp;
++        if (!get_vec_info(store ? args[0].type_id : out.type_id, nc, bits, fp) ||
++            !nc || nc > 4 || (bits != 32 && !(fp && bits == 16)) || (store && !args[0].ssa))
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported imageblock type");
++        // All user arguments have been bound by now. Pick a free texture
++        // descriptor, preserving even the highest legal application index.
++        unsigned slot = 128;
++        bool used[128] = {};
++        for (const auto &b : meta_.bindings) {
++            if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index < 128) used[b.metal_index] = true;
++            if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH && b.metal_index == rt) slot = b.desc_slot - 32;
++        }
++        if (slot == 128) {
++            while (slot && used[slot-1]) --slot;
++            if (!slot) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "no descriptor for tile attachment");
++            --slot;
++            AirArgMeta att{};
++            att.location_index = slot;
++            att.arg_name = "__nm_tile_color";
++            att.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
++            att.tex_dim = 2;
++            record_binding(NM_AIR_BIND_TEXTURE, att, 32 + slot);
++            att.location_index = rt;
++            record_binding(NM_AIR_BIND_FRAMEBUFFER_FETCH, att, 32 + slot);
++            meta_.fb_fetch_mask |= 1u << rt;
++        }
++        auto *group = nir_channels(&b_, nir_load_workgroup_id(&b_), 3);
++        auto *dims = stage_words(0, 2);
++        auto *uv = nir_u2u32(&b_, args[n+1].ssa);
++        auto *p = nir_iadd(&b_, nir_imul(&b_, group, dims), uv);
++        auto *valid = nir_iand(&b_, nir_ball(&b_, nir_ult(&b_, uv, dims)),
++                               nir_ball(&b_, nir_ult(&b_, p, stage_words(12, 2))));
++        auto *coord = nir_pad_vector(&b_, p, 4);
++        auto *h = make_bindless_handle(stage_desc_set(), 32 + slot);
++        auto *zero = nir_imm_int(&b_, 0);
++        if (store) {
++            struct _nir_bindless_image_store_indices idx{};
++            idx.image_dim = GLSL_SAMPLER_DIM_2D;
++            idx.src_type = fp ? nir_type_float32 : nir_type_uint32;
++            auto *color = fp ? nir_f2f32(&b_, args[0].ssa) : args[0].ssa;
++            nir_push_if(&b_, valid);
++            _nir_build_bindless_image_store(&b_, h, coord, zero, resize_vec(color, 4), zero, idx);
++            nir_pop_if(&b_, nullptr);
++        } else {
++            struct _nir_bindless_image_load_indices idx{};
++            idx.image_dim = GLSL_SAMPLER_DIM_2D;
++            idx.dest_type = fp ? nir_type_float32 : nir_type_uint32;
++            coord = nir_bcsel(&b_, valid, coord, nir_imm_ivec4(&b_, -1, -1, -1, -1));
++            auto *v = _nir_build_bindless_image_load(&b_, 4, 32, h, coord, zero, zero, idx);
++            v = resize_vec(v, nc);
++            out.ssa = bits == 16 && opts_.allow_fp16 ? nir_f2f16(&b_, v) : v;
++        }
++        return true;
++    }
++
+     bool lower_intrinsic_call(const std::string &name,
+                               const AirInst &inst,
+                               const std::vector<AirVal> &args,
+                               AirVal &out) {
+         out.type_id = inst.type_id;
++
++        if (starts_with(name, "air.load.implicit_imageblock.") ||
++            starts_with(name, "air.store.implicit_imageblock.") ||
++            name == "air.get_imageblock_width" || name == "air.get_imageblock_height")
++            return lower_tile(name, args, out);
+
+         if (entry_.mesh.object && name == "air.set_threadgroups_per_grid_mesh_properties" &&
+             args.size() == 2 && args[1].ssa && args[1].ssa->num_components == 3 && args[1].ssa->bit_size == 32) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v84-x1e-mesh+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v85-x1e-tile+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -445,6 +445,7 @@
+ constexpr uint32_t kMtlArgThreadgroupMemory    = 1u;
+ constexpr uint32_t kMtlArgTexture              = 2u;
+ constexpr uint32_t kMtlArgSampler              = 3u;
++constexpr uint32_t kMtlArgImageblock           = 17u;
+ constexpr uint32_t kMtlArgVisibleFunctionTable = 24u;
+
+ constexpr uint32_t kMtlAccessReadOnly  = 0u;
+@@ -1361,7 +1362,10 @@
+     args_out.reserve(entry->inputs.size());
+
+     for (const auto &raw_a : entry->inputs) {
+-        if (raw_a.kind != nm::air::AirArgKind::Buffer &&
++        const bool imageblock = raw_a.kind == nm::air::AirArgKind::Unknown &&
++            raw_a.type_name.rfind("imageblock<", 0) == 0 &&
++            raw_a.type_name.find("layout_implicit>") != std::string::npos;
++        if (!imageblock && raw_a.kind != nm::air::AirArgKind::Buffer &&
+             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
+             raw_a.kind != nm::air::AirArgKind::Texture &&
+             raw_a.kind != nm::air::AirArgKind::Sampler &&
+@@ -1403,7 +1407,11 @@
+             }
+         }
+
+-        if (raw_a.kind == nm::air::AirArgKind::Buffer && raw_a.address_space == 3u) {
++        if (imageblock) {
++            ra.type = kMtlArgImageblock;
++            ra.index = 0;
++            ra.access = kMtlAccessReadOnly;
++        } else if (raw_a.kind == nm::air::AirArgKind::Buffer && raw_a.address_space == 3u) {
+             ra.type = kMtlArgThreadgroupMemory;
+             ra.access = raw_a.access ? map_air_access_to_mtl(raw_a.access) : kMtlAccessReadWrite;
+             uint32_t align = raw_a.type_align;
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -216,7 +216,8 @@
+                 arg.has_location_index = true;
+                 ++i;
+             }
+-        } else if (key == "air.barycentric_coord") {
++        } else if (key == "air.barycentric_coord" || key == "air.pixel_position_in_tile" ||
++                   key == "air.pixels_per_tile" || key == "air.tile_index") {
+             arg.kind = AirArgKind::FragmentInput;
+             arg.stage_io_tag = key;
+         } else if (key == "air.fragment_input") {
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -1571,6 +1571,72 @@
+             }
+         }
+         0
++    }
++
++    /// A kernel tile shader observes *all* previous attachment writes. End
++    /// the physical pass, dispatch once outside GMEM replay, then continue
++    /// the same Metal encoder with its persistent graphics state intact.
++    pub fn finish_tile_dispatch(&mut self, mark: usize) -> bool {
++        use native_metal_schema::attachment_flags as af;
++        use PlannedOp::*;
++        let pid = self.active_pass_id;
++        let Some(idx) = self.active_pass_desc.map(|i| i as usize) else { return false };
++        if pid == 0 || mark == 0 || mark >= self.ops.len()
++            || self.pass_visibility.iter().any(|p| p.0 == pid)
++            || self.pass_separate_stencil.iter().any(|p| p.0 == pid)
++        {
++            return false;
++        }
++        let Some(begin) = self.ops[..mark].iter().rposition(|op|
++            matches!(op, BeginPass { pass_id, .. } if *pass_id == pid)) else {
++            return false;
++        };
++        let BeginPass { array_len, unsplittable, .. } = self.ops[begin] else { return false };
++        let added = &self.ops[mark..];
++        let desc = &self.arenas.pass_descs[idx];
++        if array_len > 1 || desc.sample_count > 1
++            || desc.color_attachments.iter().chain(&desc.depth_stencil_attachment)
++                .any(|a| a.resolve_texture.is_some())
++            || !matches!(added.first(), Some(BindComputePipeline { .. }))
++            || !matches!(added.last(), Some(DispatchCompute { .. }))
++            || !added[1..added.len()-1].iter().all(|op| matches!(op,
++                SetComputeBindless { .. } | SetGraphicsConstants { stage: 5, .. }
++                | SetShaderUbo { stage: 5, .. } | BlitCopyBuffer { .. }))
++        {
++            return false;
++        }
++        // No draws, queries, events or resource updates may execute twice.
++        let state: Vec<_> = self.ops[begin+1..mark].iter().copied().filter(|op| matches!(op,
++            BindRenderPipeline { .. } | SetViewportScissor { .. } | SetViewportsScissors { .. }
++            | SetVertexBuffers { .. } | SetDepthStencilState { .. } | SetDepthBias { .. }
++            | SetBlendColor { .. } | SetGraphicsConstants { .. } | SetGraphicsBindless { .. }
++            | SetShaderUbo { .. } | SetFsPrefetch { .. })).collect();
++        let mut next = desc.clone();
++        let first = &mut self.arenas.pass_descs[idx];
++        for a in first.color_attachments.iter_mut().chain(&mut first.depth_stencil_attachment) {
++            if a.texture.id != 0 { a.store_action = StoreAction::Store; }
++        }
++        for a in next.color_attachments.iter_mut().chain(&mut next.depth_stencil_attachment) {
++            if a.texture.id != 0 { a.load_action = LoadAction::Load; }
++        }
++        if first.stencil_flags & af::HAS_STENCIL_ACTIONS != 0 {
++            first.stencil_flags = (first.stencil_flags & !(af::STENCIL_STORE_MASK << af::STENCIL_STORE_SHIFT))
++                | ((StoreAction::Store as u32) << af::STENCIL_STORE_SHIFT);
++            next.stencil_flags = (next.stencil_flags & !(af::STENCIL_LOAD_MASK << af::STENCIL_LOAD_SHIFT))
++                | ((LoadAction::Load as u32) << af::STENCIL_LOAD_SHIFT);
++        }
++        let commands = self.ops.split_off(mark);
++        if self.end_render_pass().is_err() { return false; }
++        self.explicit_barrier(true, true);
++        self.ops.extend(commands);
++        self.explicit_barrier(true, true);
++        let Ok(new_pid) = self.begin_render_pass_with_desc_array_len(next, unsplittable, array_len)
++            else { return false };
++        if let Some(resources) = self.pass_use_resources.get(&pid).cloned() {
++            self.pass_use_resources.insert(new_pid, resources);
++        }
++        self.ops.extend(state);
++        true
+     }
+
+     /// Move the internal pipeline, binding alignment copies, constants and dispatch.
+@@ -8072,6 +8138,36 @@
+     use super::*;
+
+     #[test]
++    fn tile_is_between_draws_and_preserves_state() {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        let tex = NmResourceToken { id: 1, generation: 1, kind: 0, flags: 0 };
++        let mut desc = RenderPassDescriptor::sysmem_single_color(tex, 37, 25, LoadAction::Clear, [0; 4]);
++        desc.color_attachments[0].store_action = StoreAction::DontCare;
++        plan.begin_render_pass_with_desc(desc, false).unwrap();
++        plan.ops.push(PlannedOp::SetBlendColor { rgba: [0.; 4] });
++        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++        let mark = plan.patch_prepass_mark(0, 0);
++        plan.ops.push(PlannedOp::BindComputePipeline { pipeline: 0 });
++        assert!(!plan.finish_tile_dispatch(mark));
++        plan.dispatch_compute_slice([3,2,1], [16,16,1], None, &[], &[]);
++        assert!(plan.finish_tile_dispatch(mark));
++        plan.draw_primitives(PrimitiveType::TriangleList, 3, 3, 1, 0).unwrap();
++        plan.end_render_pass().unwrap();
++        use PlannedOp::*;
++        assert!(matches!(plan.ops.as_slice(), [
++            BeginPass {..}, SetBlendColor {..}, DrawPrimitives {vertex_start: 0,..}, EndPass {..},
++            ExplicitBarrier {..}, BindComputePipeline {..}, DispatchCompute {..}, ExplicitBarrier {..},
++            BeginPass {..}, SetBlendColor {..}, DrawPrimitives {vertex_start: 3,..}, EndPass {..}
++        ]));
++        let a = plan.arenas.pass_descs[0].color_attachments[0];
++        let b = plan.arenas.pass_descs[1].color_attachments[0];
++        assert_eq!(a.store_action, StoreAction::Store);
++        assert_eq!(a.load_action, LoadAction::Clear);
++        assert_eq!(b.load_action, LoadAction::Load);
++        assert_eq!(b.store_action, StoreAction::DontCare);
++    }
++
++    #[test]
+     fn patch_prepass_preserves_draw_order_and_pass() {
+         let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+         assert_eq!(plan.patch_prepass_mark(3, 4), 0);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -6271,5 +6271,19 @@
+         };
+         unsafe { *mark = p.patch_prepass_mark(factors, args) };
+         NM_V2_OK
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_finish_tile(batch: *mut NmV2CommandBatch, mark: usize) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        if p.finish_tile_dispatch(mark) { NM_V2_OK } else { NM_V2_ERR_INVALID_ARG }
+     })
+ }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -946,6 +946,7 @@
+
+ int32_t nm_v2_batch_patch_mark(NmV2CommandBatch *batch, uint64_t factors, uint64_t args, size_t *mark);
+ int32_t nm_v2_batch_finish_patch(NmV2CommandBatch *batch, size_t mark);
++int32_t nm_v2_batch_finish_tile(NmV2CommandBatch *batch, size_t mark);
+
+ int32_t nm_v2_batch_commit_compute_bundle(
+     NmV2CommandBatch *batch,

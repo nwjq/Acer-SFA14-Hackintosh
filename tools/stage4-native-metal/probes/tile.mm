@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: MIT
+// Verify tile dispatch ordering, partial tiles and two independent render targets.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+static NSString *source = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Data { half4 a [[color(0)]]; float4 b [[color(1)]]; };
+vertex float4 v(uint i [[vertex_id]]) {return float4(i==1?3:-1,i==2?3:-1,0,1);}
+fragment Data paint(constant uint &value [[buffer(0)]]) {
+ return {half4(float(value)/255.f,0,0,1),float4(0,0,1,1)};
+}
+fragment Data post(half4 c [[color(0)]], float4 d [[color(1)]],
+                      ushort2 p [[pixel_position_in_tile]], constant uint &k [[buffer(1)]]) {
+    return {c+half4(float(k)/255.f,float(p.x)/255.f,31.f/255.f,0),float4(1-d.xyz,1)};
+}
+kernel void tint(imageblock<Data,imageblock_layout_implicit> pixels,
+ ushort2 lid [[thread_position_in_threadgroup]],uint2 gid [[threadgroup_position_in_grid]],
+ device uint4* values [[buffer(0)]], constant uint &value [[buffer(1)]],
+ texture2d<uint, access::read> blue [[texture(127)]]) {
+ ushort2 step=ushort2(16);
+ if (value > 255) step = ushort2(8);
+ for(ushort y=lid.y;y<16;y+=step.y) for(ushort x=lid.x;x<16;x+=step.x){
+    ushort2 xy=ushort2(x,y);
+    Data v=pixels.read(xy);
+    v.a.xy+=half2(float(value&255)/255.f, float(x)/255.f);
+    v.a.z+=half(float(blue.read(uint2(0)).r)/255.f);
+    v.b.xyz=1-v.b.xyz;
+    pixels.write(v,xy);
+ }
+ if(all(lid==0))values[gid.x+3*gid.y]=uint4(pixels.get_width(), pixels.get_height(),gid);
+}
+
+struct Small {
+ float a [[color(0)]];
+ uint b [[color(1)]];
+ half2 c [[color(2)]];
+ int4 d [[color(3)]];
+};
+kernel void fill(imageblock<Small,imageblock_layout_implicit> pixels,ushort2 lid [[thread_position_in_threadgroup]]){
+ Small v=pixels.read(lid);
+ v.a+=0.5;
+ v.b+=5;
+ v.c+=half2(0.25,0.75);
+ v.d-=int4(1,3,5,7);
+ pixels.write(v,lid);
+}
+fragment uint4 coords(uint2 a [[pixel_position_in_tile]],uint2 b [[pixels_per_tile]],uint index [[tile_index]]){
+    return uint4(a,b.x|(b.y<<16),index);
+}
+)";
+static bool test(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, int mode, bool fragment = false) {
+    constexpr int W = 37, H = 25;
+    auto p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.tileWidth = 16;
+    p.tileHeight = 16;
+    auto r = [MTLRenderPipelineDescriptor new];
+    r.vertexFunction = [lib newFunctionWithName:@"v"];
+    r.fragmentFunction = [lib newFunctionWithName:@"paint"];
+    auto t = [MTLTileRenderPipelineDescriptor new];
+    t.tileFunction = [lib newFunctionWithName:(fragment ? @"post" : @"tint")];
+    t.rasterSampleCount = 1;
+    t.threadgroupSizeMatchesTileSize = mode < 4;
+    for (int i = 0; i < 2; ++i) {
+        auto fmt = i ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+        r.colorAttachments[i].pixelFormat = fmt;
+        t.colorAttachments[i].pixelFormat = fmt;
+        auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModeShared;
+        auto a = p.colorAttachments[i];
+        a.texture = [d newTextureWithDescriptor:td];
+        a.loadAction = MTLLoadActionClear;
+        a.storeAction = MTLStoreActionStore;
+        a.clearColor = MTLClearColorMake(0, 0, 0, 1);
+    }
+    NSError *err = nil;
+    auto draw = [d newRenderPipelineStateWithDescriptor:r error:&err];
+    __block id<MTLRenderPipelineState> tile = nil;
+    if (mode == 3) {
+        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+        __block MTLRenderPipelineReflection *bindings = nil;
+        [d newRenderPipelineStateWithTileDescriptor:t
+                                            options:MTLPipelineOptionBindingInfo
+                                  completionHandler:^(id<MTLRenderPipelineState> state,
+                                                      MTLRenderPipelineReflection *info, NSError *error) {
+                                      if (error)
+                                          NSLog(@"asynchronous tile pipeline %@", error);
+                                      tile = state;
+                                      bindings = info;
+                                      dispatch_semaphore_signal(ready);
+                                  }];
+        if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)))
+            return false;
+        unsigned mask = 0;
+        for (id<MTLBinding> b in bindings.tileBindings) {
+            if (b.type == MTLBindingTypeBuffer && b.index < 2)
+                mask |= 1u << b.index;
+            if (b.type == MTLBindingTypeTexture && b.index == 127)
+                mask |= 4;
+            if (b.type == MTLBindingTypeImageblock && b.index == 0 && b.isUsed &&
+                [b.name isEqualToString:@"pixels"])
+                mask |= 8;
+            if (b.type == MTLBindingTypeTexture && b.index != 127)
+                return false;
+        }
+        if (bindings.tileBindings.count != (fragment ? 1 : 4) || mask != (fragment ? 2u : 15u))
+            return false;
+    } else {
+        tile = [d newRenderPipelineStateWithTileDescriptor:t
+                                                   options:MTLPipelineOptionNone
+                                                reflection:nil
+                                                     error:&err];
+    }
+    if (!draw || !tile || tile.threadgroupSizeMatchesTileSize != (mode < 4) ||
+        tile.maxTotalThreadsPerThreadgroup < (mode < 4 ? 256 : 64)) {
+        NSLog(@"pipeline %@", err);
+        return false;
+    }
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                 width:1
+                                                                height:1
+                                                             mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    auto blue = [d newTextureWithDescriptor:td];
+    const uint32_t channel = 31;
+    [blue replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&channel bytesPerRow:4];
+    auto out = [d newBufferWithLength:6 * 16 options:MTLResourceStorageModeShared];
+    memset(out.contents, 0xff, out.length);
+    auto cb = [q commandBuffer];
+    auto e = [cb renderCommandEncoderWithDescriptor:p];
+    unsigned value = 81;
+    if (mode) {
+        [e setRenderPipelineState:draw];
+        [e setFragmentBytes:&value length:4 atIndex:0];
+        [e setScissorRect:MTLScissorRect{3, 1, 25, 12}];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    if (mode == 2) {
+        // The backend can batch this indexed draw until its next state change.
+        // It must not execute after the first tile dispatch.
+        uint16_t indices[3] = {0, 1, 2};
+        auto ib = [d newBufferWithBytes:indices length:sizeof(indices) options:0];
+        [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                      indexCount:3
+                       indexType:MTLIndexTypeUInt16
+                     indexBuffer:ib
+               indexBufferOffset:0];
+    }
+    [e setRenderPipelineState:tile];
+    if (!fragment) {
+        [e setTileTexture:blue atIndex:127];
+        [e setTileBuffer:out offset:0 atIndex:0];
+    }
+    for (int i = 0; i < (mode == 2 ? 2 : 1); i++) {
+        unsigned add = i ? 13 : 41;
+        if (mode == 4)
+            add += 256;
+        [e setTileBytes:&add length:4 atIndex:1];
+        [e dispatchThreadsPerTile:MTLSizeMake(mode == 4 ? 8 : 16, mode == 4 ? 8 : 16, 1)];
+    }
+    if (mode == 3) {
+        [e setRenderPipelineState:draw];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    unsigned tw = e.tileWidth, th = e.tileHeight;
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"command %@", cb.error);
+        return false;
+    }
+    int bad = 0;
+    auto stats = (uint32_t *)out.contents;
+    for (int i = 0; !fragment && i < 6; i++) {
+        auto s = stats + 4 * i;
+        if (s[0] != 16 || s[1] != 16 || s[2] != i % 3 || s[3] != i / 3) {
+            if (!bad++)
+                printf("group %d got %u %u %u %u\n", i, s[0], s[1], s[2], s[3]);
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        uint8_t bytes[H][W][4];
+        [p.colorAttachments[i].texture getBytes:bytes
+                                    bytesPerRow:W * 4
+                                     fromRegion:MTLRegionMake2D(0, 0, W, H)
+                                    mipmapLevel:0];
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                bool painted = mode && x >= 3 && x < 28 && y >= 1 && y < 13;
+                int n = mode == 2 ? 2 : mode == 3 && painted ? 0 : 1;
+                int want[4] = {painted * 81 + (n == 2 ? 54 : n * 41), n * (x % 16), n * 31, 255};
+                if (i) {
+                    want[0] = painted ? 255 : 0;
+                    want[1] = want[2] = 0;
+                    if (n == 1)
+                        for (int j = 0; j < 3; j++)
+                            want[j] = 255 - want[j];
+                }
+                for (int j = 0; j < 4; j++)
+                    if (abs(int(bytes[y][x][j]) - want[j]) > 1) {
+                        if (bad++ < 3)
+                            printf("target %d (%d,%d) ch%d %d expected %d\n", i, x, y, j, bytes[y][x][j], want[j]);
+                    }
+            }
+    }
+    printf("tile %s mode=%d dim=%ux%u mismatches=%d\n", fragment ? "fragment" : "kernel", mode, tw, th, bad);
+    return !bad && tw == 16 && th == 16;
+}
+static bool smallFormats(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q) {
+    constexpr int W = 17, H = 31;
+    auto p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.tileWidth = 16;
+    p.tileHeight = 16;
+    auto t = [MTLTileRenderPipelineDescriptor new];
+    t.tileFunction = [lib newFunctionWithName:@"fill"];
+    t.rasterSampleCount = 1;
+    t.threadgroupSizeMatchesTileSize = YES;
+    MTLPixelFormat fmts[] = {MTLPixelFormatR32Float, MTLPixelFormatR32Uint, MTLPixelFormatRG16Float,
+                             MTLPixelFormatRGBA8Sint};
+    for (int i = 0; i < 4; ++i) {
+        auto fmt = fmts[i];
+        t.colorAttachments[i].pixelFormat = fmt;
+        auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModeShared;
+        auto a = p.colorAttachments[i];
+        a.texture = [d newTextureWithDescriptor:td];
+        a.loadAction = MTLLoadActionClear;
+        a.storeAction = MTLStoreActionStore;
+        a.clearColor = MTLClearColorMake(0, 0, 0, 0);
+    }
+    NSError *err = nil;
+    auto tile = [d newRenderPipelineStateWithTileDescriptor:t
+                                                    options:MTLPipelineOptionNone
+                                                 reflection:nil
+                                                      error:&err];
+    if (!tile) {
+        NSLog(@"pipeline %@", err);
+        return false;
+    }
+    auto cb = [q commandBuffer];
+    auto e = [cb renderCommandEncoderWithDescriptor:p];
+    [e setRenderPipelineState:tile];
+    [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"command %@", cb.error);
+        return false;
+    }
+    int bad = 0;
+    // IEEE float 0.5, unsigned 5, binary16 pair (0.25,0.75), int8 (-1,-3,-5,-7).
+    uint32_t expected[] = {0x3f000000, 5, 0x3a003400, 0xf9fbfdff};
+    for (int i = 0; i < 4; i++) {
+        uint32_t bytes[H][W];
+        [p.colorAttachments[i].texture getBytes:bytes
+                                    bytesPerRow:W * 4
+                                     fromRegion:MTLRegionMake2D(0, 0, W, H)
+                                    mipmapLevel:0];
+        int hits = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                if (bytes[y][x] != expected[i]) {
+                    if (!hits++)
+                        printf("target %d (%d,%d) %08x expected %08x\n", i, x, y, bytes[y][x], expected[i]);
+                }
+        bad += hits;
+    }
+    printf("tile mixed channels mismatches=%d\n", bad);
+    return !bad;
+}
+static bool addresses(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, int tw, int th) {
+    constexpr int W = 73, H = 53;
+    auto p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.tileWidth = tw;
+    p.tileHeight = th;
+    auto r = [MTLRenderPipelineDescriptor new];
+    r.vertexFunction = [lib newFunctionWithName:@"v"];
+    r.fragmentFunction = [lib newFunctionWithName:@"coords"];
+    auto fmt = MTLPixelFormatRGBA32Uint;
+    r.colorAttachments[0].pixelFormat = fmt;
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    auto a = p.colorAttachments[0];
+    a.texture = [d newTextureWithDescriptor:td];
+    a.loadAction = MTLLoadActionDontCare;
+    a.storeAction = MTLStoreActionStore;
+    NSError *err = nil;
+    auto draw = [d newRenderPipelineStateWithDescriptor:r error:&err];
+    if (!draw) {
+        NSLog(@"pipeline %@", err);
+        return false;
+    }
+    auto cb = [q commandBuffer];
+    auto e = [cb renderCommandEncoderWithDescriptor:p];
+    [e setRenderPipelineState:draw];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    unsigned width = e.tileWidth, height = e.tileHeight;
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"command %@", cb.error);
+        return false;
+    }
+    uint32_t bytes[H][W][4];
+    [a.texture getBytes:bytes bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    printf("actual %u %u\n", width, height);
+    if (!width || !height || (tw && width != tw) || (th && height != th))
+        return false;
+    int bad = 0;
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 0; x < W; x++) {
+            auto v = bytes[y][x];
+            if (v[0] != x % width || v[1] != y % height || v[2] != (width | (height << 16)) ||
+                v[3] != x / width + (y / height) * ((W + width - 1) / width))
+                bad++;
+        }
+    printf("tile coordinates mismatches=%d\n", bad);
+    return !bad;
+}
+int main() {
+    @autoreleasepool {
+        auto d = MTLCreateSystemDefaultDevice();
+        auto q = [d newCommandQueue];
+        NSError *err = nil;
+        auto lib = [d newLibraryWithSource:source options:nil error:&err];
+        if (!lib) {
+            NSLog(@"%@", err);
+            return 1;
+        }
+        int ok = 0;
+        for (int i = 0; i < 5; i++)
+            @autoreleasepool {
+                ok += test(d, lib, q, i);
+            }
+        for (int i = 0; i < 4; i++)
+            @autoreleasepool {
+                ok += test(d, lib, q, i, true);
+            }
+        ok += smallFormats(d, lib, q);
+        ok += addresses(d, lib, q, 16, 16);
+        ok += addresses(d, lib, q, 0, 0);
+        printf("tile %s %d/12\n", d.name.UTF8String, ok);
+        printf("%d cases, %d failures\n", 12, 12 - ok);
+        return ok == 12 ? 0 : 1;
+    }
+}
