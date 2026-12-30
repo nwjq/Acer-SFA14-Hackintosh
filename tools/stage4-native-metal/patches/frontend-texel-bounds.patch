@@ -1,0 +1,11 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -34697,6 +34697,7 @@
+ - (BOOL)supportsIndirectWritableTextures { return nm_v2_use_argument_handles(); }
+ - (BOOL)supportsNativeHardwareFP16 { return YES; }
+ - (BOOL)supportsSIMDGroup { return YES; }
++- (BOOL)supportsTextureOutOfBoundsReads { return YES; }
+ - (BOOL)supportsShaderMinLODClamp { return YES; }
+ - (BOOL)supportsTextureCubeArray { return YES; }
+ - (BOOL)supportsReadWriteTextureCubeArguments { return YES; }

@@ -1,0 +1,158 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1548,6 +1548,29 @@
+         return nir_bcsel(&b_, valid, base, nir_imm_int(&b_, 0));
+     }
+
++    nir_def *cube_layer(nir_def *face, nir_def *slice) {
++        // Keep invalid faces outside the descriptor even when the next
++        // cube exists. Saturate before multiplication to prevent wraparound.
++        nir_def *layer = face;
++        if (slice) {
++            auto *index = nir_umin(&b_, slice, nir_imm_int(&b_, 0xffff));
++            layer = nir_iadd(&b_, face, nir_imul_imm(&b_, index, 6));
++        }
++        return nir_bcsel(&b_, nir_ult_imm(&b_, face, 6), layer, nir_imm_int(&b_, -1));
++    }
++
++    nir_def *texture_count(const PointerRef &p, glsl_sampler_dim dim, bool array, nir_texop query) {
++        auto *tex = nir_tex_instr_create(b_.shader, 1);
++        tex->op = query;
++        tex->sampler_dim = dim;
++        tex->is_array = array;
++        tex->dest_type = nir_type_uint32;
++        tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(p));
++        nir_def_init(&tex->instr, &tex->def, 1, 32);
++        nir_builder_instr_insert(&b_, &tex->instr);
++        return &tex->def;
++    }
++
+     // Slot zero of the direct mip table and slot one of a cube's heap
+     // range describe all faces as a flat 2D array, with the full mip chain.
+     nir_def *image_level_handle(const PointerRef &p, nir_def *lod, bool cube, bool store) {
+@@ -5400,7 +5423,9 @@
+         bool handled_sel = false;
+         if (!dispatch_selected_arg(0u, handled_sel)) return false;
+         if (handled_sel) return true;
+-        const bool uses_sampler_arg = starts_with(name, "air.sample_texture_") ||
++        const bool query_lod = starts_with(name, "air.calculate_clamped_lod_") ||
++                               starts_with(name, "air.calculate_unclamped_lod_");
++        const bool uses_sampler_arg = query_lod || starts_with(name, "air.sample_texture_") ||
+                                       starts_with(name, "air.sample_depth_") ||
+                                       starts_with(name, "air.sample_compare_") ||
+                                       starts_with(name, "air.gather_");
+@@ -5418,6 +5443,38 @@
+         const enum glsl_sampler_dim dim = tex_dim_to_glsl(eff_tex_dim);
+         const bool is_depth = tex_ptr.tex_depth || contains(name, "depth_");
+         const uint32_t ccomps = tex_coord_comps(eff_tex_dim, is_array);
++
++        if (query_lod) {
++            if (entry_.stage != AirStage::Fragment || args.size() < 3 || !args[1].is_ptr)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid LOD query");
++            // Depth AIR may insert a flag before the coordinates. LOD depends
++            // only on spatial derivatives, never on an array index.
++            size_t ai = 2;
++            if (args[ai].ssa && args[ai].ssa->num_components == 1 && !is_fp_type(args[ai].type_id)) ++ai;
++            const auto n = tex_coord_comps(eff_tex_dim, false);
++            if (ai >= args.size() || !args[ai].ssa || args[ai].ssa->num_components != n)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid coordinates");
++            auto *coord = args[ai].ssa;
++            if (coord->bit_size == 16) coord = nir_f2f32(&b_, coord);
++            auto *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 3 : 1);
++            tex->op = nir_texop_lod;
++            tex->sampler_dim = dim;
++            tex->coord_components = n;
++            tex->dest_type = nir_type_float32;
++            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
++            if (opts_.bindless) {
++                tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(tex_ptr));
++                tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(args[1].ptr));
++            } else {
++                tex->texture_index = tex_ptr.metal_index;
++                tex->sampler_index = args[1].ptr.metal_index;
++            }
++            nir_def_init(&tex->instr, &tex->def, 2, 32);
++            nir_builder_instr_insert(&b_, &tex->instr);
++            out.type_id = inst.type_id;
++            out.ssa = nir_channel(&b_, &tex->def, starts_with(name, "air.calculate_clamped_lod_") ? 0 : 1);
++            return true;
++        }
+
+         // Determine destination type from inst.type_id (note sample/read return { <4 x T>, i8 } or <4 x T>)
+         uint32_t color_tid = inst.type_id;
+@@ -5457,7 +5514,7 @@
+                 nir_def *cy = as_u32(coord->num_components > 1 ? nir_channel(&b_, coord, 1) : nir_imm_int(&b_, 0));
+                 nir_def *face = as_u32(args[2].ssa);
+                 nir_def *slice = as_u32(args[3].ssa);
+-                nir_def *layer = nir_iadd(&b_, face, nir_imul_imm(&b_, slice, 6));
++                nir_def *layer = cube_layer(face, slice);
+                 nir_def *lanes[4] = {cx, cy, layer, nir_imm_int(&b_, 0)};
+                 coord = nir_vec(&b_, lanes, 4);
+                 color_arg_idx = 4u;
+@@ -5521,6 +5578,14 @@
+                 uint64_t level = 0;
+                 const bool direct = tex_ptr.kind == PtrKind::Texture && tex_ptr.desc_slot == 32u + tex_ptr.metal_index;
+                 const bool constant = eval_const_u64(lod, level);
++                // Clamping a descriptor index only protects the table. Suppress
++                // the actual store for absent levels, including levels beyond
++                // a view's exposed range. Adreno ignores out-of-bounds coords.
++                if (!constant || level) {
++                    auto *count = texture_count(tex_ptr, dim, is_array, nir_texop_query_levels);
++                    auto *valid = nir_ult(&b_, as_u32(lod), count);
++                    coord = nir_bcsel(&b_, valid, coord, nir_imm_ivec4(&b_, -1, -1, -1, -1));
++                }
+                 if (is_cube_write || tex_ptr.kind == PtrKind::GlobalAddr || (direct && (!constant || level))) {
+                     h = image_level_handle(tex_ptr, lod, is_cube_write, true);
+                     if (!h) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid mip store layout");
+@@ -5808,7 +5873,7 @@
+             }
+             if (cube) {
+                 if (is_array && !arr_idx) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "missing cube index");
+-                arr_idx = arr_idx ? nir_iadd(&b_, face, nir_imul_imm(&b_, arr_idx, 6)) : face;
++                arr_idx = cube_layer(face, arr_idx);
+             }
+             if (arr_idx) {
+                 nir_def *lanes[4];
+@@ -5827,8 +5892,18 @@
+                 if (!h) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid cube read layout");
+                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, h));
+             }
++            const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
++            uint64_t sample = 0;
++            if (opts_.bindless && is_ms && !(eval_const_u64(extra, sample) && sample == 0)) {
++                // ISAMM masks the sample index. Use an invalid coordinate for
++                // missing samples so TPL1 still supplies the format's default alpha.
++                auto *count = lower_ms_to_1x ? nir_imm_int(&b_, 1)
++                    : texture_count(rtex_ptr, dim, is_array, nir_texop_texture_samples);
++                auto *valid = nir_ult(&b_, extra, count);
++                coord = nir_bcsel(&b_, valid, coord, resize_vec(nir_imm_int(&b_, -1), coords));
++                extra = nir_bcsel(&b_, valid, extra, nir_imm_int(&b_, 0));
++            }
+             srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, coords)));
+-            const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
+             if (lower_ms_to_1x) {
+                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0)));
+             } else if (is_ms) {
+@@ -6719,7 +6794,8 @@
+             _nir_build_barrier(&b_, idx);
+             return true;
+         }
+-        if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
++        if (starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_") ||
++            starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
+             starts_with(name, "air.sample_compare_") ||
+             starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_") ||
+             starts_with(name, "air.write_texture_") ||
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v80-x1e-sampler-limits+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v82-x1e-query-lod+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {

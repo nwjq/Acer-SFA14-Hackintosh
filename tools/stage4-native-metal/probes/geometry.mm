@@ -406,6 +406,8 @@ static void features() {
                      "supportsBfloat16Buffers",
                      "supportsSIMDGroupMatrix",
                      "supportsTextureCubeArray",
+                     "supportsQueryTextureLOD",
+                     "supportsTextureOutOfBoundsReads",
                      "supportsShaderMinLODClamp",
                      "supportsReadWriteTextureCubeArguments",
                      "supportsNonZeroTextureWriteLOD",

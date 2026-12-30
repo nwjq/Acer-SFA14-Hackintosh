@@ -16,12 +16,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input strides tessellation icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes bf16_buffers simd_matrix mps_matrix visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores cubes mip_writes_threadgroup
+probes=(geometry stage_input strides tessellation icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes bf16_buffers simd_matrix mps_matrix visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores cubes bounds mip_writes_threadgroup
         argument_buffers mutable_arguments large_arguments shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
-    probes+=(astc_textures srgb packed video420 bc3d edges lod avatars)
-    references+=(astc.bin hdr.bin etc.bin video420.bin edges.bin lod.bin avatars.bin)
+    probes+=(astc_textures srgb packed video420 bc3d edges lod query gather avatars)
+    references+=(astc.bin hdr.bin etc.bin video420.bin edges.bin lod.bin query.bin gather.bin avatars.bin)
 fi
 for probe in "${probes[@]}"; do
     flags=(-framework Foundation -framework Metal -framework IOSurface)
@@ -48,7 +48,7 @@ run() {
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
-        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers(Tier2)?|Indirect(Writable)?Textures|Bfloat16Buffers|SIMDGroupMatrix|TextureCubeArray|ShaderMinLODClamp|ReadWriteTextureCubeArguments|NonZeroTextureWriteLOD|WritableArrayOfTextures|RenderTextureWrites|DynamicControlPointCount|ProgrammableSamplePositions|ASTCHDRTextureCompression|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|GFXIndirectCommandBuffers|CMPIndirectCommandBuffers|RasterOrderGroups|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
+        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers(Tier2)?|Indirect(Writable)?Textures|Bfloat16Buffers|SIMDGroupMatrix|TextureCubeArray|TextureOutOfBoundsReads|QueryTextureLOD|ShaderMinLODClamp|ReadWriteTextureCubeArguments|NonZeroTextureWriteLOD|WritableArrayOfTextures|RenderTextureWrites|DynamicControlPointCount|ProgrammableSamplePositions|ASTCHDRTextureCompression|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|GFXIndirectCommandBuffers|CMPIndirectCommandBuffers|RasterOrderGroups|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
         count=$(grep -c '^PASS ' geometry.log || true)
         printf 'geometry passes = %s\n' "$count"
     else
@@ -99,7 +99,7 @@ else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
                       supportsShaderBarycentricCoordinates supportsPullModelInterpolation supportsDepthBoundsTesting supportsArgumentBuffers \
                       supportsArgumentBuffersTier2 supportsIndirectTextures supportsIndirectWritableTextures supportsBfloat16Buffers supportsSIMDGroupMatrix \
-                      supportsTextureCubeArray supportsShaderMinLODClamp supportsReadWriteTextureCubeArguments supportsNonZeroTextureWriteLOD \
+                      supportsTextureCubeArray supportsTextureOutOfBoundsReads supportsQueryTextureLOD supportsShaderMinLODClamp supportsReadWriteTextureCubeArguments supportsNonZeroTextureWriteLOD \
                       supportsWritableArrayOfTextures supportsRenderTextureWrites supportsDynamicControlPointCount \
                       supportsProgrammableSamplePositions supportsASTCHDRTextureCompression \
                       supportsFunctionPointers supportsFunctionPointersFromRender supportsDynamicLibraries supportsRenderDynamicLibraries supportsBinaryArchives supportsGFXIndirectCommandBuffers supportsCMPIndirectCommandBuffers supportsRasterOrderGroups \
@@ -165,6 +165,7 @@ if [ "$1" = check ]; then
 fi
 run mip_stores 100
 run cubes 96
+run bounds 332
 run mip_writes_threadgroup 10
 run argument_buffers "$argument_count"
 run mutable_arguments 48
@@ -189,6 +190,11 @@ if [ -x ./astc_textures ]; then
     run bc3d 192
     run edges 140 "$1" edges.bin
     run lod 159 "$1" lod.bin
+    run query 216 "$1" query.bin
+    run gather 64 "$1" gather.bin
+    if [ "$1" = check ]; then
+        grep '^Cube corners 10944 components checked by CPU' gather.log
+    fi
     run avatars 28 "$1" avatars.bin
     if [ "$1" = check ]; then
         grep '^PASS _neutral ' avatars.log
