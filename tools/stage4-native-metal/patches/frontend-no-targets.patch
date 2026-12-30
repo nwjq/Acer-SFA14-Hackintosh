@@ -1,0 +1,36 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -24981,10 +24981,21 @@
+                            ((NM_STORE_ACTION_DONT_CARE & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
+     }
+
+-    if ((activeColorCount == 0 && rp.has_depth_stencil == 0) || derivedWidth == 0 || derivedHeight == 0) {
++    if (activeColorCount == 0 && !rp.has_depth_stencil) {
++        // Metal supplies the raster dimensions and sample count explicitly for
++        // buffer-only rendering. There are no tiles to load or store.
++        const NSUInteger n = desc.defaultRasterSampleCount;
++        if ((n != 1 && n != 2 && n != 4) || desc.renderTargetWidth > 16384 || desc.renderTargetHeight > 16384) {
++            NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid attachmentless raster dimensions or sample count"); }
++            return nil;
++        }
++        passSampleCount = (uint32_t)nm_v2_effective_sample_count(n);
++        rp.render_mode = NM_RENDER_MODE_SYSMEM;
++    }
++    if (derivedWidth == 0 || derivedHeight == 0) {
+         NMV2_LOCK(self) {
+             _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+-                                   @"render pass requires at least one color or depth attachment with non-zero size");
++                                   @"render pass requires nonzero width and height from attachments or the pass descriptor");
+         }
+         return nil;
+     }
+@@ -34060,7 +34071,7 @@
+ - (BOOL)supportsPipelineLibraries { return NO; }
+ - (BOOL)supportsLargeFramebufferConfigs { return YES; }
+ - (BOOL)isLargeMRTSupported { return YES; }
+-- (BOOL)supportsRenderPassWithoutRenderTarget { return NO; }
++- (BOOL)supportsRenderPassWithoutRenderTarget { return YES; }
+ - (BOOL)supportsLayeredRendering { return YES; }
+ - (BOOL)supportsFragmentOnlyEncoders { return NO; }
+ - (BOOL)supportsDepthBoundsTesting { return YES; }

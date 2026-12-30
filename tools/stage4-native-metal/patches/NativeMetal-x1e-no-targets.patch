@@ -1,0 +1,14 @@
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -4035,7 +4035,9 @@
+                 clear_value: a.clear_value,
+             };
+         }
+-        if active_colors == 0 && d.has_depth_stencil == 0 {
++        if active_colors == 0 && d.has_depth_stencil == 0 &&
++            (d.color_count != 0 || render_mode != RenderMode::Sysmem || resolve_mask != 0)
++        {
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let depth_stencil_attachment = if d.has_depth_stencil != 0 {

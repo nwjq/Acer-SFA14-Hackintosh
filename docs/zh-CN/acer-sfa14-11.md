@@ -12,6 +12,12 @@
 
 下文按日期和[验收编号](../../MILESTONES.md#逐项验收)保留实测依据。相同项目先看最近的记录。
 
+### 12 月 31 日，允许不绑定颜色和深度纹理的渲染
+
+宏碁已安装 `46e20b0e88c31ccbbcee6650877ef30935f0aecd4602afc9a8debf81731f894a`。应用只需要顶点或片元计算结果时，可以直接写入缓冲区。尺寸和采样数取自渲染描述符，走系统内存路径，不分配占位纹理。必须提供非零宽高。仍限 1×、2×、4×。
+
+`no_targets.mm` 在两台机器各通过 28 项，核对顶点变换、片元结果、直接和间接绘制、裁剪、三层的逐样本写入以及可见采样点计数。未命中的缓冲区位置必须保持初值。完整回归宏碁 1,642/1,642，M1 Pro 1,524/1,524。回退用 `sudo bash /var/root/install-metal-buf31 rollback`。
+
 ### 12 月 31 日，把可编程采样位置送到光栅器、深度单元和着色器
 
 宏碁已安装 `9b529c124dd97825a9d2db5f097f8dd149fb8da8c90a444ffd8bac4aed73bfcb`。原先只支持默认位置。现在读取渲染描述符中 2×、4× 的自定义坐标，在同一套 1/16 像素网格上设置 GRAS、RB 和 TPL1。着色器调用 `get_sample_position` 和 `interpolate_at_sample` 时使用同一份坐标，允许在一个命令缓冲里复用管线并更换位置。自定义模式走系统内存绘制，关闭这一遍的低分辨率深度优化。缓存键更新到 v65。接口依据见 [Metal 采样位置](https://developer.apple.com/documentation/metal/positioning-samples-programmatically)，硬件设置参考本项目固定版本 Mesa 的 `tu6_emit_sample_locations`。
