@@ -32,6 +32,8 @@
 #                        + patches/frontend-compositor-pacing.patch: tells Core Animation alone that the GPU is of family Apple3, or the
 #                          compositor waits for the GPU at every 128th change of render target. yzddmr6/onepluspad-2pro-macos
 #                          (BSD-2-Clause-Patent) reports that family to every process
+#                        + NativeMetal-x1e-patch-draw and -stage-input, with matching frontend patches:
+#                          patch grids, depth bounds and compute stage inputs (including indirect regions)
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -103,11 +105,20 @@ if ! cat "${fixes[@]}" | git -C src apply --check -R --whitespace=nowarn 2>/dev/
   cat "${fixes[@]}" | git -C src apply --whitespace=nowarn
 fi
 
-# Preserve the previous fixes as a complete series on an incremental rebuild.
-draw_patch="$WORK/patches/NativeMetal-x1e-patch-draw.patch"
-if ! git -C src apply --check -R --whitespace=nowarn "$draw_patch" 2>/dev/null; then
-  git -C src apply --whitespace=nowarn "$draw_patch"
-fi
+# Later geometry changes touch earlier hunks. Find the last fully applied
+# layer before advancing a previous build, and let git check each new patch.
+geometry=(patch-draw stage-input)
+applied=0
+for ((i=${#geometry[@]}; i > 0; i--)); do
+  patch="$WORK/patches/NativeMetal-x1e-${geometry[i-1]}.patch"
+  if git -C src apply --check -R --whitespace=nowarn "$patch" 2>/dev/null; then
+    applied=$i
+    break
+  fi
+done
+for ((i=applied; i < ${#geometry[@]}; i++)); do
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-${geometry[i]}.patch"
+done
 
 if [ ! -d mesa ]; then
   git clone -q --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git mesa

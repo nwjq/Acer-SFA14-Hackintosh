@@ -1,0 +1,211 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10380,7 +10380,9 @@
+     BOOL _ended;
+     MTLDispatchType _dispatchType;
+     NMV2ComputePipelineState *_pipeline;
+-    BOOL _unsupportedStageOrigin;
++    MTLStageInRegionIndirectArguments _stageRegion;
++    NMV2Buffer *_stageIndirect;
++    uint64_t _stageIndirectOffset;
+     __unsafe_unretained NMV2ComputePipelineState *_lastEmittedComputePso;
+     __unsafe_unretained NMV2ComputePipelineState *_lastCsBindlessPso;
+     uint64_t _threadgroupMemLengths[kNMV2MaxComputeBufferSlots];
+@@ -27675,11 +27677,30 @@
+     }
+ }
+ - (void)setStageInRegion:(MTLRegion)region {
+-    _unsupportedStageOrigin = region.origin.x || region.origin.y || region.origin.z;
++    if ((region.origin.x | region.origin.y | region.origin.z |
++         region.size.width | region.size.height | region.size.depth) > UINT32_MAX) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"stage input region exceeds 32-bit grid");
++        }
++        return;
++    }
++    _stageRegion = {{(uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z},
++                    {(uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)region.size.depth}};
++    _stageIndirect = nil;
++    _csBindlessDirty = YES;
+ }
+ - (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
+-    (void)indirectBuffer; (void)offset;
+-    _unsupportedStageOrigin = YES;
++    NMV2Buffer *b = nm_v2_as_buffer(indirectBuffer);
++    if (!b || !b->_res.token_id || (offset & 3u) || offset > b->_length ||
++        sizeof(_stageRegion) > b->_length - offset) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid indirect stage input region");
++        }
++        return;
++    }
++    _stageIndirect = b;
++    _stageIndirectOffset = offset;
++    _csBindlessDirty = YES;
+ }
+ - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
+ - (void)setSamplerState:(id<MTLSamplerState>)sampler
+@@ -27769,6 +27790,9 @@
+     if (!_csHasEmittedBindless || !_lastCsBindlessPso ||
+         _lastCsBindlessPso->_usesArgbufSlots != pso->_usesArgbufSlots ||
+         _lastCsBindlessPso->_usesBufferVaTable != pso->_usesBufferVaTable ||
++        (_lastCsBindlessPso->_stageLayout != nil) != (pso->_stageLayout != nil) ||
++        _lastCsBindlessPso->_globalAddrBufMask != pso->_globalAddrBufMask ||
++        ((_lastCsBindlessPso->_reflectedSlotMask[3] ^ pso->_reflectedSlotMask[3]) & 1u) ||
+         !_lastCsBindlessPso->_mipWrites.matches(pso->_mipWrites) ||
+         _lastCsBindlessPso->_hasBindingReflection != pso->_hasBindingReflection ||
+         _lastCsBindlessPso->_maxBindlessSlot < pso->_maxBindlessSlot ||
+@@ -28321,12 +28345,6 @@
+         return;
+     }
+     NMV2ComputePipelineState *origPipe = _pipeline;
+-    if (origPipe->_stageLayout && _unsupportedStageOrigin) {
+-        NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"stage input requires a direct zero origin");
+-        }
+-        return;
+-    }
+     std::optional<x1e_stage::Scope> stageScope;
+     if (origPipe->_stageLayout)
+         stageScope.emplace(static_cast<const x1e_stage::Layout *>(origPipe->_stageLayout.bytes));
+@@ -28589,6 +28607,9 @@
+         if (!_csHasEmittedBindless || !_lastCsBindlessPso ||
+             _lastCsBindlessPso->_usesArgbufSlots != targetPipe->_usesArgbufSlots ||
+             _lastCsBindlessPso->_usesBufferVaTable != targetPipe->_usesBufferVaTable ||
++            (_lastCsBindlessPso->_stageLayout != nil) != (targetPipe->_stageLayout != nil) ||
++            _lastCsBindlessPso->_globalAddrBufMask != targetPipe->_globalAddrBufMask ||
++            ((_lastCsBindlessPso->_reflectedSlotMask[3] ^ targetPipe->_reflectedSlotMask[3]) & 1u) ||
+             !_lastCsBindlessPso->_mipWrites.matches(targetPipe->_mipWrites) ||
+             _lastCsBindlessPso->_hasBindingReflection != targetPipe->_hasBindingReflection ||
+             _lastCsBindlessPso->_maxBindlessSlot < targetPipe->_maxBindlessSlot ||
+@@ -28798,7 +28819,11 @@
+
+         uint32_t boundCount = 0;
+         uint32_t pushConstBytes = 0;
+-        uint64_t slotVAs[32] = {};
++        x1e_stage::AddressTable addresses;
++        const bool sizedTable = _pipeline->_stageLayout && _pipeline->_usesBufferVaTable;
++        const size_t tableBytes = sizedTable ? sizeof(addresses) : sizeof(addresses.address);
++        if (_pipeline->_usesBufferVaTable) memset(&addresses, 0, tableBytes);
++        auto &slotVAs = addresses.address;
+         auto pushRef = [&](const NmV2ResourceInfo &r, uint8_t isWrite) {
+             if (r.token_id == 0) return;
+             if (heapIds.empty() && stackCount < 64u) {
+@@ -28858,6 +28883,7 @@
+                 const uint64_t va = b->_res.gpu_va + _boundOffsets[encSlot];
+                 slotVAs[slot] = va;
+                 const uint64_t sz = _boundSizes[encSlot] ? _boundSizes[encSlot] : (b->_length - _boundOffsets[encSlot]);
++                if (sizedTable) addresses.bytes[slot] = (uint32_t)std::min<uint64_t>(sz, UINT32_MAX);
+                 NmV2ResourceInfo boundRes = b->_res;
+                 uint64_t boundOff = _boundOffsets[encSlot];
+                 // Only omit a descriptor if this variant actually reads the
+@@ -28928,6 +28954,7 @@
+                 }
+                 const uint64_t tbVa = boundTbRes.gpu_va + tbOff;
+                 slotVAs[slot] = tbVa;
++                if (sizedTable) addresses.bytes[slot] = (uint32_t)std::min<uint64_t>(sz, UINT32_MAX);
+                 if (boundTbRes.gpu_va != 0 && sz > 0) {
+                     const NmEmitStatus pst = isUbo
+                         ? nm_a740_pack_ubo_descriptor(tbVa, sz,
+@@ -28971,9 +28998,36 @@
+         _cachedCsBoundCount = boundCount;
+         _cachedCsPushConstBytes = pushConstBytes;
+
++        constexpr uint32_t gridSlot = x1e_stage::regionSlot;
++        static_assert(gridSlot == NM_A740_SLOT_FB_FETCH_BASE && gridSlot == 192);
++        if (_pipeline->_reflectedSlotMask[gridSlot / 64] & (1ull << (gridSlot % 64))) {
++            // Direct regions are immutable snapshots. Indirect ones stay on the GPU
++            // so a producer in this command buffer can still write the arguments.
++            uint64_t va = 0;
++            if (_stageIndirect) {
++                nm_v2_cb_retain_fast(_cmdBuf, _stageIndirect);
++                pushRef(_stageIndirect->_res, 0u);
++                va = _stageIndirect->_res.gpu_va + _stageIndirectOffset;
++            } else {
++                auto *bo = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, &_stageRegion,
++                                                         sizeof(_stageRegion), 64u, YES);
++                if (bo && bo->_res.token_id) {
++                    nm_v2_cb_retain_fast(_cmdBuf, bo);
++                    pushRef(bo->_res, 0u);
++                    va = bo->_res.gpu_va;
++                }
++            }
++            if (!va || csPoolBytes < (gridSlot + 1u) * NM_A740_BINDLESS_DESC_BYTES ||
++                nm_a740_pack_buffer_descriptor(va, sizeof(_stageRegion), slotPtr(gridSlot)) != NM_EMIT_OK) {
++                NMV2_LOCK(_cmdBuf) {
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot bind stage input region");
++                }
++                return;
++            }
++        }
+         if (_pipeline->_usesBufferVaTable) {
+             NMV2TransientBO *vaBo = nm_v2_alloc_pooled_staging_bo(
+-                _cmdBuf->_device, slotVAs, sizeof(slotVAs), 256u, YES);
++                _cmdBuf->_device, &addresses, tableBytes, tableBytes, YES);
+             if (!vaBo || vaBo->_res.token_id == 0 || vaBo->_res.gpu_va == 0ULL) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+@@ -28982,7 +29036,7 @@
+                 return;
+             }
+             nm_v2_cb_retain_fast(_cmdBuf, vaBo);
+-            if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va, sizeof(slotVAs),
++            if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va, tableBytes,
+                                             slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+@@ -38277,10 +38331,29 @@
+                 lanes = 1 + (f - MTLAttributeFormatFloat) % 4;
+                 if (f >= MTLAttributeFormatInt) kind = f < MTLAttributeFormatUInt ? Kind::Int : Kind::UInt;
+             }
+-            if (!bits || !b || b.stepRate != 1 ||
+-                (b.stepFunction != MTLStepFunctionThreadPositionInGridX &&
+-                 b.stepFunction != MTLStepFunctionThreadPositionInGridY) ||
+-                !b.stride || b.stride > UINT32_MAX || attr.offset > UINT32_MAX ||
++            if (f == MTLAttributeFormatUChar4Normalized_BGRA) {
++                kind = Kind::BGRA;
++                bits = 8;
++                lanes = 4;
++            } else if (f == MTLAttributeFormatInt1010102Normalized || f == MTLAttributeFormatUInt1010102Normalized) {
++                kind = f == MTLAttributeFormatInt1010102Normalized ? Kind::S1010102 : Kind::U1010102;
++                bits = 32;
++                lanes = 4;
++            } else if (f == MTLAttributeFormatFloatRG11B10 || f == MTLAttributeFormatFloatRGB9E5) {
++                kind = f == MTLAttributeFormatFloatRG11B10 ? Kind::RG11B10 : Kind::RGB9E5;
++                bits = 32;
++                lanes = 3;
++            }
++            const auto step = b.stepFunction;
++            const bool constant = step == MTLStepFunctionConstant;
++            const bool indexed = step == MTLStepFunctionThreadPositionInGridXIndexed ||
++                                 step == MTLStepFunctionThreadPositionInGridYIndexed;
++            const bool y = step == MTLStepFunctionThreadPositionInGridY ||
++                           step == MTLStepFunctionThreadPositionInGridYIndexed;
++            if (!bits || !b || (!constant && !indexed && !y && step != MTLStepFunctionThreadPositionInGridX) ||
++                (!constant && (!b.stepRate || b.stepRate > UINT32_MAX || !b.stride)) ||
++                (indexed && (stage.indexBufferIndex >= 31 || stage.indexType > MTLIndexTypeUInt32)) ||
++                b.stride > UINT32_MAX || attr.offset > UINT32_MAX ||
+                 (b.stride | attr.offset) % (bits / 8)) {
+                 if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                     [NSString stringWithFormat:@"unsupported stage input %@[%lu] format=%lu stride=%lu step=%lu rate=%lu offset=%lu",
+@@ -38288,7 +38361,9 @@
+                 return nil;
+             }
+             layout.attr[i] = {(uint32_t)slot, (uint32_t)b.stride, (uint32_t)attr.offset,
+-                              bits, lanes, b.stepFunction == MTLStepFunctionThreadPositionInGridY ? 1u : 0u, kind};
++                              bits, lanes, (uint32_t)y, constant ? 0u : (uint32_t)b.stepRate,
++                              indexed ? (stage.indexType == MTLIndexTypeUInt32 ? 32u : 16u) : 0u, kind};
++            if (indexed) layout.indexSlot = (uint32_t)stage.indexBufferIndex;
+             layout.mask |= 1u << i;
+         }
+     }
+@@ -39499,7 +39574,7 @@
+ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+ - (BOOL)supportsTessellation { return YES; }
+ - (BOOL)supportsIndirectTessellation { return NO; }
+-- (BOOL)supportsIndirectStageInRegion { return NO; }
++- (BOOL)supportsIndirectStageInRegion { return YES; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return NO; }
+ - (BOOL)supportsCMPIndirectCommandBuffers { return NO; }
+ - (BOOL)supports3DBCTextures { return NO; }
