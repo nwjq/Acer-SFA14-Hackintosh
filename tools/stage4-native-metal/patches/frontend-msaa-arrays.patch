@@ -1,0 +1,310 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -13778,6 +13778,13 @@
+         if (useStencilMipPlane) {
+             overrideViewLayerSize = activeMip.layer_size_bytes;
+         }
++    } else if (_layout == NM_LAYOUT_LINEAR && _layerSizeBytes &&
++               _desc.textureType == MTLTextureType2DMultisampleArray) {
++        // Linear MSAA layers are individually aligned and have no mip table.
++        if (levelRange.location != 0 || levelRange.length != 1) return nil;
++        viewOffset = (uint64_t)sliceRange.location * _layerSizeBytes;
++        viewBytes = (uint64_t)sliceRange.length * _layerSizeBytes;
++        if (viewOffset >= parentRes.size_bytes || viewBytes > parentRes.size_bytes - viewOffset) return nil;
+     } else if (levelRange.location != 0 || sliceRange.location != 0) {
+         return nil;
+     }
+@@ -14642,8 +14649,11 @@
+         }
+         return nil;
+     }
+-    if (isDepthStencil && sampleCount > 1) {
+-        nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount);
++    if (sampleCount > 1 &&
++        nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount) != NM_V2_OK) {
++        nm_v2_resource_destroy(dev, info.token_id, info.token_generation, info.token_kind, info.token_flags);
++        [self _reclaimAliasableRangeOffset:off size:totalBytes];
++        return nil;
+     }
+
+     NMV2Texture *tex = [[NMV2Texture alloc] init];
+@@ -24024,6 +24034,13 @@
+     id passTextures[20] = {};
+     NSUInteger passTextureCount = 0u;
+     const uint32_t renderArrayLen = (uint32_t)desc.renderTargetArrayLength;
++    // Tile load/store addresses a single slice. Layered draws need RB array pitches.
++    if (renderArrayLen > 1) rp.render_mode = NM_RENDER_MODE_SYSMEM;
++    auto attachmentViewType = [renderArrayLen](NMV2Texture *t) {
++        if (t->_desc.sampleCount > 1)
++            return renderArrayLen > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
++        return renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D;
++    };
+     const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
+     NMV2SingleSampleResolveCopy ssResolveCopies[10]{};
+     uint32_t ssResolveCount = 0u;
+@@ -24171,7 +24188,7 @@
+             tex = subTex;
+         } else if (att.level > 0 || att.slice > 0) {
+             id<MTLTexture> subTex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
+-                                                           textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
++                                                           textureType:attachmentViewType(tex)
+                                                                 levels:NSMakeRange(att.level, 1)
+                                                                 slices:NSMakeRange(att.slice, resolveCopyLayers)];
+             if (![subTex isKindOfClass:[NMV2Texture class]]) {
+@@ -24418,7 +24435,7 @@
+         depthRawSlice = depthAtt.slice;
+         if (dtex->_hasD32S8MipPlanes) {
+             id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float
+-                                                          textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
++                                                          textureType:attachmentViewType(dtex)
+                                                                levels:NSMakeRange(depthAtt.level, 1)
+                                                                slices:NSMakeRange(depthAtt.slice, resolveCopyLayers)];
+             if (![subD isKindOfClass:[NMV2Texture class]]) {
+@@ -24432,7 +24449,7 @@
+             dtex = (NMV2Texture *)subD;
+         } else if (depthAtt.level > 0 || depthAtt.slice > 0) {
+             id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:dtex.pixelFormat
+-                                                          textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
++                                                          textureType:attachmentViewType(dtex)
+                                                                levels:NSMakeRange(depthAtt.level, 1)
+                                                                slices:NSMakeRange(depthAtt.slice, resolveCopyLayers)];
+             if (![subD isKindOfClass:[NMV2Texture class]]) {
+@@ -24491,10 +24508,9 @@
+         const BOOL dSingleLowered = (dApiSamples > 1u && dSamples == 1u);
+         uint32_t dStore = 0;
+         if (depthAtt.resolveTexture != nil) {
+-            if (dApiSamples <= 1 || depthAtt.depthResolveFilter > MTLMultisampleDepthResolveFilterMax ||
+-                (!dSingleLowered && resolveCopyLayers != 1)) {
++            if (dApiSamples <= 1 || depthAtt.depthResolveFilter > MTLMultisampleDepthResolveFilterMax) {
+                 NMV2_LOCK(self) {
+-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid depth resolve samples, layers or filter");
++                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid depth resolve samples or filter");
+                 }
+                 return nil;
+             }
+@@ -24527,7 +24543,8 @@
+                 drtex = (NMV2Texture *)subDR;
+             }
+             const uint32_t drSamples = drtex->_desc.sampleCount ? (uint32_t)drtex->_desc.sampleCount : 1u;
+-            if (drtex->_res.token_id == 0 || drSamples != 1u || drtex->_gpuReadOnly || drtex->_isImmutableGpuRo ||
++            if (nm_v2_total_slices_for_desc(drtex->_desc) < resolveCopyLayers ||
++                drtex->_res.token_id == 0 || drSamples != 1u || drtex->_gpuReadOnly || drtex->_isImmutableGpuRo ||
+                 drtex == dtex || drtex->_res.token_id == dtex->_res.token_id ||
+                 drtex->_nmPixelFormat != dtex->_nmPixelFormat ||
+                 drtex->_desc.width != dtex->_desc.width || drtex->_desc.height != dtex->_desc.height ||
+@@ -24623,9 +24640,15 @@
+             return nil;
+         }
+         NMV2Texture *stex = (NMV2Texture *)stencilAtt.texture;
+-        if (stex->_hasD32S8MipPlanes) {
++        // Share the retained combined view. The resolve list stores non-owning
++        // references and merges depth/stencil operations by object identity.
++        if (!depthDirectSwapped && depth0Tex && depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
++            stencilAtt.texture == depthRawTex && stencilAtt.level == depthRawLevel &&
++            stencilAtt.slice == depthRawSlice) {
++            stex = depth0Tex;
++        } else if (stex->_hasD32S8MipPlanes) {
+             id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
+-                                                          textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
++                                                          textureType:attachmentViewType(stex)
+                                                                levels:NSMakeRange(stencilAtt.level, 1)
+                                                                slices:NSMakeRange(stencilAtt.slice, resolveCopyLayers)];
+             if (![subS isKindOfClass:[NMV2Texture class]]) {
+@@ -24639,7 +24662,7 @@
+             stex = (NMV2Texture *)subS;
+         } else if (stencilAtt.level > 0 || stencilAtt.slice > 0) {
+             id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:stex.pixelFormat
+-                                                          textureType:renderArrayLen > 1 ? MTLTextureType2DArray : MTLTextureType2D
++                                                          textureType:attachmentViewType(stex)
+                                                                levels:NSMakeRange(stencilAtt.level, 1)
+                                                                slices:NSMakeRange(stencilAtt.slice, resolveCopyLayers)];
+             if (![subS isKindOfClass:[NMV2Texture class]]) {
+@@ -24695,9 +24718,9 @@
+             const BOOL matchDepth =
+                 stencilAtt.stencilResolveFilter == MTLMultisampleStencilResolveFilterDepthResolvedSample;
+             if (sApiSamples <= 1 || stencilAtt.stencilResolveFilter > MTLMultisampleStencilResolveFilterDepthResolvedSample ||
+-                (!sSingleLowered && (resolveCopyLayers != 1 || (matchDepth && !depthResolveTex)))) {
++                (!sSingleLowered && matchDepth && !depthResolveTex)) {
+                 NMV2_LOCK(self) {
+-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid stencil resolve samples, layers or filter");
++                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid stencil resolve samples or filter");
+                 }
+                 return nil;
+             }
+@@ -24715,7 +24738,10 @@
+                     return nil;
+                 }
+                 NMV2Texture *srtex = (NMV2Texture *)stencilAtt.resolveTexture;
+-                if (stencilAtt.resolveLevel > 0 || stencilAtt.resolveSlice > 0) {
++                if (depthResolveTex && stencilAtt.resolveTexture == depthAtt.resolveTexture &&
++                    stencilAtt.resolveSlice == depthAtt.resolveSlice && stencilAtt.resolveLevel == depthAtt.resolveLevel) {
++                    srtex = depthResolveTex;
++                } else if (stencilAtt.resolveLevel > 0 || stencilAtt.resolveSlice > 0) {
+                     const NSUInteger viewSlices = (resolveCopyLayers > 1u) ? (NSUInteger)resolveCopyLayers : 1u;
+                     const MTLTextureType viewType = (viewSlices > 1u) ? MTLTextureType2DArray : MTLTextureType2D;
+                     const NSUInteger totalRSlices = nm_v2_total_slices_for_desc(srtex->_desc);
+@@ -24733,7 +24759,8 @@
+                     srtex = (NMV2Texture *)subSR;
+                 }
+                 const uint32_t srSamples = srtex->_desc.sampleCount ? (uint32_t)srtex->_desc.sampleCount : 1u;
+-                if (srtex->_res.token_id == 0 || srSamples != 1u || srtex->_gpuReadOnly || srtex->_isImmutableGpuRo ||
++                if (nm_v2_total_slices_for_desc(srtex->_desc) < resolveCopyLayers ||
++                    srtex->_res.token_id == 0 || srSamples != 1u || srtex->_gpuReadOnly || srtex->_isImmutableGpuRo ||
+                     srtex == stex || srtex->_res.token_id == stex->_res.token_id ||
+                     srtex->_nmPixelFormat != stex->_nmPixelFormat ||
+                     srtex->_desc.width != stex->_desc.width || srtex->_desc.height != stex->_desc.height ||
+@@ -25220,13 +25247,16 @@
+             }
+         }
+     }
+-    uint32_t layerPitches[10]{};
++    uint32_t layerPitches[18]{};
+     if (renderArrayLen > 1) {
+         // A view's width and height do not describe the stride to the
+         // next slice. Keep the allocation's original layer size.
+-        for (unsigned i = 0; i < 10; ++i) {
+-            NMV2Texture *t = i < 8 ? colorTextures[i] : (i == 8 ? (depth0Tex ?: stencil0Tex) :
+-                                                       (hasSepStencil ? stencil0Tex : nil));
++        for (unsigned i = 0; i < 18; ++i) {
++            NMV2Texture *t = nil;
++            if (i < 8) t = colorTextures[i];
++            else if (i == 8) t = depth0Tex ?: stencil0Tex;
++            else if (i == 9) t = hasSepStencil ? stencil0Tex : nil;
++            else t = candidateResolveTextures[i - 10];
+             if (!t) continue;
+             if (nm_v2_total_slices_for_desc(t->_desc) < renderArrayLen || !t->_layerSizeBytes) {
+                 NMV2_LOCK(self) {
+@@ -32064,19 +32094,20 @@
+     const BOOL depth = (c.aspectMask & 1u) != 0;
+     const BOOL stencil = (c.aspectMask & 2u) != 0;
+     const BOOL readDepth = depth || c.matchDepth;
++    const BOOL layered = c.layers > 1;
+     const MTLPixelFormat fmt = c.dst.pixelFormat;
+     id<MTLTexture> zSrc = depth ? c.src : _depthAttachment;
+     id<MTLTexture> sSrc = c.src;
+     if (stencil && c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         sSrc = [c.src newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
+-                                       textureType:MTLTextureType2DMultisample
+-                                            levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
++                                       textureType:layered ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample
++                                            levels:NSMakeRange(0, 1) slices:NSMakeRange(0, c.layers)];
+     }
+     if ((readDepth && !zSrc) || (stencil && !sSrc)) {
+         [self _recordError:NM_V2_ERR_BACKEND message:@"missing MSAA depth/stencil plane"];
+         return NO;
+     }
+-    NSString *key = [NSString stringWithFormat:@"ms-ds-%lu-%u-%d", (NSUInteger)fmt, c.aspectMask, readDepth];
++    NSString *key = [NSString stringWithFormat:@"ms-ds-%lu-%u-%d-%d", (NSUInteger)fmt, c.aspectMask, readDepth, layered];
+     NSString *stateKey = [NSString stringWithFormat:@"ms-ds-state-%u", c.aspectMask];
+     id<MTLRenderPipelineState> pipe = nil;
+     id<MTLDepthStencilState> state = nil;
+@@ -32086,13 +32117,33 @@
+     }
+     if (!pipe || !state) {
+         NSString *source = [NSString stringWithFormat:
+-            @"#define WRITE_Z %d\n#define WRITE_S %d\n#define READ_Z %d\n", depth, stencil, readDepth];
++            @"#define WRITE_Z %d\n#define WRITE_S %d\n#define READ_Z %d\n#define ARRAY %d\n", depth, stencil, readDepth, layered];
+         source = [source stringByAppendingString:@R"MSL(
+ #include <metal_stdlib>
+ using namespace metal;
+-vertex float4 nmResolveTriangle(uint i [[vertex_id]]) {
++#if ARRAY
++using ZTexture = depth2d_ms_array<float, access::read>;
++using STexture = texture2d_ms_array<uint, access::read>;
++#define READ_SAMPLE(t, i) t.read(xy, p.layer, i)
++#else
++using ZTexture = depth2d_ms<float, access::read>;
++using STexture = texture2d_ms<uint, access::read>;
++#define READ_SAMPLE(t, i) t.read(xy, i)
++#endif
++struct ResolveVertex {
++    float4 position [[position]];
++#if ARRAY
++    uint layer [[render_target_array_index]];
++#endif
++};
++vertex ResolveVertex nmResolveTriangle(uint i [[vertex_id]], uint layer [[instance_id]]) {
+     float2 p[] = {float2(-1,-1), float2(3,-1), float2(-1,3)};
+-    return float4(p[i], 0.5, 1);
++    ResolveVertex v;
++    v.position = float4(p[i], 0.5, 1);
++#if ARRAY
++    v.layer = layer;
++#endif
++    return v;
+ }
+ struct Resolved {
+ #if WRITE_Z
+@@ -32102,22 +32153,22 @@
+     uint s [[stencil]];
+ #endif
+ };
+-fragment Resolved nmResolveDS(float4 p [[position]],
++fragment Resolved nmResolveDS(ResolveVertex p [[stage_in]],
+ #if READ_Z
+-                              depth2d_ms<float,access::read> depths [[texture(0)]],
++                              ZTexture depths [[texture(0)]],
+ #endif
+ #if WRITE_S
+-                              texture2d_ms<uint,access::read> stencils [[texture(1)]],
++                              STexture stencils [[texture(1)]],
+ #endif
+                               constant uint4 &params [[buffer(0)]]) {
+     Resolved out;
+-    uint2 xy = uint2(p.xy);
++    uint2 xy = uint2(p.position.xy);
+     uint selected = 0;
+ #if READ_Z
+-    float z = depths.read(xy, 0);
++    float z = READ_SAMPLE(depths, 0);
+     if (params.y) {
+         for (uint i = 1; i < params.x; ++i) {
+-            float sample = depths.read(xy, i);
++            float sample = READ_SAMPLE(depths, i);
+             if (params.y == 1 ? sample < z : sample > z) {
+                 selected = i;
+                 z = sample;
+@@ -32129,7 +32180,7 @@
+ #endif
+ #endif
+ #if WRITE_S
+-    out.s = stencils.read(xy, params.z ? selected : 0).x;
++    out.s = READ_SAMPLE(stencils, params.z ? selected : 0).x;
+ #endif
+     return out;
+ }
+@@ -32139,6 +32190,7 @@
+         auto desc = [MTLRenderPipelineDescriptor new];
+         desc.vertexFunction = [library newFunctionWithName:@"nmResolveTriangle"];
+         desc.fragmentFunction = [library newFunctionWithName:@"nmResolveDS"];
++        desc.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+         if (depth) desc.depthAttachmentPixelFormat = fmt;
+         if (stencil) desc.stencilAttachmentPixelFormat = fmt;
+         if (desc.vertexFunction && desc.fragmentFunction)
+@@ -32163,6 +32215,7 @@
+         }
+     }
+     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
++    pass.renderTargetArrayLength = c.layers;
+     if (depth) {
+         pass.depthAttachment.texture = c.dst;
+         pass.depthAttachment.loadAction = MTLLoadActionDontCare;
+@@ -32184,7 +32237,7 @@
+     if (readDepth) [encoder setFragmentTexture:zSrc atIndex:0];
+     if (stencil) [encoder setFragmentTexture:sSrc atIndex:1];
+     [encoder setFragmentBytes:params length:sizeof(params) atIndex:0];
+-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:c.layers];
+     [encoder endEncoding];
+     return YES;
+ }
+@@ -33986,7 +34039,7 @@
+ - (BOOL)supportsPrimitiveRestartOverride { return YES; }
+ - (BOOL)supportsMirrorClampToEdgeSamplerMode { return YES; }
+ - (BOOL)supports32bpcMSAATextures { return YES; }
+-- (BOOL)supportsTexture2DMultisampleArray { return NO; }
++- (BOOL)supportsTexture2DMultisampleArray { return YES; }
+ - (BOOL)supportsCustomBorderColor { return NO; }
+ - (BOOL)supportsSamplerAddressModeClampToHalfBorder { return NO; }
+ - (BOOL)supportsForceSeamsOnCubemaps { return NO; }

@@ -16,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input tessellation amplification depth_bounds barycentric interpolants multisample mip_stores mip_writes_threadgroup
+probes=(geometry stage_input tessellation amplification depth_bounds barycentric interpolants multisample msaa_arrays mip_stores mip_writes_threadgroup
         argument_buffers shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
@@ -110,6 +110,11 @@ fi
 run barycentric 109
 run interpolants 41
 run multisample 198
+run msaa_arrays 56
+run multisample 198 --array-split
+if [ "$1" = check ]; then
+    run multisample 70 --array-combined
+fi
 run mip_stores 100
 run mip_writes_threadgroup 10
 run argument_buffers "$argument_count"
@@ -137,10 +142,10 @@ fi
 printf 'Passed %d cases (%s)\n' "$total" "$1"
 SCRIPT
 bash run write
-COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run "${references[@]}" |
-    "$@" 'set -eu
+COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run "${references[@]}" | gzip -1 |
+    "$@" 'set -euo pipefail
         work=$(mktemp -d "${TMPDIR:-/tmp}/metal-check.XXXXXXXX")
         trap '\''rm -rf -- "$work"'\'' EXIT
         cd "$work"
-        tar -xf -
+        gzip -dc | tar -xf -
         bash run check'

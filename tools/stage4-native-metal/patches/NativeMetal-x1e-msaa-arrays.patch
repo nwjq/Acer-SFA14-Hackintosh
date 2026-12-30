@@ -1,0 +1,211 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1033,6 +1033,16 @@
+     uint32_t active_sysmem_w = 0u;
+     uint32_t active_sysmem_h = 0u;
+     uint32_t active_sysmem_samples = 1u;
++    uint32_t active_sysmem_layers = 1u;
++    // Tile clears and 2D resolves take one address, without a layer selector.
++    auto select_layer = [](NmRenderPassAttachmentDesc &att, uint32_t layer) -> bool {
++        if (!layer || att.pixel_format == NM_FMT_NONE) return true;
++        const uint64_t offset = uint64_t(layer) * att.array_pitch_bytes;
++        if (!offset || offset >= att.size_bytes || offset > UINT64_MAX - att.va) return false;
++        att.va += offset;
++        att.size_bytes -= offset;
++        return true;
++    };
+     // X1E_SYSMEM_TURBO_LAZY_STATE: tracks unwritten/unflushed SYSMEM RB attachments across passes (mode 6)
+     std::vector<std::pair<uint64_t, uint64_t>> sysmem_dirty_ranges;
+     bool sysmem_dirty_has_depth = false;
+@@ -2315,15 +2325,16 @@
+                              (src_rp.render_height % NM_A740_GMEM_ALIGN_H) != 0u)
+                                 ? 86ULL
+                                 : 56ULL;
+-                        const uint64_t pre_dw =
++                        const uint64_t slice_dw =
+                             640ULL +
+                             static_cast<uint64_t>(out->tile_plan.total_tiles) *
+                                 (64ULL + per_att_dw * static_cast<uint64_t>(cleared_atts)) +
+                             128ULL;
+-                        if (pre_dw > limits.max_dwords_per_ib) {
++                        const uint32_t layers = src_rp.reserved ? src_rp.reserved : 1u;
++                        if (slice_dw > limits.max_dwords_per_ib / layers) {
+                             return NM_EMIT_ERR_OUT_OF_CAPACITY;
+                         }
+-                        out->est_dwords = static_cast<uint32_t>(pre_dw);
++                        out->est_dwords = static_cast<uint32_t>(slice_dw * layers);
+                         return NM_EMIT_OK;
+                     };
+
+@@ -4110,7 +4121,7 @@
+                         return st;
+                     }
+                     const bool need_msaa_gmem_clear_prepass = pre_plan.needed;
+-                    const NmRenderPassBeginPayload &clear_prepass_rp = pre_plan.rp;
++                    const uint32_t sys_layers = rp.reserved ? rp.reserved : 1u;
+                     const NmA740GmemTilePlan &clear_prepass_plan = pre_plan.tile_plan;
+                     const uint32_t clear_prepass_dwords = pre_plan.est_dwords;
+
+@@ -4156,7 +4167,7 @@
+                             }
+                             est_color_mask = pass_color_mask(rp);
+                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
+-                                100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) +
++                                100ULL * std::popcount(resolve_mask) * sys_layers +
+                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());
+                             PassTokenList unseen_bos;
+                             uint32_t pass_relocs = 0u;
+@@ -4230,25 +4241,37 @@
+                         if (st != NM_EMIT_OK) return st;
+                     }
+                     if (need_msaa_gmem_clear_prepass) {
+-                        const NmRenderPassAttachmentDesc *pre_sep_ptr =
+-                            pre_plan.has_sep_stencil ? &pre_plan.sep_stencil : nullptr;
+                         st = writer.ensure_a740_3d_static_init();
+                         if (st != NM_EMIT_OK) return st;
+-                        st = emit_gmem_pass_preamble(writer, clear_prepass_rp, clear_prepass_plan, false, false, pre_sep_ptr);
+-                        if (st != NM_EMIT_OK) return st;
+-                        for (uint32_t ty = 0; ty < clear_prepass_plan.tile_count_y; ++ty) {
+-                            for (uint32_t ix = 0; ix < clear_prepass_plan.tile_count_x; ++ix) {
+-                                const uint32_t tx = (ty & 1u) ? (clear_prepass_plan.tile_count_x - 1u - ix) : ix;
+-                                st = emit_gmem_tile_begin(writer, clear_prepass_rp, clear_prepass_plan, tx, ty, 0u,
+-                                                          0u, 0u, true, nullptr, false, pre_sep_ptr);
+-                                if (st != NM_EMIT_OK) return st;
+-                                st = emit_gmem_tile_end_mrt(writer, clear_prepass_rp, clear_prepass_plan, nullptr, 0u,
+-                                                            nullptr, false, pre_sep_ptr);
+-                                if (st != NM_EMIT_OK) return st;
+-                            }
+-                        }
+-                        st = emit_gmem_pass_epilogue(writer);
+-                        if (st != NM_EMIT_OK) return st;
++                        for (uint32_t layer = 0; layer < sys_layers; ++layer) {
++                            auto clear_prepass_rp = pre_plan.rp;
++                            clear_prepass_rp.reserved = 1u;
++                            for (uint32_t i = 0; i < clear_prepass_rp.color_count; ++i) {
++                                if (!select_layer(clear_prepass_rp.colors[i], layer))
++                                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                            }
++                            auto sep = pre_plan.sep_stencil;
++                            if ((clear_prepass_rp.has_depth_stencil &&
++                                 !select_layer(clear_prepass_rp.depth_stencil, layer)) ||
++                                (pre_plan.has_sep_stencil && !select_layer(sep, layer)))
++                                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                            const auto *pre_sep_ptr = pre_plan.has_sep_stencil ? &sep : nullptr;
++                            st = emit_gmem_pass_preamble(writer, clear_prepass_rp, clear_prepass_plan, false, false, pre_sep_ptr);
++                            if (st != NM_EMIT_OK) return st;
++                            for (uint32_t ty = 0; ty < clear_prepass_plan.tile_count_y; ++ty) {
++                                for (uint32_t ix = 0; ix < clear_prepass_plan.tile_count_x; ++ix) {
++                                    const uint32_t tx = (ty & 1u) ? (clear_prepass_plan.tile_count_x - 1u - ix) : ix;
++                                    st = emit_gmem_tile_begin(writer, clear_prepass_rp, clear_prepass_plan, tx, ty, 0u,
++                                                              0u, 0u, true, nullptr, false, pre_sep_ptr);
++                                    if (st != NM_EMIT_OK) return st;
++                                    st = emit_gmem_tile_end_mrt(writer, clear_prepass_rp, clear_prepass_plan, nullptr, 0u,
++                                                                nullptr, false, pre_sep_ptr);
++                                    if (st != NM_EMIT_OK) return st;
++                                }
++                            }
++                            st = emit_gmem_pass_epilogue(writer);
++                            if (st != NM_EMIT_OK) return st;
++                        }
+                         st = writer.emit_a740_barrier(true, true, true);
+                         if (st != NM_EMIT_OK) return st;
+                         for (uint32_t i = 0; i < rp.color_count; ++i) {
+@@ -4612,6 +4635,7 @@
+                     cur_pass_state.color_count = rp.color_count;
+                     cur_pass_state.color_mask = pass_color_mask(rp);
+                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
++                    active_sysmem_layers = sys_layers;
+                     for (uint32_t i = 0; i < rp.color_count; ++i) {
+                         if ((resolve_mask & (1u << i)) != 0u &&
+                             (rp.colors[i].store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+@@ -4646,8 +4670,9 @@
+                 const uint32_t resolve_cnt = static_cast<uint32_t>(std::popcount(active_sysmem_resolve_mask));
+                 const uint32_t oq_end_dw = cur_pass_oq.slots.empty()
+                     ? 0u : (cur_pass_oq.extra_host_dwords() + 8u);
+-                const uint32_t end_budget = 64u + 100u * resolve_cnt + oq_end_dw;
+-                st = writer.ensure_budget(end_budget, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                const uint64_t end_budget = 64u + 100ULL * resolve_cnt * active_sysmem_layers + oq_end_dw;
++                if (end_budget > limits.max_dwords_per_ib) return NM_EMIT_ERR_OUT_OF_CAPACITY;
++                st = writer.ensure_budget(static_cast<uint32_t>(end_budget), 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                 if (st != NM_EMIT_OK) return st;
+                 if (cur_pass_state.oq_hw_open && cur_pass_state.oq_slot_idx >= 0) {
+                     const uint64_t close_va = limits.oq_scratch_va +
+@@ -4780,10 +4805,15 @@
+                 if (active_sysmem_resolve_mask != 0u) {
+                     for (uint32_t i = 0; i < 8u; ++i) {
+                         if ((active_sysmem_resolve_mask & (1u << i)) == 0u) continue;
+-                        st = emit_sysmem_msaa_resolve(writer, active_sysmem_src[i], active_sysmem_dst[i],
+-                                                      active_sysmem_w, active_sysmem_h,
+-                                                      active_sysmem_samples);
+-                        if (st != NM_EMIT_OK) return st;
++                        for (uint32_t layer = 0; layer < active_sysmem_layers; ++layer) {
++                            auto src = active_sysmem_src[i];
++                            auto dst = active_sysmem_dst[i];
++                            if (!select_layer(src, layer) || !select_layer(dst, layer))
++                                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                            st = emit_sysmem_msaa_resolve(writer, src, dst, active_sysmem_w,
++                                                          active_sysmem_h, active_sysmem_samples);
++                            if (st != NM_EMIT_OK) return st;
++                        }
+                     }
+                     active_sysmem_resolve_mask = 0u;
+                 }
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -542,7 +542,7 @@
+     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
+     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
+     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
+-    pass_layer_pitches: Vec<(u32, [u32; 10])>,
++    pass_layer_pitches: Vec<(u32, [u32; 18])>,
+     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+     oq_scratch: Option<(NmResourceToken, u64, u32)>,
+     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
+@@ -879,7 +879,7 @@
+
+     // The mip chain and alignment padding belong to the parent texture,
+     // not the level selected for rendering. Only layered passes need this.
+-    pub fn set_active_layer_pitches(&mut self, pitches: [u32; 10]) -> Result<(), PlanError> {
++    pub fn set_active_layer_pitches(&mut self, pitches: [u32; 18]) -> Result<(), PlanError> {
+         if self.active_pass_id == 0 {
+             return Err(PlanError::PassNotOpen);
+         }
+@@ -3234,7 +3234,7 @@
+                                     width: res_desc.width,
+                                     height: res_desc.height,
+                                     stride_bytes: res_desc.stride_bytes,
+-                                    array_pitch_bytes: res_array_pitch,
++                                    array_pitch_bytes: layer_pitch(10 + i, res_array_pitch, res_desc.gpu_addr.size_bytes)?,
+                                     pixel_format: res_desc.pixel_format,
+                                     layout: res_desc.layout,
+                                     load_action: LoadAction::DontCare as u16,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3810,7 +3810,7 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_set_layer_pitches(
+     batch: *mut NmV2CommandBatch,
+-    pitches: *const [u32; 10],
++    pitches: *const [u32; 18],
+ ) -> i32 {
+     if batch.is_null() || pitches.is_null() {
+         return NM_V2_ERR_INVALID_ARG;
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -700,9 +700,9 @@
+     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+     const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+     uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
+-// Supply the layer strides of eight color attachments, depth and stencil
+-// to the current layered pass, before encoding any draw.
+-int32_t nm_v2_batch_set_layer_pitches(NmV2CommandBatch *batch, const uint32_t pitches[10]);
++// Layer strides in order: color[8], depth, separate stencil, color resolves[8].
++// Submit on the current layered pass before encoding any draw.
++int32_t nm_v2_batch_set_layer_pitches(NmV2CommandBatch *batch, const uint32_t pitches[18]);
+
+ int32_t nm_v2_batch_begin_render_pass_mrt_full(
+     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
