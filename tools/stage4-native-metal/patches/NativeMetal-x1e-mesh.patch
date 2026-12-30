@@ -1,0 +1,567 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -598,6 +598,8 @@
+         // Bind entry function arguments (buffers, textures, samplers, system values, stage_in)
+         // using resolved FC predicates & dynamic [[color(expr)]]/[[texture(expr)]]/[[buffer(expr)]] indices!
+         std::unordered_map<uint32_t, AirVal> root_vals;
++        nir_if *mesh_gate = nullptr;
++        if (entry_.mesh.arity || entry_.mesh.object) mesh_gate = begin_mesh_grid();
+         if (!bind_entry_args(*entry_fn, root_vals)) {
+             ralloc_free(b_.shader);
+             out.status = status_;
+@@ -614,6 +616,7 @@
+             return out;
+         }
+
++        if (mesh_gate) nir_pop_if(&b_, mesh_gate);
+         if (!finalize_dynamic_threadgroup_layout()) {
+             ralloc_free(b_.shader);
+             out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
+@@ -2601,6 +2604,7 @@
+                     }
+                     record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
+                 }
++                if (arg.stage_io_tag == "air.payload") av.ptr.byte_offset = mesh_payload_;
+                 if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind != TypeKind::Pointer) {
+                     PointerRef cb_ptr = av.ptr;
+                     av = AirVal{};
+@@ -2828,7 +2832,7 @@
+                 break;
+             }
+             case AirArgKind::ThreadPosInGrid: {
+-                nir_def *wgid = nir_load_workgroup_id(&b_);
++                nir_def *wgid = group_id();
+                 nir_def *wgs = nir_load_workgroup_size(&b_);
+                 nir_def *base = nir_imul(&b_, wgid, wgs);
+                 nir_def *gid = nir_iadd(&b_, base, nir_load_local_invocation_id(&b_));
+@@ -2839,7 +2843,7 @@
+                 av.ssa = cast_sysval_to_type(nir_load_local_invocation_id(&b_), tid);
+                 break;
+             case AirArgKind::ThreadgroupPosInGrid:
+-                av.ssa = cast_sysval_to_type(nir_load_workgroup_id(&b_), tid);
++                av.ssa = cast_sysval_to_type(group_id(), tid);
+                 break;
+             case AirArgKind::ThreadsPerThreadgroup: {
+                 auto *size = arg.stage_io_tag == "air.dispatch_threads_per_threadgroup"
+@@ -2848,7 +2852,7 @@
+                 break;
+             }
+             case AirArgKind::ThreadgroupsPerGrid:
+-                av.ssa = cast_sysval_to_type(nir_load_num_workgroups(&b_), tid);
++                av.ssa = cast_sysval_to_type(group_count(), tid);
+                 break;
+             case AirArgKind::ThreadIndexInThreadgroup:
+                 av.ssa = cast_sysval_to_type(active_thread_index(), tid);
+@@ -2915,7 +2919,7 @@
+             }
+             case AirArgKind::GridSize: {
+                 nir_def *bg = nir_load_base_workgroup_id(&b_, 32);
+-                nir_def *nwg = nir_load_num_workgroups(&b_);
++                nir_def *nwg = group_count();
+                 nir_def *wgs = nir_load_workgroup_size(&b_);
+                 nir_def *uniform_grid = nir_imul(&b_, nwg, wgs);
+                 nir_def *grid_sz = nir_bcsel(&b_, nir_ine_imm(&b_, bg, 0), bg, uniform_grid);
+@@ -6304,11 +6308,134 @@
+         return true;
+     }
+
++    // One physical row of mesh groups per object. The first twelve bytes
++    // of each payload hold that object's logical 3-D mesh dispatch size.
++    nir_def *mesh_grid_ = nullptr;
++    nir_def *mesh_id_ = nullptr;
++    nir_def *mesh_payload_ = nullptr;
++
++    nir_def *mesh_physical_row() {
++        auto *id = nir_load_workgroup_id(&b_);
++        return nir_iadd(&b_, nir_channel(&b_, id, 1),
++                        nir_imul(&b_, nir_channel(&b_, nir_load_num_workgroups(&b_), 1), nir_channel(&b_, id, 2)));
++    }
++    nir_def *mesh_linear_group() {
++        return nir_iadd(&b_, nir_channel(&b_, nir_load_workgroup_id(&b_), 0),
++                        nir_imul(&b_, mesh_physical_row(), nir_channel(&b_, nir_load_num_workgroups(&b_), 0)));
++    }
++    nir_def *group_id() { return mesh_id_ ? mesh_id_ : nir_load_workgroup_id(&b_); }
++    nir_def *group_count() { return mesh_grid_ ? mesh_grid_ : nir_load_num_workgroups(&b_); }
++
++    nir_if *begin_mesh_grid() {
++        auto &m = entry_.mesh;
++        auto *base = nir_imul_imm(&b_, m.object ? mesh_linear_group() : mesh_physical_row(), m.payloadStride());
++        mesh_payload_ = nir_iadd_imm(&b_, base, 16);
++        if (m.object)
++            return nullptr;
++        AirArgMeta ctl{};
++        ctl.location_index = m.control;
++        ctl.address_space = 1;
++        ctl.access = NM_AIR_ACCESS_READ;
++        record_binding(NM_AIR_BIND_BUFFER_DEVICE, ctl, m.control);
++        mesh_grid_ = stage_fetch(m.control, base, 3, 32);
++        auto *x = nir_channel(&b_, mesh_grid_, 0);
++        auto *y = nir_channel(&b_, mesh_grid_, 1);
++        auto *z = nir_channel(&b_, mesh_grid_, 2);
++        auto *i = nir_channel(&b_, nir_load_workgroup_id(&b_), 0);
++        auto *n = nir_imul(&b_, x, nir_imul(&b_, y, z));
++        auto *disabled = nir_push_if(&b_, nir_uge(&b_, i, n));
++        auto *first = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_local_invocation_index(&b_), 0));
++        struct _nir_store_ssbo_indices flags{};
++        flags.write_mask = 1;
++        flags.align_mul = 4;
++        _nir_build_store_ssbo(&b_, nir_imm_int(&b_, 0), make_bindless_handle(stage_desc_set(), m.slot),
++                              nir_imul_imm(&b_, mesh_linear_group(), 4 * m.words()), flags);
++        nir_pop_if(&b_, first);
++        nir_push_else(&b_, disabled);
++        auto *row = nir_udiv(&b_, i, x);
++        mesh_id_ = nir_vec3(&b_, nir_umod(&b_, i, x), nir_umod(&b_, row, y), nir_udiv(&b_, row, y));
++        return disabled;
++    }
++
++    bool lower_mesh_output(const std::string &name, const std::vector<AirVal> &args) {
++        auto &m = entry_.mesh;
++        auto invalid = [&]() { return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid mesh output " + name); };
++        if (args.size() < 2 || !args[1].ssa)
++            return invalid();
++        auto op = name.substr(8, name.find("_mesh") - 8);
++        nir_def *offset = nullptr, *value = nullptr, *valid = nullptr;
++        if (op == "primitive_count") {
++            offset = nir_imm_int(&b_, 0);
++            value = nir_umin(&b_, args[1].ssa, nir_imm_int(&b_, m.primitives));
++        } else {
++            bool data = op == "vertex_data" || op == "primitive_data";
++            if (args.size() != (data ? 4 : 3))
++                return invalid();
++            nir_def *index = args[data ? 2 : 1].ssa;
++            value = args.back().ssa;
++            if (!value || !index || index->num_components != 1 || index->bit_size != 32)
++                return invalid();
++            if (op == "index" || op == "indices") {
++                if (value->num_components > m.corners() || value->bit_size != 8)
++                    return invalid();
++                valid = nir_ult_imm(&b_, index, m.corners() - value->num_components + 1);
++                offset = nir_iadd_imm(&b_, index, m.indexBase());
++            } else {
++                uint64_t ordinal = 0;
++                if (data && !eval_const_u64(args[1].ssa, ordinal))
++                    return invalid();
++                const std::string role = data ? "mesh_" + op : op;
++                const x1e_mesh::Field *field = nullptr;
++                for (auto &f : m.fields)
++                    if (f.role == role && f.ordinal == ordinal)
++                        field = &f;
++                if (!field || field->width != value->num_components)
++                    return invalid();
++                bool p = field->primitive;
++                valid = nir_ult_imm(&b_, index, p ? m.primitives : m.vertices);
++                offset = nir_iadd_imm(&b_, nir_imul_imm(&b_, index, p ? m.primitiveStride : m.vertexStride),
++                                      (p ? m.primitiveBase() : 1u) + field->offset);
++                if (field->type.compare(0, 4, "half") == 0)
++                    value = nir_f2f32(&b_, value);
++                if (field->type.compare(0, 5, "short") == 0)
++                    value = nir_i2i32(&b_, value);
++            }
++        }
++        if (value->bit_size == 1)
++            value = nir_b2i32(&b_, value);
++        else if (value->bit_size != 32)
++            value = nir_u2u32(&b_, value);
++        auto *group = mesh_linear_group();
++        auto *byte = nir_ishl_imm(&b_, nir_iadd(&b_, nir_imul_imm(&b_, group, m.words()), offset), 2);
++        nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), m.slot) : nir_imm_int(&b_, m.slot);
++        struct _nir_store_ssbo_indices flags{};
++        flags.write_mask = (1u << value->num_components) - 1;
++        flags.align_mul = 4;
++        if (valid)
++            nir_push_if(&b_, valid);
++        _nir_build_store_ssbo(&b_, value, buf, byte, flags);
++        if (valid)
++            nir_pop_if(&b_, nullptr);
++        return true;
++    }
++
+     bool lower_intrinsic_call(const std::string &name,
+                               const AirInst &inst,
+                               const std::vector<AirVal> &args,
+                               AirVal &out) {
+         out.type_id = inst.type_id;
++
++        if (entry_.mesh.object && name == "air.set_threadgroups_per_grid_mesh_properties" &&
++            args.size() == 2 && args[1].ssa && args[1].ssa->num_components == 3 && args[1].ssa->bit_size == 32) {
++            struct _nir_store_ssbo_indices flags{};
++            flags.write_mask = 7;
++            flags.align_mul = 16;
++            _nir_build_store_ssbo(&b_, args[1].ssa, make_bindless_handle(stage_desc_set(), entry_.mesh.slot),
++                                  nir_iadd_imm(&b_, mesh_payload_, -16), flags);
++            return true;
++        }
++        if (entry_.mesh.arity && starts_with(name, "air.set_") && name.find("_mesh") != std::string::npos)
++            return lower_mesh_output(name, args);
+
+         // A possible barrier makes the encoder order all slots of this
+         // list, even when the application conditionally clears a barrier.
+@@ -8074,7 +8201,7 @@
+             };
+             nir_def *res32 = nullptr;
+             if (starts_with(op, "air.get_global_id.")) {
+-                nir_def *wgid = nir_load_workgroup_id(&b_);
++                nir_def *wgid = group_id();
+                 nir_def *wgs = nir_load_workgroup_size(&b_);
+                 nir_def *base = nir_imul(&b_, wgid, wgs);
+                 nir_def *gid = nir_iadd(&b_, base, nir_load_local_invocation_id(&b_));
+@@ -8082,13 +8209,13 @@
+             } else if (starts_with(op, "air.get_local_id.")) {
+                 res32 = pick_dim(nir_load_local_invocation_id(&b_), 0u);
+             } else if (starts_with(op, "air.get_group_id.")) {
+-                res32 = pick_dim(nir_load_workgroup_id(&b_), 0u);
++                res32 = pick_dim(group_id(), 0u);
+             } else if (starts_with(op, "air.get_local_size.") || starts_with(op, "air.get_enqueued_local_size.")) {
+                 res32 = pick_dim(nir_load_workgroup_size(&b_), 1u);
+             } else if (starts_with(op, "air.get_num_groups.")) {
+-                res32 = pick_dim(nir_load_num_workgroups(&b_), 1u);
++                res32 = pick_dim(group_count(), 1u);
+             } else if (starts_with(op, "air.get_global_size.")) {
+-                nir_def *nwg = nir_load_num_workgroups(&b_);
++                nir_def *nwg = group_count();
+                 nir_def *wgs = nir_load_workgroup_size(&b_);
+                 nir_def *gs = nir_imul(&b_, nwg, wgs);
+                 res32 = pick_dim(gs, 1u);
+@@ -8100,9 +8227,9 @@
+                 res32 = nir_load_local_invocation_index(&b_);
+             } else {
+                 nir_def *wgs = nir_load_workgroup_size(&b_);
+-                nir_def *gid = nir_iadd(&b_, nir_imul(&b_, nir_load_workgroup_id(&b_), wgs),
++                nir_def *gid = nir_iadd(&b_, nir_imul(&b_, group_id(), wgs),
+                                         nir_load_local_invocation_id(&b_));
+-                nir_def *gs = nir_imul(&b_, nir_load_num_workgroups(&b_), wgs);
++                nir_def *gs = nir_imul(&b_, group_count(), wgs);
+                 nir_def *gx = nir_channel(&b_, gid, 0);
+                 nir_def *gy = nir_channel(&b_, gid, 1);
+                 nir_def *gz = nir_channel(&b_, gid, 2);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v83-x1e-texel-pairs+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v84-x1e-mesh+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -1319,6 +1319,16 @@
+
+ } // namespace
+
++bool x1e_mesh::inspect(const uint8_t *bytes, size_t size, const char *function, Layout &layout) {
++    nm::air::AirModule mod;
++    const nm::air::AirEntryPointMeta *ep = nullptr;
++    if (parse_metallib_entry(bytes, size, function, mod, ep) != NM_AIR_OK || !ep || (!ep->mesh.arity && !ep->mesh.object))
++        return false;
++    layout = ep->mesh;
++    layout.maxThreads = ep->max_total_threads_per_threadgroup;
++    return true;
++}
++
+ extern "C" {
+
+ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -477,6 +477,132 @@
+     return out;
+ }
+
++static bool parse_mesh_output(AirModule &mod, AirEntryPointMeta &ep, const AirMetadata &inputs, bool object) {
++    auto &layout = ep.mesh;
++    uint32_t used = 0;
++    for (auto &arg : ep.inputs) {
++        if (arg.kind != AirArgKind::Buffer)
++            continue;
++        if (arg.location_index_global_val_id != UINT32_MAX || arg.array_length_global_val_id != UINT32_MAX)
++            return false;
++        for (uint32_t i = arg.location_index; i < 31 && i - arg.location_index < arg.array_length; ++i)
++            used |= 1u << i;
++    }
++    layout.object = object;
++    if (used == 0x7fffffffu)
++        return false;
++    layout.slot = 30;
++    while (used & (1u << layout.slot))
++        --layout.slot;
++    used |= 1u << layout.slot;
++    if (!object && used == 0x7fffffffu)
++        return false;
++    layout.control = object ? layout.slot : 30;
++    if (!object)
++        while (used & (1u << layout.control))
++            --layout.control;
++    bool grid = false;
++    for (size_t i = 0; i < inputs.operands.size(); ++i) {
++        auto *node = get_md(mod, inputs.operands[i]);
++        std::string key;
++        if (!node || node->operands.size() < 3 || !md_is_string(mod, node->operands[1], key))
++            continue;
++        if (key == "air.payload" || (object && key == "air.mesh_grid_properties")) {
++            auto &arg = ep.inputs[i];
++            if (key == "air.payload") {
++                if (layout.payloadBytes || !arg.type_size || arg.type_size > 16384 || arg.type_align > 16)
++                    return false;
++                layout.payloadBytes = arg.type_size;
++            } else
++                grid = true;
++            arg.stage_io_tag = key;
++            arg.kind = AirArgKind::Buffer;
++            arg.unused = false;
++            arg.location_index = layout.control;
++            arg.has_location_index = true;
++            arg.address_space = 1;
++            arg.access = object ? 3 : 1;
++            continue;
++        }
++        if (key != "air.mesh" || object)
++            continue;
++        auto *info = get_md(mod, node->operands[2]);
++        uint64_t nv = 0, np = 0;
++        std::string topology;
++        if (!info || info->operands.size() != 6 || !md_is_string(mod, info->operands[0], key) ||
++            key != "air.mesh_type_info" || !md_is_uint(mod, info->operands[3], nv) || !nv || nv > 256 ||
++            !md_is_uint(mod, info->operands[4], np) || !np || np > 512 ||
++            !md_is_string(mod, info->operands[5], topology) || layout.arity || i >= ep.inputs.size())
++            return false;
++        layout.arity = topology == "air.point"      ? 1
++                       : topology == "air.line"     ? 2
++                       : topology == "air.triangle" ? 3
++                                                    : 0;
++        if (!layout.arity)
++            return false;
++        layout.vertices = nv;
++        layout.primitives = np;
++        auto &arg = ep.inputs[i];
++        arg.kind = AirArgKind::Buffer;
++        arg.unused = false;
++        arg.location_index = layout.slot;
++        arg.has_location_index = true;
++        arg.address_space = 1;
++        arg.access = 2;
++        bool position = false;
++        for (unsigned block = 0; block < 2; ++block) {
++            auto *fields = get_md(mod, info->operands[block + 1]);
++            if (!fields || fields->kind != MdKind::Node || fields->operands.size() > 64)
++                return false;
++            auto &stride = block ? layout.primitiveStride : layout.vertexStride;
++            for (auto id : fields->operands) {
++                auto *md = get_md(mod, id);
++                x1e_mesh::Field f;
++                if (!md || md->operands.empty() || !md_is_string(mod, md->operands[0], key) ||
++                    key.compare(0, 4, "air.") != 0)
++                    return false;
++                f.role = key.substr(4);
++                f.primitive = block != 0;
++                f.offset = stride;
++                if (f.role == (block ? "mesh_primitive_data" : "mesh_vertex_data")) {
++                    uint64_t n = 0;
++                    if (md->operands.size() < 3 || !md_is_uint(mod, md->operands[1], n) || n >= 64 ||
++                        !md_is_string(mod, md->operands[2], f.tag))
++                        return false;
++                    f.ordinal = n;
++                } else if (block) {
++                    if (f.role != "primitive_culled" && f.role != "render_target_array_index" &&
++                        f.role != "viewport_array_index")
++                        return false;
++                } else if (f.role == "position")
++                    position = true;
++                else if (f.role != "point_size")
++                    return false;
++                auto field = parse_output_node(mod, *md, 0);
++                f.type = field.type_name;
++                f.name = field.arg_name;
++                if (f.type.empty() || f.name.empty() ||
++                    f.name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") !=
++                        std::string::npos)
++                    return false;
++                std::string scalar = f.type;
++                if (scalar.back() >= '2' && scalar.back() <= '4') {
++                    f.width = scalar.back() - '0';
++                    scalar.pop_back();
++                }
++                if (scalar != "float" && scalar != "half" && scalar != "int" && scalar != "uint" &&
++                    scalar != "short" && scalar != "ushort" && scalar != "bool")
++                    return false;
++                stride += f.width;
++                layout.fields.push_back(std::move(f));
++            }
++        }
++        if (!position)
++            return false;
++    }
++    return object ? grid : layout.arity != 0;
++}
++
+ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage stage) {
+     auto it = mod.named_metadata.find(named_key);
+     if (it == mod.named_metadata.end()) return;
+@@ -516,13 +642,21 @@
+                 }
+             }
+         }
++        if (named_key == "air.mesh" || named_key == "air.object") {
++            auto *inputs = entry_md->operands.size() > 2 ? get_md(mod, entry_md->operands[2]) : nullptr;
++            if (!inputs || inputs->operands.size() != ep.inputs.size() || !parse_mesh_output(mod, ep, *inputs, named_key == "air.object")) continue;
++        }
+         // Check extra entry tags (e.g. air.max_total_threads_per_threadgroup / reqd_workgroup_size)
+         for (size_t k = 3; k < entry_md->operands.size(); ++k) {
+             const AirMetadata *extra = get_md(mod, entry_md->operands[k]);
+             if (!extra || extra->kind != MdKind::Node || extra->operands.empty()) continue;
+             std::string tag;
+             if (md_is_string(mod, extra->operands[0], tag)) {
+-                if (tag == "air.reqd_workgroup_size" && extra->operands.size() >= 4) {
++                if (tag == "air.max_mesh_work_groups" && ep.mesh.object && extra->operands.size() >= 2) {
++                    uint64_t count = 0;
++                    if (!md_is_uint(mod, extra->operands[1], count) || !count || count > 1024) continue;
++                    ep.mesh.maxGroups = static_cast<uint32_t>(count);
++                } else if (tag == "air.reqd_workgroup_size" && extra->operands.size() >= 4) {
+                     uint64_t x = 0, y = 0, z = 0;
+                     if (md_is_uint(mod, extra->operands[1], x) &&
+                         md_is_uint(mod, extra->operands[2], y) &&
+@@ -531,7 +665,7 @@
+                         ep.reqd_workgroup_size[1] = static_cast<uint32_t>(y);
+                         ep.reqd_workgroup_size[2] = static_cast<uint32_t>(z);
+                     }
+-                } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
++                } else if ((tag == "air.max_total_threads_per_threadgroup" || ((ep.mesh.arity || ep.mesh.object) && tag == "air.max_work_group_size")) && extra->operands.size() >= 2) {
+                     uint64_t max_t = 0;
+                     if (md_is_uint(mod, extra->operands[1], max_t) && max_t > 0 && max_t <= 1024) {
+                         ep.max_total_threads_per_threadgroup = static_cast<uint32_t>(max_t);
+@@ -663,6 +797,8 @@
+     parse_entry_list(mod, "air.vertex", AirStage::Vertex);
+     parse_entry_list(mod, "air.fragment", AirStage::Fragment);
+     parse_entry_list(mod, "air.kernel", AirStage::Compute);
++    parse_entry_list(mod, "air.mesh", AirStage::Compute);
++    parse_entry_list(mod, "air.object", AirStage::Compute);
+     parse_entry_list(mod, "air.visible", AirStage::Visible);
+
+     return true;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -3,6 +3,7 @@
+
+ #include <cstdint>
+ #include <map>
++#include "X1EMesh.hpp"
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -345,6 +346,7 @@
+ };
+
+ struct AirEntryPointMeta {
++    x1e_mesh::Layout mesh;
+     AirStage stage = AirStage::Unknown;
+     uint32_t func_val_id = 0;
+     std::string func_name;
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EMesh.hpp b/cpp/air-to-nir/include/air_to_nir/X1EMesh.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/X1EMesh.hpp
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace x1e_mesh {
++// All offsets are 32-bit words. One group owns a count, the vertex and
++// primitive fields, and finally one index per corner (no subword races).
++struct Field {
++    std::string role, type, name, tag;
++    uint32_t ordinal = 0, offset = 0, width = 1;
++    bool primitive = false;
++};
++struct Layout {
++    uint32_t vertices = 0, primitives = 0, arity = 0, slot = 0, maxThreads = 0;
++    uint32_t vertexStride = 0, primitiveStride = 0;
++    bool object = false;
++    uint32_t control = 0, payloadBytes = 0, maxGroups = 0;
++    uint32_t payloadStride() const { return 16 + ((payloadBytes + 15) & ~15u); }
++    std::vector<Field> fields;
++    uint32_t primitiveBase() const { return 1 + vertices * vertexStride; }
++    uint32_t indexBase() const { return primitiveBase() + primitives * primitiveStride; }
++    uint32_t corners() const { return primitives * arity; }
++    uint32_t words() const { return indexBase() + corners(); }
++};
++bool inspect(const uint8_t *bytes, size_t size, const char *function, Layout &layout);
++} // namespace x1e_mesh
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -1573,7 +1573,7 @@
+         0
+     }
+
+-    /// Move only the internal pipeline, constants, bindings and dispatch.
++    /// Move the internal pipeline, binding alignment copies, constants and dispatch.
+     /// Arena indices and all previously encoded render state stay valid.
+     pub fn finish_patch_prepass(&mut self, mark: usize) -> bool {
+         let pid = self.active_pass_id;
+@@ -1587,10 +1587,17 @@
+         let added = &self.ops[mark..];
+         if !matches!(added.first(), Some(PlannedOp::BindComputePipeline { .. }))
+             || !matches!(added.last(), Some(PlannedOp::DispatchCompute { .. }))
+-            || !added[1..added.len()-1].iter().all(|op| matches!(op,
++            || !added[1..added.len()-1].iter().all(|op| match op {
+                 PlannedOp::SetComputeBindless { .. }
+                 | PlannedOp::SetGraphicsConstants { stage: 5, .. }
+-                | PlannedOp::SetShaderUbo { stage: 5, .. }))
++                | PlannedOp::SetShaderUbo { stage: 5, .. } => true,
++                // An offset such as 4 in a GPU-written indirect buffer requires
++                // a copy into aligned scratch. Keep it with its consuming dispatch.
++                PlannedOp::BlitCopyBuffer { src, dst, .. } => {
++                    self.patch_prepass_mark(src.id, dst.id) != 0
++                }
++                _ => false,
++            })
+         {
+             return false;
+         }
+@@ -8091,6 +8098,38 @@
+     }
+
+     #[test]
++    fn prepass_orders_alignment_copy_after_producer() {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        let src = NmResourceToken { id: 42, generation: 1, kind: 0, flags: 0 };
++        let dst = NmResourceToken { id: 43, ..src };
++        plan.dispatch_compute_slice([1; 3], [1; 3], None, &[(src, ACCESS_WRITE)], &[]);
++        plan.begin_render_pass(false).unwrap();
++        let mark = plan.patch_prepass_mark(src.id, 0);
++        plan.ops.push(PlannedOp::BindComputePipeline { pipeline: 1 });
++        plan.blit_copy_buffer(src, 4, dst, 0, 12);
++        plan.dispatch_compute_slice([1; 3], [1; 3], None, &[(dst, ACCESS_READ)], &[]);
++        assert!(plan.finish_patch_prepass(mark));
++        assert!(matches!(
++            &plan.ops[..],
++            [
++                PlannedOp::DispatchCompute { .. },
++                PlannedOp::ExplicitBarrier { flush_cache: true, invalidate_cache: true, .. },
++                PlannedOp::BindComputePipeline { .. },
++                PlannedOp::BlitCopyBuffer { src_offset: 4, size_bytes: 12, .. },
++                PlannedOp::DispatchCompute { .. },
++                PlannedOp::ExplicitBarrier { flush_cache: true, invalidate_cache: true, .. },
++                PlannedOp::BeginPass { .. },
++            ]
++        ));
++        plan.use_resource(src, ACCESS_WRITE);
++        let mark = plan.patch_prepass_mark(0, 0);
++        plan.ops.push(PlannedOp::BindComputePipeline { pipeline: 1 });
++        plan.blit_copy_buffer(src, 4, dst, 0, 12);
++        plan.dispatch_compute_slice([1; 3], [1; 3], None, &[(dst, ACCESS_READ)], &[]);
++        assert!(!plan.finish_patch_prepass(mark));
++    }
++
++    #[test]
+     fn patch_prepass_keeps_same_pass_writes_ordered() {
+         let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+         plan.begin_render_pass(false).unwrap();

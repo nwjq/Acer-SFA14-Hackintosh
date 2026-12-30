@@ -1,0 +1,639 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -55,6 +55,7 @@
+ #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+ #include "air_to_nir/X1EMipWrite.hpp"
++#include "air_to_nir/X1EMesh.hpp"
+ #include "air_to_nir/X1EThreadgroup.hpp"
+ #include <optional>
+ #include "air_to_nir/X1EStageInput.hpp"
+@@ -9192,7 +9193,7 @@
+
+ @interface NMV2RenderPipelineReflection : MTLRenderPipelineReflection {
+ @public
+-    NSArray<NMV2Argument *> *_vertexArguments;
++    NSArray<NMV2Argument *> *_vertexArguments, *_meshArguments, *_objectArguments;
+     NSArray<NMV2Argument *> *_fragmentArguments;
+     NSData *_vertexPluginReturnData;
+     NSData *_fragmentPluginReturnData;
+@@ -9205,8 +9206,8 @@
+ - (NSArray *)vertexBindings { return _vertexArguments ?: @[]; }
+ - (NSArray *)fragmentBindings { return _fragmentArguments ?: @[]; }
+ - (NSArray *)tileBindings { return @[]; }
+-- (NSArray *)objectBindings { return @[]; }
+-- (NSArray *)meshBindings { return @[]; }
++- (NSArray *)objectBindings { return _objectArguments ?: @[]; }
++- (NSArray *)meshBindings { return _meshArguments ?: @[]; }
+ - (NSDictionary *)performanceStatistics { return @{}; }
+ - (NSData *)fragmentPluginReturnData { return _fragmentPluginReturnData; }
+ - (NSData *)vertexPluginReturnData { return _vertexPluginReturnData; }
+@@ -9624,6 +9625,10 @@
+ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+ @public
+     MTLRenderPipelineDescriptor *_extendableDescriptor;
++    id<MTLComputePipelineState> _meshPSO, _objectPSO;
++    NMV2Function *_meshFunction, *_objectFunction;
++    x1e_mesh::Layout _mesh, _object;
++    MTLSize _meshRequired, _objectRequired;
+     MTLRenderPipelineDescriptor *_icbSource;
+     NMV2RenderPipelineState *_icbVariant, *_icbPatchVariant;
+     BOOL _allowsIndirect;
+@@ -10526,6 +10531,7 @@
+     NMV2SingleSampleResolveCopy _singleSampleResolveCopies[10];
+     uint32_t _singleSampleResolveCount;
+     NMV2RenderSlotTable *_slots;
++    NMV2ComputeCommandEncoder *_meshEncoder, *_objectEncoder;
+     // The command buffer retains useResource/useHeap objects.
+     std::vector<__unsafe_unretained id> _icbInputs;
+     NMV2Buffer *_icbTables;
+@@ -19517,13 +19523,30 @@
+ - (NSUInteger)resourceIndex { return 0; }
+ - (id)reflection {
+     NMV2RenderPipelineReflection *refl = [[NMV2RenderPipelineReflection alloc] init];
+-    refl->_vertexArguments = _vertexFunction ? [_vertexFunction _airReflectionArguments] : @[];
++    if (_meshPSO) {
++        auto filter = [](NMV2Function *fn, const x1e_mesh::Layout &m) {
++            NSMutableArray *args = [NSMutableArray array];
++            for (MTLArgument *arg in [fn _airReflectionArguments]) {
++                if (arg.type == MTLArgumentTypeBuffer && (arg.index == m.slot || arg.index == m.control)) continue;
++                [args addObject:arg];
++            }
++            return [args copy];
++        };
++        refl->_meshArguments = filter(_meshFunction, _mesh);
++        refl->_objectArguments = filter(_objectFunction, _object);
++    }
++    refl->_vertexArguments = !_meshPSO && _vertexFunction ? [_vertexFunction _airReflectionArguments] : @[];
+     refl->_fragmentArguments = _fragmentFunction ? [_fragmentFunction _airReflectionArguments] : @[];
+     refl->_vertexPluginReturnData = _vertexFunction ? [_vertexFunction _pluginReturnDataLocked] : nil;
+     refl->_fragmentPluginReturnData = _fragmentFunction ? [_fragmentFunction _pluginReturnDataLocked] : nil;
+     return refl;
+ }
+-- (BOOL)usesMeshShaderEmulation { return NO; }
++- (BOOL)usesMeshShaderEmulation { return _meshPSO != nil; }
++- (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return _mesh.maxThreads; }
++- (NSUInteger)meshThreadExecutionWidth { return _meshPSO.threadExecutionWidth; }
++- (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return _object.maxThreads; }
++- (NSUInteger)objectThreadExecutionWidth { return _objectPSO.threadExecutionWidth; }
++- (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return _meshPSO ? _object.maxGroups : 0; }
+ - (id)vertexDebugInstrumentationData { return nil; }
+ - (id)fragmentDebugInstrumentationData { return nil; }
+ - (id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function {
+@@ -19591,8 +19614,8 @@
+ }
+ // No tile, object or mesh shaders.
+ - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
+-- (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
+-- (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0, 0, 0); }
++- (MTLSize)requiredThreadsPerObjectThreadgroup { return _objectRequired; }
++- (MTLSize)requiredThreadsPerMeshThreadgroup { return _meshRequired; }
+ - (MTLRenderPipelineDescriptor *)newRenderPipelineDescriptorForSpecialization {
+     NM_V2_NOTE_UNSUPPORTED("");
+     return nil;
+@@ -33404,6 +33427,300 @@
+
+ // Emit one private compute dispatch in the current batch. The planner moves
+ // it before the render pass. Do not open a second application encoder.
++// Video conversion belongs before the render pass even when its immediate
++// consumer is a shader lowered to compute.
++- (void)_meshStage:(NMV2ComputeCommandEncoder *)cs texture:(id<MTLTexture>)texture atIndex:(NSUInteger)i {
++    if (!cs)
++        return;
++    NMV2Texture *t = nm_v2_as_texture(texture);
++    if (t && t->_videoY) {
++        if (!nm_prepare_video(self, t))
++            return;
++        cs->_convertedVideo = _convertedVideo;
++    }
++    [cs setTexture:t atIndex:i];
++}
++- (NMV2ComputeCommandEncoder *)_meshEncoder {
++    if (_ended)
++        return nil;
++    if (!_meshEncoder) {
++        _meshEncoder = [NMV2ComputeCommandEncoder new];
++        _meshEncoder->_cmdBuf = _cmdBuf;
++        _meshEncoder->_dispatchType = MTLDispatchTypeSerial;
++        _meshEncoder->_patchPrepass = YES;
++    }
++    return _meshEncoder;
++}
++- (void)setMeshBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i {
++    [[self _meshEncoder] setBytes:b length:n atIndex:i];
++}
++- (void)setMeshBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++    [[self _meshEncoder] setBuffer:b offset:o atIndex:i];
++}
++- (void)setMeshBuffers:(const id<MTLBuffer> __nullable[__nonnull])b
++               offsets:(const NSUInteger *)o
++             withRange:(NSRange)r {
++    [[self _meshEncoder] setBuffers:b offsets:o withRange:r];
++}
++- (void)setMeshBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
++    [[self _meshEncoder] setBufferOffset:o atIndex:i];
++}
++- (void)setMeshTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
++    [self _meshStage:[self _meshEncoder] texture:t atIndex:i];
++}
++- (void)setMeshTextures:(const id<MTLTexture> __nullable[__nonnull])t withRange:(NSRange)r {
++    for (NSUInteger j = 0; j < r.length; ++j)
++        [self setMeshTexture:t ? t[j] : nil atIndex:r.location + j];
++}
++- (void)setMeshSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
++    [[self _meshEncoder] setSamplerState:s atIndex:i];
++}
++- (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])s withRange:(NSRange)r {
++    [[self _meshEncoder] setSamplerStates:s withRange:r];
++}
++- (void)setMeshSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {
++    [[self _meshEncoder] setSamplerState:s lodMinClamp:a lodMaxClamp:b atIndex:i];
++}
++- (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])s
++                lodMinClamps:(const float *)a
++                lodMaxClamps:(const float *)b
++                   withRange:(NSRange)r {
++    [[self _meshEncoder] setSamplerStates:s lodMinClamps:a lodMaxClamps:b withRange:r];
++}
++- (NMV2ComputeCommandEncoder *)_objectEncoder {
++    if (_ended)
++        return nil;
++    if (!_objectEncoder) {
++        _objectEncoder = [NMV2ComputeCommandEncoder new];
++        _objectEncoder->_cmdBuf = _cmdBuf;
++        _objectEncoder->_dispatchType = MTLDispatchTypeSerial;
++        _objectEncoder->_patchPrepass = YES;
++    }
++    return _objectEncoder;
++}
++- (void)setObjectBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i {
++    [[self _objectEncoder] setBytes:b length:n atIndex:i];
++}
++- (void)setObjectBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++    [[self _objectEncoder] setBuffer:b offset:o atIndex:i];
++}
++- (void)setObjectBuffers:(const id<MTLBuffer> __nullable[__nonnull])b
++                 offsets:(const NSUInteger *)o
++               withRange:(NSRange)r {
++    [[self _objectEncoder] setBuffers:b offsets:o withRange:r];
++}
++- (void)setObjectBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
++    [[self _objectEncoder] setBufferOffset:o atIndex:i];
++}
++- (void)setObjectTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
++    [self _meshStage:[self _objectEncoder] texture:t atIndex:i];
++}
++- (void)setObjectTextures:(const id<MTLTexture> __nullable[__nonnull])t withRange:(NSRange)r {
++    for (NSUInteger j = 0; j < r.length; ++j)
++        [self setObjectTexture:t ? t[j] : nil atIndex:r.location + j];
++}
++- (void)setObjectSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
++    [[self _objectEncoder] setSamplerState:s atIndex:i];
++}
++- (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])s withRange:(NSRange)r {
++    [[self _objectEncoder] setSamplerStates:s withRange:r];
++}
++- (void)setObjectSamplerState:(id<MTLSamplerState>)s
++                  lodMinClamp:(float)a
++                  lodMaxClamp:(float)b
++                      atIndex:(NSUInteger)i {
++    [[self _objectEncoder] setSamplerState:s lodMinClamp:a lodMaxClamp:b atIndex:i];
++}
++- (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])s
++                  lodMinClamps:(const float *)a
++                  lodMaxClamps:(const float *)b
++                     withRange:(NSRange)r {
++    [[self _objectEncoder] setSamplerStates:s lodMinClamps:a lodMaxClamps:b withRange:r];
++}
++- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)i {
++    [[self _objectEncoder] setThreadgroupMemoryLength:length atIndex:i];
++}
++
++// Restore the application's slots even when a different pipeline uses
++// another pair of scratch bindings on the next draw.
++struct NMV2MeshSlot {
++    __unsafe_unretained NMV2ComputeCommandEncoder *cs;
++    uint32_t i;
++    __unsafe_unretained NMV2Buffer *buf;
++    __unsafe_unretained NMV2TransientBO *tmp;
++    uint64_t off, len;
++    uint32_t mask;
++    NMV2MeshSlot(NMV2ComputeCommandEncoder *c, uint32_t slot)
++        : cs(c), i(slot), buf(c->_boundBuffers[i]), tmp(c->_boundTransientBuffers[i]), off(c->_boundOffsets[i]),
++          len(c->_boundSizes[i]), mask(c->_csBufMask) {}
++    ~NMV2MeshSlot() {
++        cs->_boundBuffers[i] = buf;
++        cs->_boundTransientBuffers[i] = tmp;
++        cs->_boundOffsets[i] = off;
++        cs->_boundSizes[i] = len;
++        cs->_csBufMask = mask;
++        cs->_csDirtyBufMask |= 1u << i;
++    }
++};
++- (BOOL)_meshDispatch:(NMV2ComputeCommandEncoder *)cs
++             pipeline:(id<MTLComputePipelineState>)pipe
++               groups:(MTLSize)groups
++              threads:(MTLSize)threads
++                 edge:(MTLSize)edge {
++    size_t mark = 0;
++    auto ready = [&](uint64_t id) {
++        return nm_v2_batch_patch_mark(_cmdBuf->_batch, id, 0, &mark) == NM_V2_OK && mark;
++    };
++    bool safe = ready(0);
++    for (auto *buf : cs->_boundBuffers)
++        if (buf)
++            safe &= ready(buf->_res.token_id);
++    for (auto *tex : cs->_boundTextures)
++        if (tex)
++            safe &= ready(tex->_res.token_id);
++    if (!safe) {
++        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"mesh prepass depends on an earlier render write"];
++        return NO;
++    }
++    [cs _resetComputeBatchStateOnSplit];
++    [cs setComputePipelineState:pipe];
++    if (edge.width)
++        [cs dispatchThreads:edge threadsPerThreadgroup:threads];
++    else
++        [cs dispatchThreadgroups:groups threadsPerThreadgroup:threads];
++    int32_t rc = nm_v2_batch_finish_patch(_cmdBuf->_batch, mark);
++    if (rc != NM_V2_OK) {
++        [self _recordError:rc message:@"failed to schedule mesh prepass"];
++        return NO;
++    }
++    return YES;
++}
++- (void)drawMeshThreads:(MTLSize)grid
++    threadsPerObjectThreadgroup:(MTLSize)ob
++      threadsPerMeshThreadgroup:(MTLSize)mt {
++    auto size = _pipeline && _pipeline->_objectPSO ? ob : mt;
++    if (!size.width || !size.height || !size.depth) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"empty mesh threadgroup"];
++        return;
++    }
++    if (_pipeline && _pipeline->_objectPSO) {
++        if (!grid.width || !grid.height || !grid.depth)
++            return;
++        auto groups = MTLSizeMake(1 + (grid.width - 1) / size.width, 1 + (grid.height - 1) / size.height,
++                                  1 + (grid.depth - 1) / size.depth);
++        [self _meshDraw:groups object:ob mesh:mt indirect:nil offset:0 edge:grid];
++        return;
++    }
++    auto groups = MTLSizeMake(grid.width / size.width, grid.height / size.height, grid.depth / size.depth);
++    [self drawMeshThreadgroups:groups threadsPerObjectThreadgroup:ob threadsPerMeshThreadgroup:mt];
++}
++- (void)drawMeshThreadgroups:(MTLSize)groups
++    threadsPerObjectThreadgroup:(MTLSize)ob
++      threadsPerMeshThreadgroup:(MTLSize)mt {
++    [self _meshDraw:groups object:ob mesh:mt indirect:nil offset:0 edge:MTLSizeMake(0, 0, 0)];
++}
++- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buffer
++                          indirectBufferOffset:(NSUInteger)off
++                   threadsPerObjectThreadgroup:(MTLSize)ob
++                     threadsPerMeshThreadgroup:(MTLSize)mt {
++    auto b = nm_v2_as_buffer(buffer);
++    if (!b || (off & 3u) || off > b->_length || b->_length - off < 12 || !_pipeline || _pipeline->_objectPSO) {
++        [self _recordError:NM_V2_ERR_UNSUPPORTED
++                   message:@"invalid indirect mesh arguments or indirect object grid"];
++        return;
++    }
++    [self _meshDraw:MTLSizeMake(1, 1, 1) object:ob mesh:mt indirect:b offset:off edge:MTLSizeMake(0, 0, 0)];
++}
++- (void)_meshDraw:(MTLSize)groups
++           object:(MTLSize)ob
++             mesh:(MTLSize)threads
++         indirect:(NMV2Buffer *)indirect
++           offset:(NSUInteger)offset
++             edge:(MTLSize)edge {
++    if (_ended || !_slots || !groups.width || !groups.height || !groups.depth)
++        return;
++    if (!_pipeline || !_pipeline->_meshPSO) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"mesh draw requires a mesh pipeline"];
++        return;
++    }
++    auto &layout = _pipeline->_mesh;
++    auto &obj = _pipeline->_object;
++    auto fits = [](MTLSize size, NSUInteger max, MTLSize required) {
++        return size.width && size.height && size.depth && size.width <= max && size.height <= max / size.width &&
++               size.depth <= max / size.width / size.height &&
++               (!required.width ||
++                (size.width == required.width && size.height == required.height && size.depth == required.depth));
++    };
++    bool object = _pipeline->_objectPSO != nil;
++    NSUInteger capacity = object || indirect ? obj.maxGroups : 1;
++    NSUInteger limit = UINT32_MAX / 4 / layout.words() / capacity;
++    if (object)
++        limit = MIN(limit, UINT32_MAX / obj.payloadStride());
++    if (!fits(threads, layout.maxThreads, _pipeline->_meshRequired) ||
++        (object && !fits(ob, obj.maxThreads, _pipeline->_objectRequired)) ||
++        !fits(groups, limit, MTLSizeMake(0, 0, 0))) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid mesh dispatch size"];
++        return;
++    }
++    NSUInteger count = groups.width * groups.height * groups.depth, n = count * capacity;
++    NMV2Buffer *output = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:n * 4 * layout.words()
++                                                                       options:MTLResourceStorageModePrivate]);
++    if (!output) {
++        [self _recordError:NM_V2_ERR_BACKEND message:@"cannot allocate mesh output"];
++        return;
++    }
++    NMV2ComputeCommandEncoder *cs = [self _meshEncoder];
++    NMV2MeshSlot savedOutput(cs, layout.slot), savedControl(cs, layout.control);
++    MTLSize physical = MTLSizeMake(n, 1, 1);
++    if (object) {
++        NMV2ComputeCommandEncoder *os = [self _objectEncoder];
++        NMV2MeshSlot savedPayload(os, obj.slot);
++        // A group that never calls set_threadgroups_per_grid emits nothing.
++        NMV2Buffer *payload = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:count * obj.payloadStride()
++                                                                            options:MTLResourceStorageModeShared]);
++        if (!payload || !payload.contents) {
++            [self _recordError:NM_V2_ERR_BACKEND message:@"cannot allocate object payloads"];
++            return;
++        }
++        auto *bytes = (uint8_t *)payload.contents;
++        for (NSUInteger i = 0; i < count; ++i)
++            memset(bytes + i * obj.payloadStride(), 0, 16);
++        [os setBuffer:payload offset:0 atIndex:obj.slot];
++        if (![self _meshDispatch:os pipeline:_pipeline->_objectPSO groups:groups threads:ob edge:edge])
++            return;
++        [cs setBuffer:payload offset:0 atIndex:layout.control];
++        physical = MTLSizeMake(capacity, count, 1);
++    } else if (indirect) {
++        [cs setBuffer:indirect offset:offset atIndex:layout.control];
++    } else {
++        uint32_t xyz[] = {(uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth};
++        [cs setBytes:xyz length:sizeof(xyz) atIndex:layout.control];
++    }
++    [cs setBuffer:output offset:0 atIndex:layout.slot];
++    if (![self _meshDispatch:cs
++                    pipeline:_pipeline->_meshPSO
++                      groups:physical
++                     threads:threads
++                        edge:MTLSizeMake(0, 0, 0)])
++        return;
++    auto vb = _slots->vertexBuffers[0];
++    auto vt = _slots->vertexTransientBuffers[0];
++    auto vo = _slots->vertexOffsets[0], vs = _slots->vertexSizes[0];
++    auto vm = _vsBufMask;
++    [self setVertexBuffer:output offset:0 atIndex:0];
++    auto type = layout.arity == 3   ? MTLPrimitiveTypeTriangle
++                : layout.arity == 2 ? MTLPrimitiveTypeLine
++                                    : MTLPrimitiveTypePoint;
++    [self drawPrimitives:type vertexStart:0 vertexCount:n * layout.corners()];
++    _slots->vertexBuffers[0] = vb;
++    _slots->vertexTransientBuffers[0] = vt;
++    _slots->vertexOffsets[0] = vo;
++    _slots->vertexSizes[0] = vs;
++    _vsBufMask = vm;
++    _vertexBuffersDirty = YES;
++    _vsDirtyBufMask |= 1u;
++}
++
+ - (NMV2Buffer *)_planPatchDraw:(const x1e_patch::Limits &)limits
+                     arguments:(MTLDrawPatchIndirectArguments)direct
+                      indirect:(NMV2Buffer *)indirect
+@@ -37522,6 +37839,8 @@
+         switch (entry.type) {
+             case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
+             case NM_AIR_STAGE_FRAGMENT: fn->_functionType = MTLFunctionTypeFragment; break;
++            case 7: fn->_functionType = MTLFunctionTypeMesh; break;
++            case 8: fn->_functionType = MTLFunctionTypeObject; break;
+             case NM_AIR_STAGE_COMPUTE:  fn->_functionType = MTLFunctionTypeKernel; break;
+             default:                    fn->_functionType = MTLFunctionTypeVisible; break;
+         }
+@@ -39873,8 +40192,196 @@
+     });
+ }
+
++// The mesh kernel and the generated vertex function share the layout parsed
++// from AIR. Keep the original fragment function and all its resource indices.
++static NSString *nm_v2_mesh_vertex(const x1e_mesh::Layout &m) {
++    std::string decl, load, position, cull;
++    using std::to_string;
++    for (auto &f : m.fields) {
++        std::string base = f.primitive ? "p" : "v";
++        auto at = [&](unsigned n) { return "w[" + base + "+" + to_string(f.offset + n) + "u]"; };
++        if (f.role == "primitive_culled") {
++            cull = "||" + at(0) + "!=0";
++            continue;
++        }
++        std::string tag;
++        if (f.tag.empty())
++            tag = f.role;
++        else if (f.tag.compare(0, 5, "user(") == 0 && f.tag.back() == ')') {
++            auto label = f.tag.substr(5, f.tag.size() - 6);
++            if (label.empty() ||
++                label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") !=
++                    std::string::npos)
++                return nil;
++            tag = f.tag;
++        } else if (f.tag.compare(0, 10, "generated(") != 0)
++            return nil;
++        if (f.role == "position")
++            position = f.name;
++        decl += f.type + " " + f.name + (tag.empty() ? "" : " [[" + tag + "]]") + ";\n";
++        load += "o." + f.name + "=" + f.type + "(";
++        for (unsigned i = 0; i < f.width; ++i) {
++            if (i)
++                load += ",";
++            if (f.type.find("float") == 0 || f.type.find("half") == 0)
++                load += "as_type<float>(" + at(i) + ")";
++            else
++                load += at(i);
++        }
++        load += ");\n";
++    }
++    std::string primitive;
++    if (m.primitiveStride)
++        primitive = "uint p=b+" + to_string(m.primitiveBase()) + "u+prim*" + to_string(m.primitiveStride) + "u;";
++    std::string src = "#include <metal_stdlib>\nusing namespace metal;\nstruct Out{" + decl +
++                      "}; vertex Out nm_mesh_vertex(uint id [[vertex_id]],device const uint *w [[buffer(0)]]){"
++                      "uint b=(id/" +
++                      to_string(m.corners()) + "u)*" + to_string(m.words()) +
++                      "u;"
++                      "uint corner=id%" +
++                      to_string(m.corners()) + "u, prim=corner/" + to_string(m.arity) + "u;" + primitive +
++                      "Out o={};o." + position + "=float4(2,2,2,1);if(prim>=w[b]" + cull +
++                      ")return o;"
++                      "uint idx=w[b+" +
++                      to_string(m.indexBase()) + "u+corner];if(idx>=" + to_string(m.vertices) +
++                      "u)return o;"
++                      "uint v=b+1u+idx*" +
++                      to_string(m.vertexStride) + "u;" + load + "return o;}";
++    return [NSString stringWithUTF8String:src.c_str()];
++}
++
++- (id<MTLRenderPipelineState>)
++    newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)desc
++                                     options:(MTLPipelineOption)options
++                                  reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
++                                       error:(NSError **)error {
++    if (reflection)
++        *reflection = nil;
++    NMV2Function *f = (NMV2Function *)desc.meshFunction;
++    if (![f isKindOfClass:[NMV2Function class]] || f.functionType != MTLFunctionTypeMesh ||
++        desc.supportIndirectCommandBuffers || desc.binaryArchives.count ||
++        (options & MTLPipelineOptionFailOnBinaryArchiveMiss)) {
++        if (error)
++            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported mesh pipeline configuration");
++        return nil;
++    }
++    x1e_mesh::Layout layout;
++    NSData *lib = f->_metallibData;
++    NSString *vs = x1e_mesh::inspect((const uint8_t *)lib.bytes, lib.length, f->_name.UTF8String, layout)
++                       ? nm_v2_mesh_vertex(layout)
++                       : nil;
++    if (!vs) {
++        if (error)
++            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported mesh output layout");
++        return nil;
++    }
++    NMV2Function *obj = (NMV2Function *)desc.objectFunction;
++    x1e_mesh::Layout ol;
++    if (obj && (![obj isKindOfClass:[NMV2Function class]] || obj.functionType != MTLFunctionTypeObject ||
++                !x1e_mesh::inspect((const uint8_t *)obj->_metallibData.bytes, obj->_metallibData.length,
++                                   obj->_name.UTF8String, ol) ||
++                !ol.object)) {
++        if (error)
++            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported object shader");
++        return nil;
++    }
++    if (layout.payloadBytes != ol.payloadBytes ||
++        (desc.payloadMemoryLength && desc.payloadMemoryLength != ol.payloadBytes) ||
++        (desc.maxTotalThreadgroupsPerMeshGrid && ol.maxGroups &&
++         desc.maxTotalThreadgroupsPerMeshGrid != ol.maxGroups) ||
++        desc.maxTotalThreadgroupsPerMeshGrid > 1024) {
++        if (error)
++            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"incompatible mesh grid or object payload");
++        return nil;
++    }
++    ol.maxGroups = desc.maxTotalThreadgroupsPerMeshGrid ?: ol.maxGroups ?: 1024;
++    auto compile = [&](NMV2Function *fn, x1e_mesh::Layout &m, NSUInteger maximum, MTLLinkedFunctions *links) {
++        NMV2Function *kernel = nm_v2_clone_function_for_compile(fn);
++        kernel->_functionType = MTLFunctionTypeKernel;
++        MTLComputePipelineDescriptor *cs = [MTLComputePipelineDescriptor new];
++        cs.computeFunction = kernel;
++        if (links)
++            cs.linkedFunctions = links;
++        cs.maxTotalThreadsPerThreadgroup = maximum;
++        id<MTLComputePipelineState> result = [self newComputePipelineStateWithDescriptor:cs
++                                                                                 options:0
++                                                                              reflection:nil
++                                                                                   error:error];
++        NSUInteger limit = result.maxTotalThreadsPerThreadgroup;
++        if (m.maxThreads)
++            limit = MIN(limit, m.maxThreads);
++        if (maximum)
++            limit = MIN(limit, maximum);
++        m.maxThreads = (uint32_t)limit;
++        return result;
++    };
++    id<MTLComputePipelineState> object =
++        obj ? compile(obj, ol, desc.maxTotalThreadsPerObjectThreadgroup, desc.objectLinkedFunctions) : nil;
++    if (obj && !object)
++        return nil;
++    id<MTLComputePipelineState> compute =
++        compile(f, layout, desc.maxTotalThreadsPerMeshThreadgroup, desc.meshLinkedFunctions);
++    if (!compute)
++        return nil;
++    id<MTLLibrary> generated = [self newLibraryWithSource:vs options:nil error:error];
++    if (!generated)
++        return nil;
++    MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
++    if (desc.label)
++        rd.label = desc.label;
++    rd.vertexFunction = [generated newFunctionWithName:@"nm_mesh_vertex"];
++    rd.fragmentFunction = desc.fragmentFunction;
++    if (desc.fragmentLinkedFunctions)
++        rd.fragmentLinkedFunctions = desc.fragmentLinkedFunctions;
++    rd.rasterSampleCount = desc.rasterSampleCount;
++    rd.alphaToCoverageEnabled = desc.alphaToCoverageEnabled;
++    rd.alphaToOneEnabled = desc.alphaToOneEnabled;
++    rd.rasterizationEnabled = desc.rasterizationEnabled;
++    rd.maxVertexAmplificationCount = desc.maxVertexAmplificationCount;
++    rd.depthAttachmentPixelFormat = desc.depthAttachmentPixelFormat;
++    rd.stencilAttachmentPixelFormat = desc.stencilAttachmentPixelFormat;
++    for (NSUInteger i = 0; i < 8; ++i)
++        rd.colorAttachments[i] = desc.colorAttachments[i];
++    NMV2RenderPipelineState *pipeline =
++        (NMV2RenderPipelineState *)[self _newRenderPipeline:rd cache:NO error:error];
++    if (!pipeline)
++        return nil;
++    pipeline->_object = std::move(ol);
++    pipeline->_objectPSO = object;
++    pipeline->_meshFunction = f;
++    pipeline->_objectFunction = obj;
++    pipeline->_objectRequired = desc.requiredThreadsPerObjectThreadgroup;
++    pipeline->_mesh = std::move(layout);
++    pipeline->_meshPSO = compute;
++    pipeline->_meshRequired = desc.requiredThreadsPerMeshThreadgroup;
++    if (reflection)
++        *reflection = pipeline.reflection;
++    return pipeline;
++}
++- (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
++                                         options:(MTLPipelineOption)options
++                               completionHandler:
++                                   (MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
++    MTLMeshRenderPipelineDescriptor *snapshot = [descriptor copy];
++    nm_v2_dispatch_async_compile(^{
++        NSError *err = nil;
++        MTLRenderPipelineReflection *refl = nil;
++        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithMeshDescriptor:snapshot
++                                                                                options:options
++                                                                             reflection:&refl
++                                                                                  error:&err];
++        if (completionHandler)
++            completionHandler(pso, refl, err);
++    });
++}
++
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                              error:(NSError **)error {
++    return [self _newRenderPipeline:descriptor cache:YES error:error];
++}
++
++- (id<MTLRenderPipelineState>)_newRenderPipeline:(MTLRenderPipelineDescriptor *)descriptor
++                                          cache:(BOOL)cachePipeline error:(NSError **)error {
+     nm_archive::Session archive(descriptor, descriptor.binaryArchives, MTLPipelineOptionNone);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev) {
+@@ -40492,10 +40999,12 @@
+         keyBuf[4u + i * 2u] = kHexDigits[cacheDigest[i] & 0xFu];
+     }
+     NSString *cacheKey = [[NSString alloc] initWithBytes:keyBuf length:sizeof(keyBuf) encoding:NSASCIIStringEncoding];
+-    NMV2_LOCK(st) {
+-        id cached = st->_pipelineCache[cacheKey];
+-        if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
+-            return (id<MTLRenderPipelineState>)cached;
++    if (cachePipeline) {
++        NMV2_LOCK(st) {
++            id cached = st->_pipelineCache[cacheKey];
++            if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
++                return (id<MTLRenderPipelineState>)cached;
++            }
+         }
+     }
+     id<MTLBuffer> patchTable = nil;
+@@ -40900,12 +41409,14 @@
+         }
+     }
+     __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+-    NMV2_LOCK(st) {
+-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
+-            dropPipelines = st->_pipelineCache;
+-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+-        }
+-        st->_pipelineCache[cacheKey] = pso;
++    if (cachePipeline) {
++        NMV2_LOCK(st) {
++            if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
++                dropPipelines = st->_pipelineCache;
++                st->_pipelineCache = [[NSMutableDictionary alloc] init];
++            }
++            st->_pipelineCache[cacheKey] = pso;
++        }
+     }
+     dropPipelines = nil;
+     return pso;
