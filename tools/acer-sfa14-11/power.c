@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// One launchd job handles macOS power mode notifications and GPU curve writes.
+// One launchd job handles macOS power mode notifications and restores GPU and keyboard settings.
 #include "monitor/GPU.h"
+#include "monitor/KeyLight.h"
 #include <errno.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/ps/IOPowerSources.h>
@@ -16,7 +17,7 @@
 
 static const char driverKey[] = "debug.x1e_power_mode"; // 1 normal, 2 power saving
 static unsigned events, retries;
-static int curveError, modeEvent;
+static int curveError, modeEvent, lampError;
 static dispatch_source_t writes;
 static int expected = -1; // what macOS will announce because of us
 
@@ -65,6 +66,20 @@ static void panelChanged(void)
     if (sources) CFRelease(sources);
 }
 
+static int restoreLamp(void)
+{
+    int value = acerSavedLamp();
+    if (value < 0) return 0;
+    // Repeated launches for mode or GPU changes must not undo Fn+Space.
+    if (!sysctlbyname("debug.acer_keylight_boot", NULL, NULL, &value, sizeof(value))) return 0;
+    // The lid interface is registered after the lamp on this board.
+    // A working lid with no lamp control denotes an earlier kernel.
+    int lid;
+    size_t size = sizeof(lid);
+    if (errno == ENOENT && !sysctlbyname("debug.x1e_lid_open", &lid, &size, NULL, 0)) return 0;
+    return EAGAIN;
+}
+
 static void leaveSoon(void)
 {
     const unsigned seen = events;
@@ -72,8 +87,9 @@ static void leaveSoon(void)
         if (seen != events) return;
         // Let any queued panel notification win over boot reconciliation.
         if (!modeEvent) systemChanged();
-        if (curveError == EAGAIN && retries++ < 60) {
-            curveError = acerGPUApply();
+        if ((curveError == EAGAIN || lampError == EAGAIN) && retries++ < 60) {
+            if (curveError == EAGAIN) curveError = acerGPUApply();
+            if (lampError == EAGAIN) lampError = restoreLamp();
             leaveSoon();
             return;
         }
@@ -107,6 +123,7 @@ int main(void)
         leaveSoon();
     });
     curveError = acerGPUApply();
+    lampError = restoreLamp();
     leaveSoon();
     dispatch_main();
 }

@@ -33,6 +33,14 @@ if [[ ! -e "$config" ]]; then
     chown root:admin "$config"
     chmod 664 "$config"
 fi
+lamp=/Library/Preferences/org.x1e.keylight
+if [[ ! -e "$lamp" ]]; then
+    value=0
+    if [[ "$(sysctl -n debug.acer_keys 2>/dev/null || :)" == enabled=1* ]]; then value=1; fi
+    printf '%s' "$value" > "$lamp"
+    chown root:admin "$lamp"
+    chmod 664 "$lamp"
+fi
 # Do not run two owners of the same notification or settings file.
 backup=$(mktemp -d /private/var/tmp/x1e-power.XXXXXXXX)
 trap 'rm -rf "$backup"' EXIT

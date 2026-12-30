@@ -84,41 +84,22 @@ inline bool resumeSensors(volatile uint8_t *b) {
     return false;
 }
 
-// Serialize with the fan, cooling profile and standby commands. A null
-// request is a read-only status query. No external register selector.
-inline int transact(Lamp &lamp, const bool *request) {
+// Caller holds the same lock as fan, cooling and standby operations.
+template<class Action>
+inline int transact(Action action) {
     auto *shared = x1ePlatformShared();
-    if (!shared || !gX1EEcLock || !gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel")) return ENXIO;
+    if (!shared || !gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel")) return ENXIO;
+    if (__atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) return EBUSY;
     IOMemoryMap *mm = x1eEcMap();
     if (!mm) return ENOMEM;
     auto *b = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
-    IOLockLock(gX1EEcLock);
     int result = EBUSY;
-    if (!__atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) &&
-        ((rd32(b, GENI_FW_REVISION_RO) >> 8) & 255u) == GENI_PROTOCOL_I2C) {
-        bool ok = readyForLight(b) && lamp.read(b);
-        if (ok && request) ok = requestLight(b, *request, lamp);
+    if (((rd32(b, GENI_FW_REVISION_RO) >> 8) & 255u) == GENI_PROTOCOL_I2C) {
+        Lamp lamp{};
+        bool ok = readyForLight(b) && lamp.read(b) && action(b, lamp);
         result = resumeSensors(b) && ok ? 0 : EIO;
     }
-    IOLockUnlock(gX1EEcLock);
     mm->release();
     return result;
 }
-
-inline int applyLight(bool on) {
-    Lamp lamp{};
-    return transact(lamp, &on);
-}
-
-static int snapshot(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    Lamp lamp{};
-    int rc = transact(lamp, nullptr);
-    if (rc) return rc;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "enabled=%u mux=%02x pwm=%u", lamp.flag & 1u, lamp.mux, lamp.duty);
-    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
-}
 } // namespace acer_keys
-
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, acer_keys, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
-                  nullptr, 0, acer_keys::snapshot, "A", "Acer EC keyboard lighting state");

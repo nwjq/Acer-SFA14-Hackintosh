@@ -14,7 +14,7 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: FloatingPanel!
     private var closedAt = 0.0
     private var shownSymbol = ""
-    private var changes: AnyCancellable?
+    private var subscriptions = Set<AnyCancellable>()
 
     init(monitor: Monitor) { self.monitor = monitor }
 
@@ -54,7 +54,10 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
         monitor.close = { [weak self] in self?.hide() }
         monitor.onRead = { [weak self] in self?.updateItem() }
         // The section below can fold, and the message or the display size can change.
-        changes = monitor.$showMore.merge(with: monitor.$showGPU).dropFirst(2).receive(on: RunLoop.main).sink { [weak self] _ in self?.fit() }
+        monitor.$showMore.merge(with: monitor.$showGPU).dropFirst(2).receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.fit() }.store(in: &subscriptions)
+        monitor.$keyLight.map { $0 >= 0 }.removeDuplicates().dropFirst()
+            .receive(on: RunLoop.main).sink { [weak self] _ in self?.fit() }.store(in: &subscriptions)
         updateItem()
         monitor.run(visible: false)
         acerRestoreWakeBrightness()
@@ -63,6 +66,8 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.show() }
         }
     }
+
+    func applicationWillTerminate(_ notification: Notification) { monitor.saveBeforeExit() }
 
     private func updateItem() {
         guard let button = item.button else { return }

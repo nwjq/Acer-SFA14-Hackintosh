@@ -72,11 +72,35 @@ enum Curve: String { case watts, work }
 private final class Meter {
     private var state = AcerSampler()
     private let queue = DispatchQueue(label: "org.x1e.monitor.read", qos: .utility)
-    func read(fan: Bool, _ reply: @escaping (AcerReading) -> Void) {
+    private var savedLight: Int32 = -1
+
+    // Serialize periodic Fn+Space reads and clicks, including persistence.
+    private func sampleLight() -> (Int32, Int32) {
+        let value = acerKeyboardLight()
+        guard value >= 0, value != savedLight else { return (value, 0) }
+        let error = acerRememberKeyboardLight(value)
+        if error == 0 { savedLight = value }
+        return (value, error)
+    }
+
+    func read(fan: Bool, light: Bool, _ reply: @escaping (AcerReading, Int32, Int32) -> Void) {
         queue.async {
             let result = acerRead(&self.state, fan ? 1 : 0)
-            DispatchQueue.main.async { reply(result) }
+            let (value, error) = light ? self.sampleLight() : (-1, 0)
+            DispatchQueue.main.async { reply(result, value, error) }
         }
+    }
+
+    func setLight(_ on: Bool, _ reply: @escaping (Int32, Int32, Int32) -> Void) {
+        queue.async {
+            let error = acerSetKeyboardLight(on ? 1 : 0)
+            let (value, saveError) = self.sampleLight()
+            DispatchQueue.main.async { reply(value, error, saveError) }
+        }
+    }
+
+    func saveBeforeExit() {
+        queue.sync { _ = sampleLight() }
     }
 }
 
@@ -93,6 +117,9 @@ final class Monitor: ObservableObject {
     @Published var curve: Curve?
     @Published var recording: Date?
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
+    @Published var keyLight: Int32 = -1
+    @Published var settingLight = false
+    private var lightSaveFailed = false
     @Published var showGPU = false
     @Published var draft: Int32 = 0
     @Published var sending: Int32?
@@ -119,6 +146,7 @@ final class Monitor: ObservableObject {
         blank.swapped = UInt64.max
         reading = preview ?? blank
         if preview != nil {
+            keyLight = 1
             gpu = AcerGPU(requested: acerGPUDaily(), applied: acerGPUDaily(), startup: acerGPUDaily())
         } else {
             gpu = acerGPURead()
@@ -148,9 +176,11 @@ final class Monitor: ObservableObject {
         guard !readingNow else { return }
         readingNow = true
         // Reading the fan talks to the embedded controller, so skip it when nobody looks.
-        meter.read(fan: visible || label == .heat || recording != nil) { [weak self] item in
+        meter.read(fan: visible || label == .heat || recording != nil,
+                   light: !screenOff) { [weak self] item, light, error in
             guard let self else { return }
             self.readingNow = false
+            if !self.settingLight { self.applyLightReading(light, error) }
             if item.work >= 0 {
                 self.samples.removeAll { $0.date < item.time - Self.history }
                 self.samples.append(PointInTime(date: item.time, work: item.work, watts: item.systemWatts, mode: item.mode))
@@ -198,6 +228,26 @@ final class Monitor: ObservableObject {
         RunLoop.main.add(next, forMode: .common)
         timer = next
     }
+
+    private func applyLightReading(_ value: Int32, _ error: Int32) {
+        guard value >= 0 else { return }
+        if value != keyLight { keyLight = value }
+        if error != 0 && !lightSaveFailed { say("键盘背光设置未能保存（\(error)）") }
+        lightSaveFailed = error != 0
+    }
+
+    func setKeyLight(_ on: Bool) {
+        guard !settingLight else { return }
+        settingLight = true
+        meter.setLight(on) { [weak self] value, error, saveError in
+            guard let self else { return }
+            self.settingLight = false
+            self.applyLightReading(value, saveError)
+            if error != 0 || value != (on ? 1 : 0) { self.say("键盘背光切换未确认") }
+        }
+    }
+
+    func saveBeforeExit() { meter.saveBeforeExit() }
 
     func choose(_ mode: Int32) {
         let status = acerSelectMode(mode)

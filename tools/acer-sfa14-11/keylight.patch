@@ -1,10 +1,16 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -5824,3 +5824,4 @@
- #include "AcerRetimer.h"
- #include "AcerEc.h"
+@@ -5610,3 +5610,4 @@
+ #include "AcerPowerKey.h"
 +#include "AcerKeyLight.h"
- #include "AcerVideoSleep.h"
+ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+ {
+@@ -5653,4 +5654,5 @@
+     const bool key = gX1EDisplay && acer_power_key::poll(shared, x1e_sleep_enabled() &&
+         (!shared || !__atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)), gX1EDisplay->allDark());
++    if (gX1EDisplay) acer_keys::screenChanged(gX1EDisplay->allDark());
+     if (gX1ELidPollCall) {
+         uint64_t dl = 0;
 @@ -6151,4 +6152,5 @@
      sysctl_register_oid(&sysctl__debug_x1e_fastrpc_start);
      sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);

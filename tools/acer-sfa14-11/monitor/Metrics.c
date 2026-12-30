@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Metrics.h"
+#include "KeyLight.h"
 #include <CoreFoundation/CFNumber.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
@@ -17,6 +18,28 @@ static int integer(const char *key) {
     int value = -1;
     size_t n = sizeof(value);
     return !sysctlbyname(key, &value, &n, NULL, 0) && n == sizeof(value) ? value : -1;
+}
+
+static const char lampKey[] = "debug.acer_keylight";
+
+int acerKeyboardLight(void) {
+    return integer(lampKey);
+}
+
+int acerSetKeyboardLight(int on) {
+    if (on != 0 && on != 1) return EINVAL;
+    return sysctlbyname(lampKey, NULL, NULL, &on, sizeof(on)) ? errno : 0;
+}
+
+int acerRememberKeyboardLight(int on) {
+    if (on != 0 && on != 1) return EINVAL;
+    if (acerSavedLamp() == on) return 0;
+    int fd = acerLampFile(O_WRONLY);
+    if (fd < 0) return errno;
+    char c = '0' + on;
+    int error = write(fd, &c, 1) == 1 ? 0 : EIO;
+    close(fd);
+    return error;
 }
 
 int acerSelectMode(int mode) {

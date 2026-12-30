@@ -215,6 +215,17 @@ struct Panel: View {
                 modeButton(1, "正常", "bolt.fill", blue, "按负载动态提速，优先流畅")
                 modeButton(2, "省电", "leaf.fill", mint, "优先降低 CPU 和 GPU 频率，风扇策略改为节能，同时打开系统的低电量模式")
             }
+            if model.keyLight >= 0 {
+                HStack(spacing: 8) {
+                    icon("keyboard", model.keyLight == 1 ? blue : soft, 14)
+                    Text("键盘背光").font(body13)
+                    Spacer()
+                    Text("Fn + 空格").font(small).foregroundStyle(faint)
+                    Toggle("键盘背光", isOn: Binding(get: { model.keyLight == 1 }, set: model.setKeyLight))
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                        .disabled(model.settingLight)
+                }.padding(.horizontal, 3)
+            }
         }
     }
 

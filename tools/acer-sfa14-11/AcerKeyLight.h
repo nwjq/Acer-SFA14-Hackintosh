@@ -3,146 +3,90 @@
 #include "AcerKeyLightState.h"
 #include "AcerKeyLightProbe.h"
 
-// The HID handler only publishes a request. Perform I2EC traffic on a
-// worker, serialized with the existing cooling and standby operations.
-class AcerKeyLight : public IOHIDDevice {
-    OSDeclareDefaultStructors(AcerKeyLight);
-    IOLock *lock = nullptr;
-    acer_keys::State state;
-    thread_call_t worker = nullptr;
-    bool pending = false, stopping = false;
-    bool requested = false;
+namespace acer_keys {
+static State state;
+static bool registered;
 
-    static void apply(thread_call_param_t arg, thread_call_param_t) {
-        auto *dev = static_cast<AcerKeyLight *>(arg);
-        IOLockLock(dev->lock);
-        unsigned retry = 0;
-        while (!dev->stopping) {
-            const bool on = dev->requested;
-            IOLockUnlock(dev->lock);
-            const int rc = acer_keys::applyLight(on);
-            if (rc && retry < 2) IOSleep(45);
-            IOLockLock(dev->lock);
-            if (on != dev->requested) {
-                retry = 0;
-                continue;
-            }
-            if (rc && ++retry < 3) continue;
-            if (!rc) dev->setProperty("LightApplied", on ? kOSBooleanTrue : kOSBooleanFalse);
-            dev->setProperty("LightError", static_cast<uint32_t>(rc), 32);
-            break;
-        }
-        dev->pending = false;
-        IOLockUnlock(dev->lock);
+// Run on the existing lid worker. No EC traffic while screen state is
+// steady, and no new wakeups. Keep the setting through a failed wake.
+static void screenChanged(bool dark) {
+    static bool lastDark = false;
+    static unsigned attempts = 0;
+    if (!gX1EEcLock) return;
+    if (lastDark != dark) {
+        lastDark = dark;
+        attempts = 3;
     }
+    if (!attempts) return;
+    IOLockLock(gX1EEcLock);
+    int rc = transact([&](volatile uint8_t *b, Lamp &lamp) {
+        return state.screen(dark, lamp.flag & 1, [&](bool on) { return requestLight(b, on, lamp); });
+    });
+    IOLockUnlock(gX1EEcLock);
+    if (!rc) attempts = 0;
+    else if (rc != EBUSY) --attempts;
+}
 
-public:
-    void cancelLight() {
-        IOLockLock(lock);
-        stopping = true;
-        IOLockUnlock(lock);
-        thread_call_cancel_wait(worker);
+// Sysctl copies to and from user space outside the bus lock. Return the
+// remembered setting during display sleep, never persist a temporary off.
+static int control(struct sysctl_oid *oid, void *, int startup, struct sysctl_req *req) {
+    if (!gX1EEcLock) return ENXIO;
+    int value = -1, rc = 0;
+    if (!req->newptr || req->oldptr) {
+        IOLockLock(gX1EEcLock);
+        if (state.blanked >= 0) value = state.blanked;
+        else rc = transact([&](volatile uint8_t *, Lamp &lamp) {
+            value = lamp.flag & 1;
+            return lamp.matches(value != 0);
+        });
+        IOLockUnlock(gX1EEcLock);
+        if (rc) return rc;
     }
-    void free() override {
-        if (worker) thread_call_free(worker);
-        if (lock) IOLockFree(lock);
-        IOHIDDevice::free();
-    }
-    bool initLight() {
-        if (!IOHIDDevice::init()) return false;
-        lock = IOLockAlloc();
-        if (!lock) return false;
-        worker = thread_call_allocate(apply, this);
-        if (!worker) return false;
-        setProperty("Built-In", kOSBooleanTrue);
-        setProperty("HIDDefaultBehavior", kOSBooleanTrue);
-        setProperty("KeyboardUniqueID", 0x048d8987ULL, 32);
+    rc = sysctl_handle_int(oid, &value, 0, req);
+    if (rc || !req->newptr) return rc;
+    if (value != 0 && value != 1) return EINVAL;
+    IOLockLock(gX1EEcLock);
+    state.choose(value, startup, [&](bool on) {
+        rc = transact([&](volatile uint8_t *b, Lamp &lamp) { return requestLight(b, on, lamp); });
+        return rc == 0;
+    });
+    IOLockUnlock(gX1EEcLock);
+    return rc;
+}
+
+static int snapshot(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gX1EEcLock) return ENXIO;
+    char buf[64];
+    IOLockLock(gX1EEcLock);
+    int rc = transact([&](volatile uint8_t *, Lamp &lamp) {
+        snprintf(buf, sizeof(buf), "enabled=%u mux=%02x pwm=%u", lamp.flag & 1u, lamp.mux, lamp.duty);
         return true;
-    }
-    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
-        static const uint8_t desc[] = {
-            0x06,0,0xff,0x09,0x0f,0xa1,1,
-            0x85,1,0x67,0xe1,0,0,1,0x55,0x0d,0x06,0x70,0xff,
-            9,1,0x15,0,0x26,0x44,0x39,0x75,32,0x95,1,0xb1,0x42,
-            9,2,0x66,1,0x10,0x55,0x0d,0x15,0,0x27,255,255,0,0,0xb1,0x42,
-            0x85,3,9,3,0x15,0,0x25,1,0x75,8,0xb1,0x42,
-            9,4,0x66,1,0x10,0x55,0x0d,0x15,0,0x27,255,255,0,0,0x75,32,0xb1,0x42,0xc0
-        };
-        if(!out) return kIOReturnBadArgument;
-        *out=IOBufferMemoryDescriptor::withBytes(desc,sizeof(desc), kIODirectionOutIn);
-        return *out ? kIOReturnSuccess : kIOReturnNoMemory;
-    }
-    // 26C62 binds CoreBrightness to this virtual lighting interface.
-    // Using the I2C keyboard's own VID/PID gave zero backlight devices.
-    OSString *newTransportString() const override { return OSString::withCString("USB"); }
-    OSString *newManufacturerString() const override { return OSString::withCString("Acer"); }
-    OSString *newProductString() const override { return OSString::withCString("Keyboard Backlight"); }
-    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x05acULL,32); }
-    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x0342ULL,32); }
-    OSNumber *newReportIntervalNumber() const override { return OSNumber::withNumber(8000ULL,32); }
-    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0xff00ULL,32); }
-    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x0fULL,32); }
-    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
-        if (!report || type != kIOHIDReportTypeFeature) return kIOReturnUnsupported;
-        const auto id = static_cast<uint8_t>(options);
-        const auto len = acer_keys::State::size(id);
-        if (!len) return kIOReturnUnsupported;
-        if (report->getLength() < len) return kIOReturnNoSpace;
-        uint8_t bytes[9];
-        IOLockLock(lock);
-        const bool valid = state.read(id, bytes, sizeof(bytes));
-        IOLockUnlock(lock);
-        return valid && report->writeBytes(0, bytes, len) == len ? kIOReturnSuccess : kIOReturnIOError;
-    }
+    });
+    IOLockUnlock(gX1EEcLock);
+    if (rc) return rc;
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+} // namespace acer_keys
 
-    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits) override {
-        if (!report || type != kIOHIDReportTypeFeature) return kIOReturnUnsupported;
-        uint8_t bytes[9];
-        const auto len = report->getLength();
-        if (len > sizeof(bytes) || report->readBytes(0, bytes, len) != len) return kIOReturnBadArgument;
-        IOLockLock(lock);
-        const bool valid = state.update(bytes, len);
-        if (valid) {
-            setProperty("LightRequest", state.brightness, 32);
-            setProperty("LightEnabled", state.enabled ? kOSBooleanTrue : kOSBooleanFalse);
-            setProperty("LightTarget", state.output(), 32);
-            requested = state.lit();
-            if (!pending && !stopping) {
-                pending = true;
-                uint64_t deadline;
-                // CoreBrightness can send level and power separately.
-                clock_interval_to_deadline(12, kMillisecondScale, &deadline);
-                thread_call_enter_delayed(worker, deadline);
-            }
-        }
-        IOLockUnlock(lock);
-        return valid ? kIOReturnSuccess : kIOReturnBadArgument;
-    }
-};
-OSDefineMetaClassAndStructors(AcerKeyLight, IOHIDDevice);
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, acer_keys, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+                  nullptr, 0, acer_keys::snapshot, "A", "Acer EC keyboard lighting state");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, acer_keylight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, acer_keys::control, "I", "Acer keyboard backlight (0 off, 1 on)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, acer_keylight_boot, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+                  nullptr, 1, acer_keys::control, "I", "Restore Acer keyboard backlight once at startup");
 
-static AcerKeyLight *gAcerKeyLight;
 static void startKeyLight(IOService *provider) {
-    if (gAcerKeyLight || !provider || !provider->getProperty("AcerPanel")) return;
-    AcerKeyLight *dev = OSTypeAlloc(AcerKeyLight);
-    if (!dev) return;
-    if (dev->initLight() && dev->attach(provider)) {
-        if (dev->start(provider)) {
-            gAcerKeyLight = dev;
-            sysctl_register_oid(&sysctl__debug_acer_keys);
-            dev->registerService();
-            IOService::publishResource("KeyboardBacklight");
-            return;
-        }
-        dev->detach(provider);
-    }
-    dev->release();
+    if (acer_keys::registered || !provider || !provider->getProperty("AcerPanel")) return;
+    sysctl_register_oid(&sysctl__debug_acer_keys);
+    sysctl_register_oid(&sysctl__debug_acer_keylight);
+    sysctl_register_oid(&sysctl__debug_acer_keylight_boot);
+    acer_keys::registered = true;
 }
 
 static void stopKeyLight() {
-    if (!gAcerKeyLight) return;
+    if (!acer_keys::registered) return;
+    sysctl_unregister_oid(&sysctl__debug_acer_keylight_boot);
+    sysctl_unregister_oid(&sysctl__debug_acer_keylight);
     sysctl_unregister_oid(&sysctl__debug_acer_keys);
-    gAcerKeyLight->cancelLight();
-    gAcerKeyLight->terminate();
-    OSSafeReleaseNULL(gAcerKeyLight);
+    acer_keys::registered = false;
 }
