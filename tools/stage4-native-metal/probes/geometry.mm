@@ -404,6 +404,7 @@ static void features() {
                      "supportsTileShaders",
                      "supportsRasterOrderGroups",
                      "supportsShaderBarycentricCoordinates",
+                     "supportsPullModelInterpolation",
                      "supportsRaytracing",
                      "supportsDynamicLibraries",
                      "supportsVertexAmplification",

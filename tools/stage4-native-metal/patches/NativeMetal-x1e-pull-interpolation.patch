@@ -1,0 +1,167 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -5,6 +5,15 @@
+ // Stage-in attributes belong to the pipeline, not to MTLFunction.
+ // Keep the descriptor available only for the synchronous compiler invocation.
+ namespace x1e_stage {
++struct SamplePosition { float x, y; };
++inline constexpr SamplePosition samplePosition(uint32_t count, uint32_t i) {
++    constexpr SamplePosition two[] = {{.75f, .75f}, {.25f, .25f}};
++    constexpr SamplePosition four[] = {{.375f, .125f}, {.875f, .375f}, {.125f, .625f}, {.625f, .875f}};
++    if (count == 2 && i < 2) return two[i];
++    if (count == 4 && i < 4) return four[i];
++    return {.5f, .5f};
++}
++
+ enum class Kind : uint32_t { UInt, Int, UNorm, SNorm, Float, BGRA, U1010102, S1010102, RG11B10, RGB9E5 };
+ // Framebuffer fetch is fragment-only. The compute set can therefore use
+ // descriptor 192 for a GPU-resident MTLStageInRegionIndirectArguments.
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -284,6 +284,7 @@
+     AirInterpMode interp = AirInterpMode::Smooth;
+     bool sample_interp = false;
+     bool centroid_interp = false;
++    bool pull_interp = false;
+     std::string stage_io_tag;    // e.g. "generated(2uvDv2_f)" or "user(locn0)"
+     std::string type_name;
+     std::string arg_name;
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -350,6 +350,8 @@
+             arg.unused = true;
+         } else if (key == "air.flat") {
+             arg.interp = AirInterpMode::Flat;
++        } else if (key == "air.interpolation_function") {
++            arg.pull_interp = true;
+         } else if (key == "air.no_perspective") {
+             arg.interp = AirInterpMode::NoPerspective;
+         } else if (key == "air.perspective") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -35,6 +35,7 @@
+     Texture,
+     Sampler,
+     InlineSampler,
++    Interpolant,
+     ArgumentBuffer,
+     VisibleFuncTable,
+     VisibleFuncPtr,
+@@ -57,6 +58,7 @@
+         case PtrKind::Texture: return "Texture";
+         case PtrKind::Sampler: return "Sampler";
+         case PtrKind::InlineSampler: return "InlineSampler";
++        case PtrKind::Interpolant: return "Interpolant";
+         case PtrKind::ArgumentBuffer: return "ArgumentBuffer";
+         case PtrKind::VisibleFuncTable: return "VisibleFuncTable";
+         case PtrKind::VisibleFuncPtr: return "VisibleFuncPtr";
+@@ -1959,6 +1961,41 @@
+         return bary;
+     }
+
++    nir_def *sample_position(nir_def *sample) {
++        const uint32_t count = opts_.single_sample ? 1u : opts_.raster_sample_count;
++        auto point = [&](uint32_t i) {
++            auto p = x1e_stage::samplePosition(count, i);
++            return nir_vec2(&b_, nir_imm_float(&b_, p.x), nir_imm_float(&b_, p.y));
++        };
++        nir_def *id = as_u32(sample);
++        nir_def *pos = point(0);
++        for (uint32_t i = 1; i < count; ++i)
++            pos = nir_bcsel(&b_, nir_ieq_imm(&b_, id, i), point(i), pos);
++        return pos;
++    }
++
++    nir_def *load_ij_at(nir_def *pos, unsigned interp) {
++        // Metal measures within the pixel from top left. NIR offsets are relative to center.
++        nir_def *delta = nir_fsub(&b_, pos, nir_imm_float(&b_, 0.5f));
++        if (interp == INTERP_MODE_SMOOTH) {
++            // On X1-85 IJ_PERSP_CENTER_RHW already supplies reciprocal clip W.
++            // The linear planes are (i/W, j/W, 1/W). Evaluate all three at
++            // the requested point before doing the perspective divide.
++            b_.shader->info.fs.needs_coarse_quad_helper_invocations = true;
++            nir_def *center = load_ij(AirArgMeta{}, interp);
++            nir_def *rhw = nir_load_persp_center_rhw_ir3(&b_, 32);
++            nir_def *plane = nir_fmul(&b_, nir_vec3(&b_, nir_channel(&b_, center, 0),
++                nir_channel(&b_, center, 1), nir_imm_float(&b_, 1)), rhw);
++            nir_def *v = nir_fmad(&b_, nir_ddx(&b_, plane), nir_channel(&b_, delta, 0), plane);
++            v = nir_fmad(&b_, nir_ddy(&b_, plane), nir_channel(&b_, delta, 1), v);
++            return nir_fdiv(&b_, nir_channels(&b_, v, 3), nir_channel(&b_, v, 2));
++        } else {
++            struct _nir_load_barycentric_at_offset_indices bi{};
++            bi.interp_mode = interp;
++            return _nir_build_load_barycentric_at_offset(&b_, 32, delta, bi);
++        }
++    }
++
+     // A7xx rotates the triangle before setting up its IJ interpolation
+     // planes. A flat copy of the first vertex and a screen-linear copy of
+     // NDC let us evaluate the linear weights there and undo that rotation.
+@@ -2673,7 +2710,12 @@
+                 if (starts_with(arg.stage_io_tag, "user(") || starts_with(arg.stage_io_tag, "generated(")) {
+                     meta_.input_name_by_slot[vslot] = arg.stage_io_tag;
+                 }
+-                if (imode == INTERP_MODE_FLAT) {
++                if (arg.pull_interp) {
++                    // AIR passes an opaque interpolant. Each use chooses its own evaluation position.
++                    av.is_ptr = true;
++                    av.ptr.kind = PtrKind::Interpolant;
++                    av.ptr.metal_index = loc;
++                } else if (imode == INTERP_MODE_FLAT) {
+                     // On Adreno A6XX/A7XX, VPC always carries 32-bit values and flat.b cannot
+                     // downconvert f32->f16 (Mesa ir3_nir.c:1012-1018). Load flat <32-bit varyings
+                     // as 32-bit and narrow in NIR (v8 / #403).
+@@ -5948,5 +5990,49 @@
+                                      : nir_imm_int(&b_, static_cast<int>(off));
+                 if (!lower_store(dp, bv, 1)) return false;
+             }
++            return true;
++        }
++
++        if (starts_with(name, "air.get_sample_position.")) {
++            if (entry_.stage != AirStage::Fragment || args.empty() || !args[0].ssa)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "sample position outside fragment shader");
++            out.type_id = inst.type_id;
++            out.ssa = sample_position(args[0].ssa);
++            return true;
++        }
++        if (starts_with(name, "air.interpolate_")) {
++            uint32_t nc = 0, bs = 0;
++            bool fp = false;
++            if (entry_.stage != AirStage::Fragment || args.empty() || !args[0].is_ptr ||
++                args[0].ptr.kind != PtrKind::Interpolant || !get_vec_info(inst.type_id, nc, bs, fp) ||
++                !fp || nc < 1 || nc > 4 || (bs != 16 && bs != 32))
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid interpolant: " + name);
++            const uint32_t loc = args[0].ptr.metal_index;
++            const unsigned interp = contains(name, "_no_perspective.")
++                ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
++            nir_def *ij = nullptr;
++            if (starts_with(name, "air.interpolate_center_") || starts_with(name, "air.interpolate_centroid_")) {
++                AirArgMeta mode{};
++                mode.centroid_interp = starts_with(name, "air.interpolate_centroid_");
++                ij = load_ij(mode, interp);
++            } else {
++                if (args.size() != 2 || !args[1].ssa)
++                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "missing interpolation position");
++                nir_def *pos = args[1].ssa;
++                if (starts_with(name, "air.interpolate_sample_")) {
++                    pos = sample_position(pos);
++                } else if (!starts_with(name, "air.interpolate_offset_") || pos->num_components != 2 ||
++                           pos->bit_size != 32) {
++                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid interpolation position");
++                }
++                ij = load_ij_at(pos, interp);
++            }
++            struct _nir_load_interpolated_input_indices idx{};
++            idx.base = loc;
++            idx.dest_type = nir_alu_type_for(inst.type_id);
++            idx.io_semantics.location = VARYING_SLOT_VAR0 + loc;
++            idx.io_semantics.num_slots = 1;
++            out.type_id = inst.type_id;
++            out.ssa = _nir_build_load_interpolated_input(&b_, nc, bs, ij, nir_imm_int(&b_, 0), idx);
+             return true;
+         }

@@ -11,7 +11,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input tessellation depth_bounds barycentric multisample mip_stores mip_writes_threadgroup
+probes=(geometry stage_input tessellation depth_bounds barycentric interpolants multisample mip_stores mip_writes_threadgroup
         argument_buffers shader_results command_buffers)
 for probe in "${probes[@]}"; do
     xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal -framework IOSurface \
@@ -30,7 +30,7 @@ run() {
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
-        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
+        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
         count=$(grep -c '^PASS ' geometry.log || true)
         printf 'geometry passes = %s\n' "$count"
     else
@@ -78,7 +78,7 @@ if [ "$1" = write ]; then
     grep -q '^GPU Apple' geometry.log || { echo 'Expected an Apple GPU for reference images' >&2; exit 1; }
 else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
-                      supportsShaderBarycentricCoordinates supportsDepthBoundsTesting supportsArgumentBuffers \
+                      supportsShaderBarycentricCoordinates supportsPullModelInterpolation supportsDepthBoundsTesting supportsArgumentBuffers \
                       supportsMSAADepthResolve supportsMSAADepthResolveFilter \
                       supportsMSAAStencilResolve supportsMSAAStencilResolveFilter; do
         grep -qx "$capability=1" geometry.log || { echo "Missing $capability" >&2; exit 1; }
@@ -92,6 +92,7 @@ if [ "$1" = check ]; then
     run depth_bounds 18
 fi
 run barycentric 109
+run interpolants 41
 run multisample 198
 run mip_stores 100
 run mip_writes_threadgroup 10

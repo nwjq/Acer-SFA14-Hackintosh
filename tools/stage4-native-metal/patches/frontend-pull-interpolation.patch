@@ -1,0 +1,36 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -33584,20 +33584,9 @@
+ }
+ - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
+     if (!positions || count == 0) return;
+-    if (count == 1) {
+-        positions[0] = MTLSamplePositionMake(0.5f, 0.5f);
+-    } else if (count == 2) {
+-        positions[0] = MTLSamplePositionMake(0.75f, 0.75f);
+-        positions[1] = MTLSamplePositionMake(0.25f, 0.25f);
+-    } else if (count == 4) {
+-        positions[0] = MTLSamplePositionMake(0.375f, 0.125f);
+-        positions[1] = MTLSamplePositionMake(0.875f, 0.375f);
+-        positions[2] = MTLSamplePositionMake(0.125f, 0.625f);
+-        positions[3] = MTLSamplePositionMake(0.625f, 0.875f);
+-    } else {
+-        for (NSUInteger i = 0; i < count; ++i) {
+-            positions[i] = MTLSamplePositionMake(0.5f, 0.5f);
+-        }
++    for (NSUInteger i = 0; i < count; ++i) {
++        const auto p = x1e_stage::samplePosition((uint32_t)count, (uint32_t)i);
++        positions[i] = MTLSamplePositionMake(p.x, p.y);
+     }
+ }
+ - (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
+@@ -33686,7 +33675,7 @@
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+ - (BOOL)areBarycentricCoordsSupported { return YES; }
+ - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+-- (BOOL)supportsPullModelInterpolation { return NO; }
++- (BOOL)supportsPullModelInterpolation { return YES; }
+ - (BOOL)supportsDynamicLibraries { return NO; }
+ - (BOOL)supportsRenderDynamicLibraries { return NO; }
+ - (BOOL)supportsRaytracing { return NO; }
