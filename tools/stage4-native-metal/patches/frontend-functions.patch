@@ -1,0 +1,249 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -58,6 +58,7 @@
+ #include "air_to_nir/X1EThreadgroup.hpp"
+ #include <optional>
+ #include "air_to_nir/X1EStageInput.hpp"
++#include "air_to_nir/X1EVisible.hpp"
+ #include "air_to_nir/X1EPatchTable.hpp"
+ #include "X1EMetalPackCache.hpp"
+ #include <os/log.h>
+@@ -9387,6 +9388,7 @@
+     __weak id<MTLDevice> _device;
+     NSUInteger _functionCount;
+     NSMutableArray *_entries;
++    id<MTLBuffer> _selectors;
+ }
+ @property(copy, nullable) NSString *label;
+ @end
+@@ -9516,6 +9518,7 @@
+ };
+ @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
+ @public
++    MTLComputePipelineDescriptor *_extendableDescriptor;
+     BOOL _allowsIndirect;
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+@@ -9600,6 +9603,7 @@
+
+ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+ @public
++    MTLRenderPipelineDescriptor *_extendableDescriptor;
+     BOOL _allowsIndirect;
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+@@ -18393,8 +18397,8 @@
+     [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atIndex:(NSUInteger)index {
+-    (void)visibleFunctionTable;
+-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
++    const uint64_t handle = visibleFunctionTable ? visibleFunctionTable.gpuResourceID._impl : 0;
++    [self _writeHandle:handle expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])visibleFunctionTables withRange:(NSRange)range {
+     for (NSUInteger i = 0; i < range.length; ++i) {
+@@ -19008,10 +19012,16 @@
+
+ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> device,
+                                                                   MTLVisibleFunctionTableDescriptor *descriptor) {
+-    if (!descriptor) return nil;
++    if (!descriptor || !descriptor.functionCount || descriptor.functionCount >= UINT32_MAX / 4) return nil;
+     NMV2VisibleFunctionTable *vft = [[NMV2VisibleFunctionTable alloc] init];
+     vft->_device = device;
+     vft->_functionCount = descriptor.functionCount;
++    vft->_selectors = [device newBufferWithLength:(descriptor.functionCount + 1) * 4
++                                         options:MTLResourceStorageModeShared];
++    if (!vft->_selectors || !vft->_selectors.contents) return nil;
++    // Word zero bounds checks argument-buffer loads through the raw GPU address.
++    memset(vft->_selectors.contents, 0, vft->_selectors.length);
++    *(uint32_t *)vft->_selectors.contents = (uint32_t)descriptor.functionCount;
+     vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
+     for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
+         [vft->_entries addObject:[NSNull null]];
+@@ -19029,11 +19039,19 @@
+ - (MTLResourceOptions)unfilteredResourceOptions { return MTLResourceStorageModeShared; }
+ - (NSUInteger)protectionOptions { return 0; }
+ - (uint64_t)allocationID { return _globalTraceObjectID; }
+-- (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
+-- (NSUInteger)allocatedSize { return _functionCount * 8u; }
++- (MTLResourceID)gpuResourceID { return MTLResourceID{_selectors.gpuAddress}; }
++- (NSUInteger)allocatedSize { return _selectors.allocatedSize; }
+ - (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
+     if (index >= _functionCount || !_entries) return;
++    uint32_t idValue = 0;
++    if (function) {
++        if (![function isKindOfClass:[NMV2FunctionHandle class]] || function.device != _device) return;
++        auto *handle = (NMV2FunctionHandle *)function;
++        if (!handle->_name.length) return;
++        idValue = x1e_visible::tag(handle->_name.UTF8String);
++    }
+     _entries[index] = function ? (id)function : (id)[NSNull null];
++    ((uint32_t *)_selectors.contents)[index + 1] = idValue;
+ }
+ - (void)setFunctions:(const id<MTLFunctionHandle> __nullable [__nonnull])functions
+            withRange:(NSRange)range {
+@@ -19284,12 +19302,22 @@
+     (void)descriptor;
+     return nil;
+ }
+-// Binary functions cannot be linked into an existing pipeline (supportsFunctionPointers == NO).
++// Metal's incremental API creates a distinct immutable pipeline. Recompile
++// from AIR with the enlarged link set and preserve the original descriptor.
++static MTLLinkedFunctions *nm_v2_append_binary(MTLLinkedFunctions *linked, NSArray *extra) {
++    MTLLinkedFunctions *result = linked ? [linked copy] : [MTLLinkedFunctions new];
++    result.binaryFunctions = [(result.binaryFunctions ?: @[]) arrayByAddingObjectsFromArray:extra];
++    return result;
++}
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
+                                                                               error:(NSError **)error {
+-    (void)functions;
+-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+-    return nil;
++    if (!_extendableDescriptor || !functions) {
++        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"pipeline does not allow incremental linking");
++        return nil;
++    }
++    MTLComputePipelineDescriptor *d = [_extendableDescriptor copy];
++    d.linkedFunctions = nm_v2_append_binary(d.linkedFunctions, functions);
++    return [_device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
+                                                                     error:(NSError **)error {
+@@ -19373,7 +19401,7 @@
+ }
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
+                                                                stage:(MTLRenderStages)stage {
+-    (void)stage;
++    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment) return nil;
+     return nm_v2_new_visible_function_table(_device, descriptor);
+ }
+ - (void)dealloc {
+@@ -19407,12 +19435,20 @@
+     (void)descriptor; (void)stage;
+     return nil;
+ }
+-// Binary functions cannot be linked into an existing pipeline (supportsFunctionPointersFromRender == NO).
+-- (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(id)functions
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(MTLRenderPipelineFunctionsDescriptor *)functions
+                                                                             error:(NSError **)error {
+-    (void)functions;
+-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
+-    return nil;
++    MTLRenderPipelineDescriptor *d = [_extendableDescriptor copy];
++    NSArray *vs = functions.vertexAdditionalBinaryFunctions;
++    NSArray *fs = functions.fragmentAdditionalBinaryFunctions;
++    if (!functions || !d || functions.tileAdditionalBinaryFunctions.count ||
++        (vs.count && !d.supportAddingVertexBinaryFunctions) ||
++        (fs.count && !d.supportAddingFragmentBinaryFunctions)) {
++        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"incremental linking not enabled for this stage");
++        return nil;
++    }
++    if (vs.count) d.vertexLinkedFunctions = nm_v2_append_binary(d.vertexLinkedFunctions, vs);
++    if (fs.count) d.fragmentLinkedFunctions = nm_v2_append_binary(d.fragmentLinkedFunctions, fs);
++    return [_device newRenderPipelineStateWithDescriptor:d error:error];
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(id)functions error:(NSError **)error {
+     (void)functions;
+@@ -28446,6 +28482,9 @@
+ - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable
+                   atBufferIndex:(NSUInteger)bufferIndex {
+     if (bufferIndex >= kNMV2MaxComputeBufferSlots) return;
++    if (visibleFunctionTable && ![visibleFunctionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
++    auto *table = (NMV2VisibleFunctionTable *)visibleFunctionTable;
++    [self setBuffer:table ? table->_selectors : nil offset:0 atIndex:bufferIndex];
+     const uint32_t bit = 1u << (uint32_t)bufferIndex;
+     if (!visibleFunctionTable) {
+         if (!_boundVFTs[bufferIndex]) return;
+@@ -28454,7 +28493,6 @@
+         _csBindlessDirty = YES;
+         return;
+     }
+-    if (![visibleFunctionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
+     if (_boundVFTs[bufferIndex] == visibleFunctionTable) return;
+     _boundVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)visibleFunctionTable;
+     _csVftMask |= bit;
+@@ -28539,6 +28577,9 @@
+ }
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
++    if ([resource isKindOfClass:[NMV2VisibleFunctionTable class]]) {
++        resource = ((NMV2VisibleFunctionTable *)resource)->_selectors;
++    }
+     if ([resource isKindOfClass:[NMV2IndirectList class]]) {
+         if (!(usage & MTLResourceUsageWrite) && !nm_icb::canEncode((NMV2IndirectList *)resource)) return;
+         resource = nm_icb::backing((NMV2IndirectList *)resource);
+@@ -30777,13 +30818,15 @@
+ - (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable
+                         atBufferIndex:(NSUInteger)bufferIndex {
+     if (_ended || !_slots || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
++    if (functionTable && ![functionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
++    auto *table = (NMV2VisibleFunctionTable *)functionTable;
++    [self setVertexBuffer:table ? table->_selectors : nil offset:0 atIndex:bufferIndex];
+     const uint32_t bit = 1u << (uint32_t)bufferIndex;
+     if (!functionTable) {
+         _slots->vertexVFTs[bufferIndex] = nil;
+         _vsVftMask &= ~bit;
+         return;
+     }
+-    if (![functionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
+     _slots->vertexVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)functionTable;
+     _vsVftMask |= bit;
+     nm_v2_cb_retain_fast(_cmdBuf, functionTable);
+@@ -30943,13 +30986,15 @@
+ - (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable
+                           atBufferIndex:(NSUInteger)bufferIndex {
+     if (_ended || !_slots || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
++    if (functionTable && ![functionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
++    auto *table = (NMV2VisibleFunctionTable *)functionTable;
++    [self setFragmentBuffer:table ? table->_selectors : nil offset:0 atIndex:bufferIndex];
+     const uint32_t bit = 1u << (uint32_t)bufferIndex;
+     if (!functionTable) {
+         _slots->fragmentVFTs[bufferIndex] = nil;
+         _fsVftMask &= ~bit;
+         return;
+     }
+-    if (![functionTable isKindOfClass:[NMV2VisibleFunctionTable class]]) return;
+     _slots->fragmentVFTs[bufferIndex] = (NMV2VisibleFunctionTable *)functionTable;
+     _fsVftMask |= bit;
+     nm_v2_cb_retain_fast(_cmdBuf, functionTable);
+@@ -32169,6 +32214,9 @@
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+     (void)stages;
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
++    if ([resource isKindOfClass:[NMV2VisibleFunctionTable class]]) {
++        resource = ((NMV2VisibleFunctionTable *)resource)->_selectors;
++    }
+     if ([resource isKindOfClass:[NMV2IndirectList class]]) {
+         if (!(usage & MTLResourceUsageWrite) && !nm_icb::canEncode((NMV2IndirectList *)resource)) return;
+         resource = nm_icb::backing((NMV2IndirectList *)resource);
+@@ -34200,8 +34248,8 @@
+ - (BOOL)supportsRenderDynamicLibraries { return NO; }
+ - (BOOL)supportsRaytracing { return NO; }
+ - (BOOL)supportsRaytracingFromRender { return NO; }
+-- (BOOL)supportsFunctionPointers { return NO; }
+-- (BOOL)supportsFunctionPointersFromRender { return NO; }
++- (BOOL)supportsFunctionPointers { return YES; }
++- (BOOL)supportsFunctionPointersFromRender { return YES; }
+ - (BOOL)supportsPrimitiveMotionBlur { return NO; }
+ - (BOOL)supports32BitFloatFiltering { return YES; }
+ - (BOOL)isFloat32FilteringSupported { return YES; }
+@@ -39381,6 +39429,8 @@
+         label:descriptor.label localSizeOverride:nullptr globalAddrBufferMask:0u
+         uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
+         allowIndirect:descriptor.supportIndirectCommandBuffers error:error];
++    if (pso && descriptor.supportAddingBinaryFunctions)
++        ((NMV2ComputePipelineState *)pso)->_extendableDescriptor = [descriptor copy];
+     if (pso && reflection) *reflection = pso.reflection;
+     return pso;
+ }
+@@ -40266,6 +40316,8 @@
+         pso->_patchTable = patchTable;
+     }
+     pso->_fragmentFunction = fsFn;
++    if (descriptor.supportAddingVertexBinaryFunctions || descriptor.supportAddingFragmentBinaryFunctions)
++        pso->_extendableDescriptor = [descriptor copy];
+     pso->_vertexLinkedFunctions = [vsResolvedLinked copy];
+     pso->_fragmentLinkedFunctions = [fsResolvedLinked copy];
+     pso->_vsRes = vsInfo;

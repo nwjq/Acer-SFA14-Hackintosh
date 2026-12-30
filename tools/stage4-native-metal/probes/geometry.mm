@@ -400,6 +400,8 @@ static void features() {
                      "supportsMSAAStencilResolveFilter",
                      "supportsASTCTextureCompression",
                      "supportsArgumentBuffers",
+                     "supportsFunctionPointers",
+                     "supportsFunctionPointersFromRender",
                      "supportsMeshShaders",
                      "supportsTileShaders",
                      "supportsRasterOrderGroups",

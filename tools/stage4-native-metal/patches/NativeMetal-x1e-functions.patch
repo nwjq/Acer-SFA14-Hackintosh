@@ -1,0 +1,293 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5838,6 +5838,31 @@
+     uint32_t cur_fn_live_bbs_ = 0;
+     uint32_t cur_fn_total_bbs_ = 0;
+
++    bool matches_visible_call(const AirModule &mod, const AirFunction &fn,
++                              const std::vector<AirVal> &args, uint32_t result) const {
++        if (fn.func_type_id >= mod.types.size() || fn.arg_type_ids.size() != args.size()) return false;
++        auto matches = [&](auto &self, uint32_t caller, uint32_t callee) -> bool {
++            if (caller >= cur_mod_->types.size() || callee >= mod.types.size()) return false;
++            const auto &a = cur_mod_->types[caller], &b = mod.types[callee];
++            if (a.kind != b.kind) return false;
++            switch (a.kind) {
++                case TypeKind::Pointer: return a.addr_space == b.addr_space;
++                case TypeKind::Array:
++                case TypeKind::Vector: return a.count == b.count && self(self, a.elem_type, b.elem_type);
++                case TypeKind::Struct:
++                    if (a.is_packed != b.is_packed || a.fields.size() != b.fields.size()) return false;
++                    for (size_t i = 0; i < a.fields.size(); ++i)
++                        if (!self(self, a.fields[i], b.fields[i])) return false;
++                    return true;
++                default: return a.bit_width == b.bit_width;
++            }
++        };
++        if (!matches(matches, result, mod.types[fn.func_type_id].elem_type)) return false;
++        for (size_t i = 0; i < args.size(); ++i)
++            if (!matches(matches, args[i].type_id, fn.arg_type_ids[i])) return false;
++        return true;
++    }
++
+     bool lower_intrinsic_call(const std::string &name,
+                               const AirInst &inst,
+                               const std::vector<AirVal> &args,
+@@ -6184,13 +6209,49 @@
+                 out.ptr.byte_offset = nir_imm_int(&b_, 0);
+                 return true;
+             }
+-            if (args.size() < 2 || !args[0].is_ptr || args[0].ptr.kind != PtrKind::VisibleFuncTable || !args[1].ssa) {
++            if (args.size() < 2 || !args[0].is_ptr || !args[1].ssa)
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid operands");
+-            }
++            const PointerRef &p = args[0].ptr;
++            const bool indirect = p.kind == PtrKind::GlobalAddr && opts_.tier2_argbuf;
++            if (!indirect && p.kind != PtrKind::VisibleFuncTable)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid table");
+             nir_def *vidx = as_u32(args[1].ssa);
++            const auto slot = p.vft_location;
++            const bool runtime = indirect || !opts_.visible_function_tables.count(slot);
++            if (runtime) {
++                if (!opts_.bindless || (!indirect && slot >= 31))
++                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid visible table binding");
++                // Header = entry count, followed by uint32_t symbol tags. No executable
++                // addresses are exposed. All tables in a stage share the same tags.
++                auto *zero = nir_imm_int(&b_, 0);
++                auto *offset = nir_imul_imm(&b_, nir_iadd_imm(&b_, vidx, 1), 4);
++                nir_def *id = nullptr;
++                if (indirect) {
++                    auto *base = effective_global_va(p);
++                    auto *bound = nir_push_if(&b_, nir_ine_imm(&b_, base, 0));
++                    struct _nir_load_global_indices load{};
++                    load.access = ACCESS_NON_WRITEABLE;
++                    load.align_mul = 4;
++                    auto *count = _nir_build_load_global(&b_, 1, 32, base, load);
++                    auto *valid = nir_ult(&b_, vidx, count);
++                    auto *addr = nir_iadd(&b_, base, nir_u2u64(&b_, nir_bcsel(&b_, valid, offset, zero)));
++                    auto *tag = _nir_build_load_global(&b_, 1, 32, addr, load);
++                    auto *value = nir_bcsel(&b_, valid, tag, zero);
++                    nir_push_else(&b_, bound);
++                    nir_pop_if(&b_, bound);
++                    id = nir_if_phi(&b_, value, zero);
++                } else {
++                    struct _nir_load_ssbo_indices load{};
++                    load.access = ACCESS_NON_WRITEABLE;
++                    load.align_mul = 4;
++                    auto *handle = make_bindless_handle(stage_desc_set(), slot);
++                    id = _nir_build_load_ssbo(&b_, 1, 32, handle, offset, load);
++                }
++                vidx = id;
++            }
+             out.is_ptr = true;
+             out.ptr.kind = PtrKind::VisibleFuncPtr;
+-            out.ptr.vft_location = args[0].ptr.vft_location;
++            out.ptr.vft_location = runtime ? UINT32_MAX : slot;
+             out.ptr.vft_index = vidx;
+             out.ptr.byte_offset = vidx;
+             return true;
+@@ -8148,6 +8209,10 @@
+                                 return nir_imm_true(&b_);
+                             case PtrKind::Texture:
+                                 return nir_imm_bool(&b_, p.is_null_tex);
++                            case PtrKind::VisibleFuncPtr:
++                                if (p.vft_index && p.vft_location == UINT32_MAX)
++                                    return nir_ieq_imm(&b_, p.vft_index, 0);
++                                return nullptr;
+                             case PtrKind::GlobalAddr:
+                                 return nir_ieq_imm(&b_, effective_global_va(p), 0);
+                             case PtrKind::DeviceBuffer:
+@@ -8195,6 +8260,9 @@
+                     if (inst.opcode == 32 || inst.opcode == 33) {
+                         const bool is_ne = (inst.opcode == 33);
+                         auto cmp_ptrs_eq = [&](auto &self, const PointerRef &a, const PointerRef &b) -> nir_def * {
++                            if (a.kind == PtrKind::VisibleFuncPtr && b.kind == PtrKind::VisibleFuncPtr &&
++                                a.vft_index && b.vft_index && a.vft_location == UINT32_MAX && b.vft_location == UINT32_MAX)
++                                return nir_ieq(&b_, a.vft_index, b.vft_index);
+                             if (a.kind == PtrKind::Invalid && b.kind == PtrKind::Invalid) {
+                                 return nir_imm_true(&b_);
+                             }
+@@ -8862,12 +8930,18 @@
+                     return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "indirect/unknown function call");
+                 }
+                 auto vit = opts_.visible_function_tables.find(fpv.ptr.vft_location);
+-                if (vit == opts_.visible_function_tables.end() || vit->second.empty()) {
++                const bool runtime = vit == opts_.visible_function_tables.end();
++                const auto &table = runtime ? opts_.runtime_functions : vit->second;
++                if (runtime && table.empty()) {
++                    // A pipeline that allows incremental linking may start empty.
++                    if (inst.value_id != 0) vals[inst.value_id] = make_zero_val(inst.type_id);
++                    return true;
++                }
++                if (table.empty()) {
+                     return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                                 "unbound visible_function_table at location_index=" +
+                                     std::to_string(fpv.ptr.vft_location));
+                 }
+-                const auto &table = vit->second;
+                 struct VftResolved {
+                     const AirModule *mod = nullptr;
+                     const AirFunction *fn = nullptr;
+@@ -8899,6 +8973,12 @@
+                                     "visible_function_table[" + std::to_string(fpv.ptr.vft_location) + "][" +
+                                         std::to_string(ti) + "] missing definition: " + table[ti].entry_name);
+                     }
++                    // A pipeline may link functions with unrelated signatures.
++                    // Compare the cross-module AIR types, never their local IDs.
++                    if (runtime && !matches_visible_call(*tm, *tf, cargs, inst.type_id)) {
++                        targets.push_back(VftResolved{nullptr, nullptr, nullptr, nullptr, true});
++                        continue;
++                    }
+                     targets.push_back(VftResolved{tm, tf, &table[ti].func_constants, nullptr, false});
+                 }
+                 auto invoke_vft_target = [&](const VftResolved &t, AirVal &ret_out) -> bool {
+@@ -8913,7 +8993,7 @@
+                 };
+                 nir_def *idx_def = fpv.ptr.vft_index ? fpv.ptr.vft_index : nir_imm_int(&b_, 0);
+                 uint64_t const_idx = 0;
+-                if (targets.size() == 1 || (eval_const_u64(idx_def, const_idx) && const_idx < targets.size())) {
++                if (!runtime && (targets.size() == 1 || (eval_const_u64(idx_def, const_idx) && const_idx < targets.size()))) {
+                     const size_t pick = (targets.size() == 1) ? 0u : static_cast<size_t>(const_idx);
+                     AirVal sub_ret;
+                     if (!invoke_vft_target(targets[pick], sub_ret)) {
+@@ -8970,6 +9050,21 @@
+                     }
+                     return out_v;
+                 };
++                // Keep control flow shallow regardless of the number of linked
++                // functions. Null and incompatible entries retain the default.
++                if (runtime) {
++                    if (has_ret) store_vft(ret_slot, make_zero_val(inst.type_id));
++                    for (size_t k = 0; k < targets.size(); ++k) {
++                        if (targets[k].is_empty) continue;
++                        auto *nif = nir_push_if(&b_, nir_ieq_imm(&b_, idx_def, table[k].selector));
++                        AirVal branch_ret;
++                        if (!invoke_vft_target(targets[k], branch_ret)) return false;
++                        if (has_ret) store_vft(ret_slot, branch_ret);
++                        nir_pop_if(&b_, nif);
++                    }
++                    if (has_ret) vals[inst.value_id] = load_vft(ret_slot);
++                    return true;
++                }
+                 std::vector<nir_if *> ifs;
+                 for (size_t k = 0; k < targets.size(); ++k) {
+                     const bool is_last = (k + 1 == targets.size());
+@@ -10796,9 +10891,12 @@
+                         } else if (callee && callee->name == "air.get_function_pointer_visible_function_table" &&
+                                    !inst.operands.empty()) {
+                             PointerRef vft_p;
+-                            if (lookup_ptr_tmpl(inst.operands[0], vft_p) && vft_p.kind == PtrKind::VisibleFuncTable) {
++                            if (lookup_ptr_tmpl(inst.operands[0], vft_p) &&
++                                (vft_p.kind == PtrKind::VisibleFuncTable ||
++                                 (opts_.tier2_argbuf && vft_p.kind == PtrKind::GlobalAddr))) {
+                                 cand.kind = PtrKind::VisibleFuncPtr;
+-                                cand.vft_location = vft_p.vft_location;
++                                cand.vft_location = vft_p.kind == PtrKind::VisibleFuncTable &&
++                                    opts_.visible_function_tables.count(vft_p.vft_location) ? vft_p.vft_location : UINT32_MAX;
+                                 have_cand = true;
+                                 collect_ptr_active_bases(cand, cand_bases);
+                             }
+@@ -13137,6 +13235,9 @@
+                     }
+                     return false;
+                 }
++                // A runtime selector can reach any compatible function, including
++                // one containing a convergent operation.
++                if (!opts_.runtime_functions.empty()) return true;
+                 // Indirect VFT call: conservatively scan bound visible function table targets
+                 for (const auto &[loc, tbl] : opts_.visible_function_tables) {
+                     (void)loc;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir/air_to_nir_cabi.h"
+ #include "air_to_nir/air_to_nir.hpp"
++#include "air_to_nir/X1EVisible.hpp"
+ #include "air_to_nir/bitcode_reader.hpp"
+ #include "air_to_nir/mtlb_parser.hpp"
+ #include "air_to_nir_internal.hpp"
+@@ -19,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v68-x1e-compute-strides+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v69-x1e-visible-dispatch+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -1861,6 +1862,7 @@
+     }
+
+     if (req->linked_functions && req->linked_function_count > 0) {
++        std::map<std::string, nm::air::LinkedFunctionTarget> visible;
+         for (uint32_t i = 0; i < req->linked_function_count; ++i) {
+             const NmAirLinkedFunction &lf = req->linked_functions[i];
+             nm::air::LinkedFunctionTarget target;
+@@ -1871,6 +1873,7 @@
+                 return fst;
+             }
+             const std::string sym = (lf.symbol_name && lf.symbol_name[0]) ? lf.symbol_name : target.entry_name;
++            visible[sym] = target;
+             lopts.linked_functions[sym] = target;
+             const std::string base = strip_vis_suffix(sym);
+             lopts.linked_functions[base] = target;
+@@ -1888,6 +1891,15 @@
+             if (entry_base != base) register_fallback(entry_base);
+             register_fallback(nm::air::extract_itanium_base_name(base));
+             register_fallback(nm::air::extract_itanium_base_name(entry_base));
++        }
++        std::map<uint32_t, std::string> selectors;
++        for (auto &[symbol, target] : visible) {
++            target.selector = x1e_visible::tag(symbol);
++            if (!selectors.emplace(target.selector, symbol).second) {
++                out_shader->error_detail_utf8 = dup_string("visible function symbol tag collision");
++                return NM_AIR_ERR_INVALID_ARGUMENT;
++            }
++            lopts.runtime_functions.push_back(std::move(target));
+         }
+     }
+     if (req->visible_function_tables && req->visible_function_table_count > 0) {
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -23,6 +23,7 @@
+     std::string entry_name;
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+     std::string stitched_symbol; // Non-empty when referencing a StitchGraphDef in LoweringOptions::stitched_functions
++    uint32_t selector = 0;
+     bool is_empty_slot = false;  // True for sparse nil VFT slots
+ };
+
+@@ -62,6 +63,9 @@
+     std::vector<UboScalarSpec> ubo_specs;
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
++    // The pipeline can call these symbols through a visible function table.
++    // A zero selector denotes an unbound entry, not an executable address.
++    std::vector<LinkedFunctionTarget> runtime_functions;
+     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
+     std::unordered_map<std::string, StitchGraphDef> stitched_functions;
+     std::string standalone_stitch_symbol;
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EVisible.hpp b/cpp/air-to-nir/include/air_to_nir/X1EVisible.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/X1EVisible.hpp
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++#include <string_view>
++
++namespace x1e_visible {
++// The cache canonicalizes the link set, while incremental pipelines may keep
++// using tables created before a new function was linked. Use stable symbol
++// tags instead of array positions. Reject collisions at link time.
++inline uint32_t tag(std::string_view symbol) {
++    uint32_t value = 2166136261u;
++    for (unsigned char c : symbol)
++        value = (value ^ c) * 16777619u;
++    return value ? value : 1u;
++}
++}
