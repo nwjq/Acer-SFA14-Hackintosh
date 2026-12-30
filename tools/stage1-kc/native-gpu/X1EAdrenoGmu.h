@@ -58,6 +58,9 @@ void     x1eGmuHalt(bool keepIfpc);
 bool     x1eGmuCutPower();
 void     x1eGmuNoteFault(const char *what); // keeps the first one
 const char *x1eGmuFirstFault();
+#if X1E_POWER_LAB
+void     x1eGpuNote(char what, uint32_t ring, uint32_t n, uint32_t a, uint32_t b, uint32_t c);
+#endif
 struct X1EGpuGxUse {
     const bool on = x1eGmuGxAcquire();
     ~X1EGpuGxUse() { x1eGmuGxRelease(); }

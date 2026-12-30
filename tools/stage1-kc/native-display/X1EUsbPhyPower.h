@@ -34,6 +34,9 @@ static bool needed(const x1e_batt::UcsiSession &ucsi, unsigned port)
 {
     // Without a settled state of the connectors keep everything on.
     if (ucsi.step != x1e_batt::UcsiSession::Idle || !ucsi.numConn) return true;
+#if X1E_POWER_LAB
+    if (gX1ELabSockets & (1u << port)) return true; // as if something were plugged in
+#endif
     if (port >= ucsi.numConn) return false; // no connector, the display half works on its own
     // A display counts even if the connector status lags behind the alternate mode.
     const auto *pan = x1eTypecState();
@@ -61,6 +64,9 @@ static bool turn(unsigned index)
     const auto *pan = x1eTypecState();
     if (!pan || !pan->ports[index].valid || (pan->ports[index].mux != 1u && pan->ports[index].mux != 3u) || !map(index)) return false;
     bool reversed = pan->ports[index].orientation == 1u;
+#if X1E_POWER_LAB
+    if (gX1ELabSockets & (0x10u << index)) reversed = !reversed; // as if the plug were turned round
+#endif
     Port &port = gPorts[index];
     if (!port.known) { // the firmware sets them for what was plugged in at power-on
         port.known = true;
@@ -148,6 +154,29 @@ static bool superSpeed(unsigned index)
     return !(regs[index].va || regs[index].open(controllers[index], 0x1000)) || (regs[index].rd32(0x430) & 1u);
 }
 
+#if X1E_POWER_LAB
+// Whether a SuperSpeed link lives through a sleep without the core supply: what its PHY forgets, and with bit 9 of the
+// sockets knob also writes it back.
+static void labLink(unsigned index, bool after)
+{
+    constexpr uint32_t first = 0x400u, words = 0x500u;
+    static uint32_t *kept;
+    static x1e_adsp_pas::Window host[x1e_typec_dp::kPortCount];
+    if (!kept) kept = static_cast<uint32_t *>(IOMallocZero(sizeof(uint32_t) * words * x1e_typec_dp::kPortCount));
+    if (!kept || !map(index) || !host[index].open(index == 0 ? 0x0a600000ULL : index == 1 ? 0x0a800000ULL : 0x0a000000ULL, 0x1000)) return;
+    uint32_t *was = kept + words * index, changed = 0;
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint32_t at = first + 4u * i, now = gPorts[index].regs.rd32(at);
+        if (!after) was[i] = now;
+        if (now == was[i]) continue;
+        if (++changed <= 48u) IOLog("[x1e-lab] USB-C %u PHY %#x is %#x, was %#x\n", index, at, now, was[i]);
+        if ((gX1ELabSockets & 0x200u) && at < 0x1400u) gPorts[index].regs.wr32(at, was[i]);
+    }
+    IOLog("[x1e-lab] USB-C %u %s the sleep: %u PHY registers changed, ports %#x %#x\n", index, after ? "after" : "before", changed,
+          host[index].rd32(0x420), host[index].rd32(0x430));
+}
+#endif
+
 // Just before a sleep, when the displays have let go of the ports. What is left then does not need this PHY, unless it is a
 // SuperSpeed device: USB 2 has its own one, which gets through a sleep without the core supply, as the controllers do. So
 // the port can sleep like an empty one. Only a SuperSpeed device, which would be cut off, keeps the supply on.
@@ -160,6 +189,9 @@ static void sleep()
     for (unsigned i = 0; i < x1e_typec_dp::kPortCount; ++i) {
         if (gPorts[i].off) continue;
         if (gEnabled && !usedByDisplay(i) && !superSpeed(i)) set(i, false);
+#if X1E_POWER_LAB
+        if (!gPorts[i].off && (gX1ELabSockets & 0x100u)) { labLink(i, false); continue; }
+#endif
         if (gPorts[i].off) gAfterSleep |= 1u << i;
         else used = true;
     }
@@ -169,6 +201,11 @@ static void sleep()
 // Before the controllers go on and a display is connected again.
 static void wake()
 {
+#if X1E_POWER_LAB
+    if (gAsleep && (gX1ELabSockets & 0x100u))
+        for (unsigned i = 0; i < x1e_typec_dp::kPortCount; ++i)
+            if (!gPorts[i].off && !(gAfterSleep & (1u << i))) labLink(i, true);
+#endif
     for (unsigned i = 0; i < x1e_typec_dp::kPortCount; ++i)
         if (gAfterSleep & (1u << i)) set(i, true);
     gAfterSleep = 0;

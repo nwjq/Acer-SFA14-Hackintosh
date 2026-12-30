@@ -40,6 +40,16 @@ extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(voi
 extern IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 }
 
+#if X1E_POWER_LAB
+extern uint32_t gX1ELabGpu;
+extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+static bool gLabHammer;      // the test below runs
+static uint32_t gLabNoYield; // the next submission to ring 1 ends without its yield
+static uint32_t gLabOld;     // ring switches as they were: 1 done as soon as the stop bit is clear, 2 write pointer given twice; 4 time them
+static uint32_t gLabGap[8], gLabGapMax, gLabEarly, gLabOther, gLabTook[6];
+static volatile uint32_t gLabFenceC, gLabToldCpu, gLabFenceRing = 1u;
+static volatile uint64_t gLabToldC;
+#endif
 namespace {
 
 static constexpr uint32_t kGmuGpuDelta = 0x6A000u;
@@ -533,6 +543,30 @@ static inline uint64_t nowUs()
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000ULL;
 }
+#if X1E_POWER_LAB
+
+// What the ring switches did last. It goes to the log when one gets stuck.
+struct SwitchNote { uint64_t us; uint32_t a, b, c; char what; uint8_t ring; uint16_t n; };
+static SwitchNote gNotes[128];
+static uint32_t gNoteCount;
+
+static void note(char what, uint32_t ring, uint32_t n, uint32_t a, uint32_t b, uint32_t c)
+{
+    gNotes[__atomic_fetch_add(&gNoteCount, 1u, __ATOMIC_RELAXED) % 128u] =
+        { nowUs(), a, b, c, what, static_cast<uint8_t>(ring), static_cast<uint16_t>(n) };
+}
+
+static void printNotes(uint32_t last = 128u)
+{
+    const uint64_t now = nowUs();
+    const uint32_t end = __atomic_load_n(&gNoteCount, __ATOMIC_RELAXED);
+    for (uint32_t i = end > last ? end - last : 0u; i != end; ++i) {
+        const SwitchNote &e = gNotes[i % 128u];
+        IOLog("[x1e-gpu] -%llu us %c r%u n=%u %#x %#x %#x\n", static_cast<unsigned long long>(now - e.us), e.what, e.ring,
+              e.n, e.a, e.b, e.c);
+    }
+}
+#endif
 
 // Update the 64-byte seqlock record in the RO 'STAT' shared status page.
 // Safe to call from both thread context and hard-IRQ context (gpuIrqHandler).
@@ -633,11 +667,24 @@ static void turnIrqBackOn()
         (void)armcpu_spi_set_enabled(kGpuSpiIntid, true);
 }
 
+#if X1E_POWER_LAB
+static uint64_t gLabAsleepUntil; // the GPU looks asleep to its interrupt until then
+static uint32_t gLabAsleepIrqs;
+#endif
+
 static void irqBackThunk(thread_call_param_t, thread_call_param_t)
 {
     const uint64_t count = __atomic_load_n(&gCp.irqPutOff, __ATOMIC_RELAXED);
     if (count <= 5ULL || count % 1000ULL == 0ULL)
         IOLog("[x1e-gpu] an interrupt came while its registers were off, %llu so far\n", count);
+#if X1E_POWER_LAB
+    if (nowUs() < gLabAsleepUntil) {
+        uint64_t soon = 0;
+        clock_interval_to_deadline(1u, kMillisecondScale, &soon);
+        thread_call_enter_delayed(gCp.irqBackCall, soon);
+        return;
+    }
+#endif
     if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_SEQ_CST)) turnIrqBackOn();
 }
 
@@ -649,6 +696,15 @@ static void gpuIrqHandler(void *)
     volatile uint32_t *gpu = gCp.gpu;
     if (!gpu)
         return;
+#if X1E_POWER_LAB
+    // k 10 256: asleep for 50 ms, and no more; with 512 the line stays on, as it was before; with 1024 for 3 s
+    if (gX1ELabGpu & 256u) { gX1ELabGpu &= ~256u; gLabAsleepIrqs = 0u; gLabAsleepUntil = nowUs() + (gX1ELabGpu & 1024u ? 3000000u : 50000u); }
+    if (nowUs() < gLabAsleepUntil) {
+        ++gLabAsleepIrqs;
+        if (!(gX1ELabGpu & 512u)) putIrqOff();
+        return;
+    }
+#endif
     if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE)) {
         putIrqOff();
         return;
@@ -686,6 +742,13 @@ static void gpuIrqHandler(void *)
     }
 
     __atomic_add_fetch(&gCp.irqTotal, 1ULL, __ATOMIC_RELAXED);
+#if X1E_POWER_LAB
+    if (gLabHammer) note('I', 0u, 0u, status, gpuRd(gpu, 0x8A0u), gpuRd(gpu, kRegCpRbWptr));
+    if (gLabFenceC && !gLabToldC && static_cast<int32_t>(gCp.memptrs[gLabFenceRing].cpu[1] - gLabFenceC) >= 0) {
+        gLabToldCpu = static_cast<uint32_t>(cpu_number());
+        gLabToldC = nowUs();
+    }
+#endif
     if (status & kIrqBitCpSw) {
         __atomic_add_fetch(&gCp.irqCpSw, 1ULL, __ATOMIC_RELAXED);
     }
@@ -1539,6 +1602,9 @@ static bool wakeOnceLocked()
         uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
         ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "SLUMBER_SET_SECURE_MODE_0");
     }
+#if X1E_POWER_LAB
+    if (gX1ELabGpu & 8u) { gX1ELabGpu &= ~8u; ok = false; }
+#endif
     if (!ok) {
         IOLog("[x1e-gpu] Slumber wake CP/Ring init FAILED\n");
         __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
@@ -1585,6 +1651,9 @@ static bool wakeOnceLocked()
         ? (((tWakeEnd - tWakeStart) * 1000000ULL) / 19200000ULL)
         : 0ULL;
 
+#if X1E_POWER_LAB
+    note('W', 0u, coldFallback, static_cast<uint32_t>(wakeUs), static_cast<uint32_t>(sleepMs), gCp.wptr[0]);
+#endif
     __atomic_add_fetch(&gCp.slumberWakes, 1ULL, __ATOMIC_RELAXED);
     if (coldFallback)
         __atomic_add_fetch(&gCp.slumberColdFallbackWakes, 1ULL, __ATOMIC_RELAXED);
@@ -1863,6 +1932,10 @@ static bool startSwitchLocked(uint32_t targetRing, uint32_t cntl)
         !preemptWr32(kRegCpCtxSwitchPrivNs + 1u, static_cast<uint32_t>(recIova >> 32)))
         return false;
     __asm__ volatile("dsb sy" ::: "memory");
+#if X1E_POWER_LAB
+    note('T', targetRing, cntl >> 4, gpuRd(gCp.gpu, kRegCpRbRptr) << 16 | gpuRd(gCp.gpu, kRegCpRbWptr),
+         gpuRd(gCp.gpu, kRegCpCtxSwitchCntl) << 16 | gpuRd(gCp.gpu, 0x812u), x1eGmuIfpcCount());
+#endif
     return preemptWr32(kRegCpCtxSwitchCntl, cntl);
 }
 
@@ -1888,6 +1961,9 @@ static bool triggerSwitchLocked(uint32_t targetRing, bool usesGmem)
         reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gCp.preemptRec[targetRing].cpu)),
         gCp.wptr[targetRing]);
     gCp.restoreWptr[targetRing] = false;    // the CP takes it from the record
+#if X1E_POWER_LAB
+    if ((gLabOld | gX1ELabGpu >> 6) & 2u) gCp.restoreWptr[targetRing] = true;
+#endif
     gCp.cpSwBefore = __atomic_load_n(&gCp.irqCpSw, __ATOMIC_ACQUIRE);
     __asm__ volatile("dsb sy" ::: "memory");
 
@@ -1934,6 +2010,49 @@ static void driveSwitchLocked()
         thread_call_enter_delayed(gCp.preemptTimerCall, dl);
     }
 }
+#if X1E_POWER_LAB
+
+static void printStuckSwitchLocked()
+{
+    static const uint16_t regs[] = { 0x201, 0x210, 0x213, 0x806, 0x807, 0x808, 0x812, 0x821, 0x823, 0x824, 0x825, 0x8a0,
+                                     0x8a1, 0x8a2, 0x8a3, 0x8a4, 0x8ab, 0x928, 0x929, 0x92a, 0xa61, 0xa64, 0xa66, 0x980 };
+    for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i += 6u) {
+        IOLog("[x1e-gpu] stuck %#x=%#x %#x=%#x %#x=%#x %#x=%#x %#x=%#x %#x=%#x\n", regs[i], gpuRd(gCp.gpu, regs[i]),
+              regs[i + 1], gpuRd(gCp.gpu, regs[i + 1]), regs[i + 2], gpuRd(gCp.gpu, regs[i + 2]), regs[i + 3],
+              gpuRd(gCp.gpu, regs[i + 3]), regs[i + 4], gpuRd(gCp.gpu, regs[i + 4]), regs[i + 5], gpuRd(gCp.gpu, regs[i + 5]));
+    }
+    for (unsigned r = 0; r < 2u; r++) {
+        const volatile uint32_t *w = gCp.preemptRec[r].cpu;
+        IOLog("[x1e-gpu] stuck record %u: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", r, w[0], w[1], w[2], w[3], w[4],
+              w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
+    }
+    gpuWr(gCp.gpu, 0x908u, 0u);
+    for (unsigned i = 0; i < 0x40u; i += 8u) {
+        uint32_t v[8];
+        for (auto &x : v) x = gpuRd(gCp.gpu, 0x909u);
+        IOLog("[x1e-gpu] sqe %02x: %x %x %x %x %x %x %x %x\n", i, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    }
+    printNotes();
+}
+#endif
+
+#if X1E_POWER_LAB
+// The stop bit is clear and the interrupt has not come yet: how long until it does, and which ring the CP is on by now.
+static void timeSwitchEndLocked()
+{
+    const uint32_t next = gCp.preempt.nextRing;
+    if (gpuRd(gCp.gpu, kRegCpRbWptr) != x1e_gpu::getLe32(reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gCp.preemptRec[next].cpu)) + 24))
+        ++gLabOther;
+    const uint64_t t0 = mach_absolute_time();
+    uint64_t ns = 0;
+    while (__atomic_load_n(&gCp.irqCpSw, __ATOMIC_ACQUIRE) == gCp.cpSwBefore && ns < 1000000u)
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    const uint32_t us = static_cast<uint32_t>(ns / 1000u);
+    static const uint32_t limits[8] = { 2, 5, 10, 20, 50, 100, 1000, ~0u };
+    for (unsigned i = 0; i < 8u; ++i) if (us < limits[i]) { ++gLabGap[i]; break; }
+    if (us > gLabGapMax) gLabGapMax = us;
+}
+#endif
 
 static void servicePreemptLocked()
 {
@@ -1949,6 +2068,16 @@ static void servicePreemptLocked()
         bool told = __atomic_load_n(&gCp.irqCpSw, __ATOMIC_ACQUIRE) != gCp.cpSwBefore;
         // With interrupts off after a storm there is nobody to tell.
         gCp.preempt.untoldUs = __atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE) ? x1e_gpu::kPreemptUntoldUs : x1e_gpu::kPreemptStuckUs;
+#if X1E_POWER_LAB
+        if (stopCleared && !told) {
+            ++gLabEarly;
+            if (gLabOld & 4u) timeSwitchEndLocked();
+            if ((gLabOld | gX1ELabGpu >> 6) & 1u) told = true;
+        }
+#endif
+#if X1E_POWER_LAB
+        if (gLabHammer) note('L', gCp.preempt.nextRing, told, cntl, gpuRd(gCp.gpu, kRegCpRbWptr), gpuRd(gCp.gpu, kRegCpRbRptr));
+#endif
         const x1e_gpu::PreemptAction act = gCp.preempt.checkInFlight(nowUs(), stopCleared, told, idleAtWptr);
         if (act == x1e_gpu::PreemptAction::Completed) {
             const uint32_t loaded = gCp.preempt.loadedRing;
@@ -1958,6 +2087,9 @@ static void servicePreemptLocked()
                       gCp.preempt.lastSwitchUs);
             if (!told && gCp.preempt.untold <= 20u)
                 IOLog("[x1e-gpu] ring switch ended without its interrupt, %u us in all\n", gCp.preempt.lastSwitchUs);
+#if X1E_POWER_LAB
+            note('C', loaded, gCp.restoreWptr[loaded], gCp.preempt.lastSwitchUs, gCp.wptr[loaded], gpuRd(gCp.gpu, 0x8ABu));
+#endif
             gCp.currentRing[loaded] = true;
             gCp.currentRing[loaded ^ 1u] = false;
             if (gCp.restoreWptr[loaded]) {
@@ -1973,8 +2105,15 @@ static void servicePreemptLocked()
                 IOLog("[x1e-gpu] ring %u does not give way, nudge %u after %llu us: rptr=%u/%u wptr=%u/%u cntl=%#x cp=%#x\n",
                       loaded, gCp.preempt.nudgeCount, static_cast<unsigned long long>(nowUs() - gCp.preempt.triggerUs),
                       hwWptr, gpuRd(gCp.gpu, 0xA66u), hwWptr, gCp.wptr[loaded], cntl, gpuRd(gCp.gpu, 0x812u));
+#if X1E_POWER_LAB
+            note('N', loaded, gCp.preempt.nudgeCount, hwWptr, gCp.wptr[loaded], cntl);
+            if (gCp.preempt.nudgeCount == 1u && !gLabHammer) printStuckSwitchLocked();
+#endif
             nudgeSwitchLocked(hwWptr);
         } else if (act == x1e_gpu::PreemptAction::TimeoutDead) {
+#if X1E_POWER_LAB
+            printStuckSwitchLocked();
+#endif
             if (!gCp.recoverEnabled) markPreemptDeadLocked("switch-timeout");
             else if (!recoverHungGpuLocked("ring switch")) markContextLostLocked();
             return;
@@ -2157,6 +2296,11 @@ static bool runPreemptBringupSelftestLocked()
 }
 
 } // namespace
+
+#if X1E_POWER_LAB
+void x1eGpuNote(char what, uint32_t ring, uint32_t n, uint32_t a, uint32_t b, uint32_t c) { note(what, ring, n, a, b, c); }
+#endif
+
 
 bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
                         volatile uint32_t *gpuVa,
@@ -2485,6 +2629,10 @@ again:
             return kIOReturnNotReady;
         }
     }
+#if X1E_POWER_LAB
+    if ((gX1ELabGpu & 1u) && !gCp.preempt.armed && !gCp.preempt.loadedRing) gCp.preempt.dead = true;
+    if (gX1ELabGpu & 4u) { gX1ELabGpu &= ~4u; recoverHungGpuLocked("bench"); }
+#endif
     const bool usePreempt = gCp.preemptReady && !gCp.preempt.dead;
     const uint32_t epoch = __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE);
     uint32_t r = 0u;
@@ -2556,6 +2704,16 @@ again:
 
     // Emit each user IB1
     for (uint32_t i = 0; i < count; i++) {
+#if X1E_POWER_LAB
+        if (!dwords[i]) {
+            uint32_t nop[4] = { pm4Type7(0x10u, 3u), 0u, 0u, 0u };
+            uint32_t hold[7] = { pm4Type7(0x3Cu, 6u), 4u | 1u << 4, static_cast<uint32_t>(iovas[i]),
+                                 static_cast<uint32_t>(iovas[i] >> 32), 0u, ~0u, 16u }; // until the word is not zero
+            if (iovas[i]) ringEmitOn(r, hold, 7u);
+            else ringEmitOn(r, nop, 4u);
+            continue;
+        }
+#endif
         uint32_t ib[4] = {
             pm4Type7(0x3Fu, 3u),
             static_cast<uint32_t>(iovas[i]),
@@ -2591,6 +2749,9 @@ again:
             pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,  // CP_CONTEXT_SWITCH_YIELD
         };
         ringEmitOn(r, epilogue, 34u);
+#if X1E_POWER_LAB
+        if (r && gLabNoYield) { gLabNoYield = 0u; gCp.wptr[r] = (gCp.wptr[r] - 5u) & (kRingDwords - 1u); }
+#endif
     } else {
         uint32_t epilogue[10] = {
             pm4Type7(0x17u, 1u), (1u << 31) | 1u, // CP_THREAD_CONTROL SYNC|BR
@@ -2621,12 +2782,19 @@ again:
     __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
     bool arrived = true;
     if (usePreempt) {
+#if X1E_POWER_LAB
+        note('S', r, gCp.currentRing[r] && !gCp.preempt.armed, gCp.wptr[r], f32, gCp.preempt.loadedRing);
+#endif
         if (gCp.currentRing[r] && !gCp.preempt.armed) {
             arrived = writeWptrFenced(gCp.wptr[r]);
         } else {
             gCp.restoreWptr[r] = true;
             driveSwitchLocked();
         }
+#if X1E_POWER_LAB
+    } else if (gX1ELabGpu & 2u) {
+        gpuWr(gCp.gpu, kRegCpRbWptr, gCp.wptr[0]);
+#endif
     } else {
         arrived = writeWptrFenced(gCp.wptr[0]);
     }
@@ -2820,6 +2988,22 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs, bool tellLost)
         }
     }
 }
+
+#if X1E_POWER_LAB
+// Where both rings are while somebody waits for `fence` in vain.
+void x1eGpuLabWaitState(uint64_t fence, char *text, size_t size)
+{
+    uint32_t ring = 9u;
+    const uint32_t done = readDoneForFence(static_cast<uint32_t>(fence), &ring);
+    uint32_t mapped = 9u;
+    if (gCp.fenceRingMap) (void)gCp.fenceRingMap->ringOf(static_cast<uint32_t>(fence), &mapped);
+    snprintf(text, size, "ring %u/%u done %u last %llu done %u/%u rptr %u/%u wptr %u/%u current %d/%d restore %d/%d loaded %u armed %u dead %u irq %llu",
+             ring, mapped, done, static_cast<unsigned long long>(gCp.seqno), gCp.memptrs[0].cpu[1], gCp.memptrs[1].cpu[1],
+             gCp.memptrs[0].cpu[0], gCp.memptrs[1].cpu[0], gCp.wptr[0], gCp.wptr[1], gCp.currentRing[0], gCp.currentRing[1],
+             gCp.restoreWptr[0], gCp.restoreWptr[1], gCp.preempt.loadedRing, gCp.preempt.armed ? 1u : 0u, gCp.preempt.dead ? 1u : 0u,
+             static_cast<unsigned long long>(gCp.irqTotal));
+}
+#endif
 
 uint64_t x1eGpuLastSubmittedFence()
 {
@@ -3101,6 +3285,9 @@ void x1eGpuGetSlumberStats(X1EGpuSlumberStats *out)
     out->gxPowered         = x1eGmuIsGxPowered();
     out->irqFenced         = __atomic_load_n(&gCp.irqFenced, __ATOMIC_RELAXED);
     out->irqPutOff         = __atomic_load_n(&gCp.irqPutOff, __ATOMIC_RELAXED);
+#if X1E_POWER_LAB
+    out->irqPutOff        += static_cast<uint64_t>(gLabAsleepIrqs) << 32;   // taken in the 50 ms
+#endif
     out->entries           = __atomic_load_n(&gCp.slumberEntries, __ATOMIC_RELAXED);
     out->wakes             = __atomic_load_n(&gCp.slumberWakes, __ATOMIC_RELAXED);
     out->warmWakes         = __atomic_load_n(&gCp.slumberWarmWakes, __ATOMIC_RELAXED);
@@ -3184,3 +3371,159 @@ void x1eGpuResumeFromSystemSleep()
     }
     x1eGmuPostSystemWake();
 }
+
+#if X1E_POWER_LAB
+// Switches rings over and over. The second submission comes `d` us after the first one is done, d going from `from` to `to`,
+// so that it meets the GMU at every point of taking GX down. mode 1: do not wait for the first one; 2: more work for the
+// ring that is left, while the switch is under way.
+// mode 8: the first submission ends without a yield.
+// mode 16: ring 0 gets two, the first runs for d us; ring 1 gets one and is let in between them, so that the way back is asked for
+// right after the way there. Bits 8 to 10: gLabOld.
+int x1eGpuHammer(uint32_t rounds, uint32_t from, uint32_t to, uint32_t mode, char *out, size_t cap)
+{
+    if (!gCp.ready || to < from) return 22; // EINVAL
+    gLabHammer = true;
+    IOLockLock(gCp.lock);
+    gLabOld = mode >> 8 & 7u;
+    bzero(gLabGap, sizeof(gLabGap));
+    gLabGapMax = gLabEarly = gLabOther = 0u;
+    bzero(gLabTook, sizeof(gLabTook));
+    const uint64_t untold0 = gCp.preempt.untold;
+    uint32_t late[2][6] = {}, lateMax = 0, lateCpu = 0, onCpu[12] = {};
+    uint64_t lateFrom = 0, lateTo = 0;
+    static char lateText[420];
+    size_t lateLen = 0;
+    lateText[0] = 0;
+    static volatile uint32_t *gic;
+    if (!gic) gic = reinterpret_cast<volatile uint32_t *>(ml_io_map(0x17000000ULL, 0x10000u));
+    const uint32_t aging = gCp.preempt.agingUs;
+    const uint64_t done0 = gCp.preempt.completions;
+    if (mode & 16u) gCp.preempt.agingUs = 0u;
+    IOLockUnlock(gCp.lock);
+    const uint64_t iova = 0u;
+    const uint32_t dwords = 0u;
+    uint32_t slow = 0, worst = 0, worstAt = 0, i = 0;
+    uint64_t sum = 0;
+    IOReturn rc = kIOReturnSuccess;
+    for (; (mode & 16u) && i < rounds && rc == kIOReturnSuccess; ++i) {
+        const uint32_t d = from + i % (to - from + 1u);
+        const uint64_t word = kIovaScratch + 0x800ULL;
+        uint64_t a = 0, b = 0, c = 0;
+        gCp.scratch.cpu[0x200] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        rc = x1eGpuSubmitIbs(&word, &dwords, 1u, &a, 0xA0u, 5);
+        if (rc == kIOReturnSuccess) rc = x1eGpuSubmitIbs(&iova, &dwords, 1u, &b, 0xA0u, 5);
+        if (rc == kIOReturnSuccess) rc = x1eGpuSubmitIbs(&iova, &dwords, 1u, &c, 0xA1u, 1);
+        IODelay(d);
+        gCp.scratch.cpu[0x200] = 1u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        const uint64_t t0 = nowUs();
+        note('G', 0u, 0u, static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<uint32_t>(c));
+        // 32: stay on this core and look at memory, to tell a slow GPU from a late interrupt.
+        if ((mode & 32u) && rc == kIOReturnSuccess) {
+            uint64_t wrote = 0;
+            gLabToldC = 0u;
+            gLabFenceC = static_cast<uint32_t>(c);
+            uint32_t seen[4] = {};
+            while (nowUs() - t0 < 200000u && !(wrote && gLabToldC)) {
+                if (!wrote && static_cast<int32_t>(gCp.memptrs[1].cpu[1] - static_cast<uint32_t>(c)) >= 0) wrote = nowUs();
+                if (!wrote || seen[3] || nowUs() - wrote < 300u) continue;
+                // Late: is the interrupt waiting at the GIC, and does the GPU raise it? Then, with 128, call core 0 another way.
+                seen[0] = rd32(gic, 0x200u + 4u * (332u / 32u)) >> (332u % 32u) & 1u;
+                seen[1] = rd32(gic, 0x300u + 4u * (332u / 32u)) >> (332u % 32u) & 1u;
+                seen[2] = gpuRd(gCp.gpu, kRegRbbmInt0Status);
+                if (mode & 128u) __asm__ volatile("dsb ishst\n\tmsr S3_0_C12_C11_5, %0\n\tisb" :: "r"(1ULL) : "memory");
+                seen[3] = static_cast<uint32_t>(nowUs() - wrote);
+            }
+            const uint64_t told = gLabToldC;
+            gLabFenceC = 0u;
+            const uint64_t t[2] = {wrote - t0, told > wrote ? told - wrote : 0u};
+            if (seen[3] && lateLen + 60u < sizeof(lateText))
+                lateLen += static_cast<size_t>(snprintf(lateText + lateLen, sizeof(lateText) - lateLen, " [%u at %u: pend %u act %u gpu %#x]",
+                                    static_cast<uint32_t>(t[1]), seen[3], seen[0], seen[1], seen[2]));
+            for (unsigned k = 0; k < 2u; ++k) ++late[k][t[k] < 100u ? 0u : t[k] < 200u ? 1u : t[k] < 500u ? 2u : t[k] < 1000u ? 3u : t[k] < 3000u ? 4u : 5u];
+            if (t[1] > lateMax) { lateMax = static_cast<uint32_t>(t[1]); lateCpu = gLabToldCpu * 100u + static_cast<uint32_t>(cpu_number()); }
+            ++onCpu[gLabToldCpu % 12u];
+            if (t[1] > 1000u) { lateFrom = wrote; lateTo = told; if (mode & 64u) { ++i; break; } }
+        }
+        if (rc == kIOReturnSuccess) rc = x1eGpuWaitFence(b, 8000000000ULL);
+        note('B', 0u, 0u, 0u, 0u, 0u);
+        if (rc == kIOReturnSuccess) rc = x1eGpuWaitFence(c, 8000000000ULL);
+        const uint32_t us = static_cast<uint32_t>(nowUs() - t0);
+        note('E', 0u, 0u, us, d, i);
+        if (us > 1900u && slow < 6u) printNotes(26u);
+        sum += us;
+        if (us > 1900u) ++slow;
+        ++gLabTook[us < 500u ? 0u : us < 1000u ? 1u : us < 1900u ? 2u : us < 3000u ? 3u : us < 6000u ? 4u : 5u];
+        if (us > worst) { worst = us; worstAt = d; }
+        if (us > 500000u) break;
+    }
+    // mode 4: the first one keeps its ring for d us after the switch is asked for.
+    for (; (mode & 4u) && i < rounds && rc == kIOReturnSuccess; ++i) {
+        const uint32_t d = from + i % (to - from + 1u);
+        const uint64_t word = kIovaScratch + 0x800ULL;
+        uint64_t f1 = 0, f0 = 0, f2 = 0;
+        gCp.scratch.cpu[0x200] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        rc = x1eGpuSubmitIbs(&word, &dwords, 1u, &f1, 0xA1u, 1);
+        for (unsigned t = 0; t < 2000u && (gCp.preempt.loadedRing != 1u || gCp.preempt.armed); ++t) IODelay(10);
+        if (rc == kIOReturnSuccess) rc = x1eGpuSubmitIbs(&iova, &dwords, 1u, &f0, 0xA0u, 5);
+        if (rc == kIOReturnSuccess && (mode & 2u)) rc = x1eGpuSubmitIbs(&iova, &dwords, 1u, &f2, 0xA2u, 1);
+        if (d >= 1000u) IOSleep(d / 1000u);
+        IODelay(d % 1000u);
+        gCp.scratch.cpu[0x200] = 1u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        const uint64_t t0 = nowUs();
+        if (rc == kIOReturnSuccess) rc = x1eGpuWaitFence(f0, 3000000000ULL);
+        const uint32_t us = static_cast<uint32_t>(nowUs() - t0);
+        if (rc == kIOReturnSuccess && f2) rc = x1eGpuWaitFence(f2, 3000000000ULL);
+        sum += us;
+        if (us > 5000u) ++slow;
+        if (us > worst) { worst = us; worstAt = d; }
+        if (us > 500000u) break;
+    }
+    for (; !(mode & 20u) && i < rounds && rc == kIOReturnSuccess; ++i) {
+        const uint32_t d = from + i % (to - from + 1u);
+        uint64_t f1 = 0, f0 = 0, f2 = 0;
+        gLabNoYield = mode & 8u;
+        rc = x1eGpuSubmitIbs(&iova, &dwords, 1u, &f1, 0xA1u, 1);
+        if (rc == kIOReturnSuccess && !(mode & 1u)) rc = x1eGpuWaitFence(f1, 3000000000ULL);
+        if (rc != kIOReturnSuccess) break;
+        IODelay(d);
+        const uint64_t t0 = nowUs();
+        rc = x1eGpuSubmitIbs(&iova, &dwords, 1u, &f0, 0xA0u, 5);
+        if (rc == kIOReturnSuccess && (mode & 2u)) rc = x1eGpuSubmitIbs(&iova, &dwords, 1u, &f2, 0xA2u, 1);
+        if (rc == kIOReturnSuccess) rc = x1eGpuWaitFence(f0, 3000000000ULL);
+        const uint32_t us = static_cast<uint32_t>(nowUs() - t0);
+        if (rc == kIOReturnSuccess && f2) rc = x1eGpuWaitFence(f2, 3000000000ULL);
+        sum += us;
+        if (us > 5000u) ++slow;
+        if (us > worst) { worst = us; worstAt = d; }
+        if (us > 500000u) break;
+        IODelay(d);
+    }
+    gLabHammer = false;
+    IOLockLock(gCp.lock);
+    gCp.preempt.agingUs = aging;
+    gLabOld = 0u;
+    const uint64_t done = gCp.preempt.completions - done0;
+    IOLockUnlock(gCp.lock);
+    if (mode & 32u) {
+        snprintf(out, cap, "rounds %u, worst %u us | GPU done <100:%u <200:%u <500:%u <1000:%u <3000:%u more:%u | then interrupt <100:%u <200:%u <500:%u "
+                 "<1000:%u <3000:%u more:%u, worst %u on core %u from %u | cores %u %u %u %u %u %u | last late %llu to %llu |%s", i, worst, late[0][0], late[0][1], late[0][2], late[0][3],
+                 late[0][4], late[0][5], late[1][0], late[1][1], late[1][2], late[1][3], late[1][4], late[1][5], lateMax, lateCpu / 100u, lateCpu % 100u,
+                 onCpu[0], onCpu[1], onCpu[2], onCpu[3], onCpu[4], onCpu[5],
+                 static_cast<unsigned long long>(lateFrom), static_cast<unsigned long long>(lateTo), lateText);
+        return 0;
+    }
+    snprintf(out, cap, "rounds %u/%u rc=%#x mean %llu us, worst %u us at delay %u, slow %u, nudges %llu, timeouts %llu, resets %llu | "
+             "switches %llu, clear before told %u, other ring %u, told after us <2:%u <5:%u <10:%u <20:%u <50:%u <100:%u <1000:%u never:%u max %u | untold %llu, rounds <0.5 ms %u <1 %u <1.9 %u <3 %u <6 %u more %u", i,
+             rounds, rc, static_cast<unsigned long long>(i ? sum / i : 0u), worst, worstAt, slow,
+             static_cast<unsigned long long>(gCp.preempt.nudges), static_cast<unsigned long long>(gCp.preempt.timeouts),
+             static_cast<unsigned long long>(gCp.recoveries), static_cast<unsigned long long>(done), gLabEarly, gLabOther, gLabGap[0], gLabGap[1],
+             gLabGap[2], gLabGap[3], gLabGap[4], gLabGap[5], gLabGap[6], gLabGap[7], gLabGapMax,
+             static_cast<unsigned long long>(gCp.preempt.untold - untold0), gLabTook[0], gLabTook[1], gLabTook[2], gLabTook[3], gLabTook[4],
+             gLabTook[5]);
+    return 0;
+}
+#endif

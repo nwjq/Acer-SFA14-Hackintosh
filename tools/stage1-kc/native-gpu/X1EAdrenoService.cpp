@@ -384,10 +384,19 @@ static void finalizeDetachedBo(const DetachedBo &d)
 
 } // namespace
 
+#if X1E_POWER_LAB
+extern "C" { int proc_selfpid(void); void proc_selfname(char *buf, int size); }
+static struct { uint64_t fence, at; uint32_t count; int pid; bool complete; char name[20]; } gLabWork[32];
+#endif
 
 void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool complete,
                                   uint64_t fence, uint32_t ring)
 {
+#if X1E_POWER_LAB
+    auto &w = gLabWork[fence & 31];
+    w.fence = fence; w.at = mach_absolute_time(); w.count = count; w.pid = proc_selfpid(); w.complete = complete;
+    proc_selfname(w.name, sizeof(w.name));
+#endif
     if (!gScanLock)
         return;
     IOSimpleLockLock(gScanLock);
@@ -531,6 +540,19 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
             uint64_t fence = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param1));
             uint64_t timeoutNs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2));
             __atomic_fetch_add(&gScanWaits, 1ULL, __ATOMIC_RELAXED);
+#if X1E_POWER_LAB
+            const IOReturn waited = x1eGpuWaitFence(fence, timeoutNs);
+            if (waited != kIOReturnSuccess) {
+                char state[320];
+                x1eGpuLabWaitState(fence, state, sizeof(state));
+                const auto &w = gLabWork[fence & 31];
+                uint64_t age = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time() - w.at, &age);
+                IOLog("[x1e-gpu] a frame gave up on fence %llu after %llu ms: from %s(%d) %llu ms ago, %u writes complete %d (%llu) | %s\n", fence, timeoutNs / 1000000ULL,
+                      w.name, w.pid, age / 1000000ULL, w.count, w.complete, w.fence, state);
+            }
+            return waited;
+#endif
             return x1eGpuWaitFence(fence, timeoutNs);
         }
         if (functionName->isEqualTo("X1EGpuHoldMark")) {   // param1 = uint32_t *mark
@@ -1942,6 +1964,23 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt_aging_us,
                   nullptr, 0,
                   x1eGpuPreemptAgingSysctl, "I",
                   "X1E 4.52: Ring 1 anti-starvation aging threshold in us (1000..500000)");
+#if X1E_POWER_LAB
+int x1eGpuHammer(uint32_t rounds, uint32_t from, uint32_t to, uint32_t mode, char *out, size_t cap);
+static int x1eGpuHammerSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    static char reply[1000];
+    if (!req->newptr) return SYSCTL_OUT(req, reply, strlen(reply) + 1u);
+    char line[64] = {};
+    if (req->newlen >= sizeof(line)) return EINVAL;
+    if (const int error = SYSCTL_IN(req, line, req->newlen)) return error;
+    uint32_t v[4] = {};
+    char *p = line;
+    for (auto &x : v) x = static_cast<uint32_t>(strtoul(p, &p, 0));
+    return x1eGpuHammer(v[0], v[1], v[2], v[3], reply, sizeof(reply));
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_hammer, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+                  x1eGpuHammerSysctl, "A", "rounds from to mode");
+#endif
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ddr_bw_floor,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EDdrBwFloor), (0 << 16) | 1,
@@ -2249,6 +2288,9 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_dcvs_swap_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_anim_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_compute_boost);
+#if X1E_POWER_LAB
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_hammer);
+#endif
         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt_aging_us);
         sysctl_register_oid(&sysctl__debug_x1e_ddr_bw_floor);

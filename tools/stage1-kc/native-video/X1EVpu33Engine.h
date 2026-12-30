@@ -32,6 +32,9 @@
 #include "../native-display/X1EPlatformShared.h"
 #include "X1EDecSlots.h"
 #include "X1EVpu33Hfi.h"
+#if X1E_POWER_LAB
+extern uint32_t gX1ELabKnob[8];
+#endif
 
 extern "C" {
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
@@ -1729,6 +1732,9 @@ static bool messageIrqLocked()
         maskIntrLocked();
         IOLog("[x1e-vpu33] message interrupt %s rc=%#x\n", gVpuIrqOn ? "on" : "not available, polling", rc);
     }
+#if X1E_POWER_LAB
+    if (gX1ELabKnob[4]) return false;
+#endif
     return gVpuIrqOn;
 }
 
@@ -1744,6 +1750,9 @@ static void lockEngine()
 static void waitMessageLocked(uint64_t until)
 {
     assert_wait_deadline(reinterpret_cast<event_t>(&gVpuEvent), THREAD_UNINT, until);
+#if X1E_POWER_LAB
+    if (!gX1ELabKnob[4])
+#endif
     if (gVpuIrqOn && !gVpu.systemSuspended) (void)armcpu_spi_set_enabled(kVpuIntid, true);
     IOLockUnlock(gVpu.lock);
     thread_block(THREAD_CONTINUE_NULL);
@@ -2734,6 +2743,10 @@ static inline void initLock()
 
 namespace x1e_vpu33 {
 
+#if X1E_POWER_LAB
+static uint32_t gLabResetFails;
+#endif
+
 /* Forgets every session. Their owners get an error with the next call. */
 static void dropSessionsLocked()
 {
@@ -2777,6 +2790,14 @@ static int resetVpuHardwareLocked(bool force)
 
     dropSessionsLocked();
 
+#if X1E_POWER_LAB
+    if (gLabResetFails) { // debug.x1e_vpu_ctrl=200+n: the next n resets fail
+        gLabResetFails--;
+        gVpu.sysErrCode = 1u;
+        IOLog("[x1e-vpu33] bench: reset refused, consecFail=%u\n", ++gVpu.consecResetFail);
+        return -5;
+    }
+#endif
     uint32_t mvs0cGdsc = 0u, mvs0Gdsc = 0u;
     const bool collapsedOk = powerOffVpuLocked(&mvs0cGdsc, &mvs0Gdsc);
     IODelay(2000);
@@ -2890,6 +2911,10 @@ static inline int handleSysctlCtrl(int32_t cmd)
         rc = ensureReadyLocked();
         if (rc == 0) rc = runDecSelfTestLocked(false);
         if (rc == 0) rc = runDecSelfTestLocked(true);
+#if X1E_POWER_LAB
+    } else if (cmd >= 200 && cmd < 210) {
+        gLabResetFails = static_cast<uint32_t>(cmd) - 200u;
+#endif
     } else if (cmd == 99) {
         rc = resetVpuHardwareLocked(true);
     } else if (cmd == 0) {

@@ -94,6 +94,9 @@ static void set(uint32_t mhz)
     while (gBuses && request(&gBus[gBuses - 1u], &kLowest, 1u)) --gBuses;
     const uint32_t addrs[2] = { gSh0.address, gMc0.address }, vals[2] = { encode(mhz, 0u), encode(mhz, 1u) };
     bool done = request(addrs, vals, 2u);
+#if X1E_POWER_LAB
+    if (gX1ELabKnob[7] == 99u) { gX1ELabKnob[7] = 0; done = false; }
+#endif
     ++gVotes;
     if (!done) {
         if (++gFailed <= 20u) IOLog("[x1e-power] no answer to the vote for %u MHz of memory clock, %u of %u\n", mhz, gFailed, gVotes);

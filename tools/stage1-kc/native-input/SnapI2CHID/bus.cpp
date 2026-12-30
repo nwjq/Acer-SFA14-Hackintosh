@@ -415,6 +415,9 @@ void SnapI2CHIDBus::postWakeAll()
 
     for (int i = 0; i < 8; i++) {
         if (snap[i]) {
+#if X1E_POWER_LAB
+            IOLog("[x1e-sleep] lab: HID bus %d\n", i); IOSleep(25);
+#endif
             if (!snap[i]->fStopping && snap[i]->fGate)
                 snap[i]->fGate->runAction(SnapI2CHIDBus::gatedPostWake);
             snap[i]->release();

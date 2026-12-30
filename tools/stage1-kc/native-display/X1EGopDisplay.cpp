@@ -52,6 +52,61 @@
 #include "X1ESpmi.h"
 #include "X1EPortFirmware.h"
 #include "X1EPowerPolicy.h"
+#if X1E_POWER_LAB
+uint32_t gX1ELabStage;   // bench only: forced decoder stage
+uint32_t gX1ELabGpu;     // bench: 1 one ring only, 2 with the unprotected write it used to have
+uint32_t gX1ELabNoFloor;
+uint32_t gX1ELabPace[2]; // during animation: 1 without the shared clock, or margin in percent | lowest level << 8 | highest << 12; samples to hold a climb
+uint64_t gX1ELabUcsi; // a UCSI command by hand; step 1 to send, 2 waiting for its end, 3 to acknowledge, 4 waiting for that, 0 finished
+uint32_t gX1ELabUcsiStep;
+uint8_t gX1ELabUcsiReply[52];
+uint32_t gX1ELabOldTick; // the display tick on a timer that the kernel holds back, as before
+uint32_t gX1ELabShort, gX1ELabCursorTicks; // bench: 1 judges short samples as before; refreshes that showed the pointer at a new place
+static uint32_t gX1ELabLid; // it seems closed for that many wakes
+uint32_t gX1ELabKnob[8]; // bench only: 0 GPU bandwidth ceiling, 1 CPU level ceiling, 2 old CPU floors, 3 GPU floor (99 old)
+uint8_t *gX1ELabSwap; // the last swap with a video
+uint32_t (*gX1ELabRing)[6], gX1ELabRings; // of the swaps: ms, layer mask, surface of layers 0 to 2, 0; and of what was staged
+static void x1eLabNote(uint32_t what, uint32_t a, uint32_t b, uint32_t c, uint32_t d = 0)
+{
+    if (!gX1ELabRing) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    uint32_t *r = gX1ELabRing[__atomic_fetch_add(&gX1ELabRings, 1u, __ATOMIC_RELAXED) & 1023u];
+    r[0] = static_cast<uint32_t>(ns / 1000000ull); r[1] = what; r[2] = a; r[3] = b; r[4] = c; r[5] = d;
+}
+uint32_t gX1ELabVs[12]; // vsync interrupts by how far the scan had come: <50 <100 <200 <500 <1000 <2000 <4000 more us, sum, worst, best
+static void x1eLabVsync(uint32_t line, uint32_t total)
+{
+    if (!total) return;
+    static const uint32_t limit[7] = { 50u, 100u, 200u, 500u, 1000u, 2000u, 4000u };
+    const uint32_t us = static_cast<uint32_t>(line * 8333ull / total);
+    uint32_t i = 0;
+    while (i < 7u && us >= limit[i]) ++i;
+    gX1ELabVs[i] = gX1ELabVs[i] + 1u;
+    gX1ELabVs[8] = gX1ELabVs[8] + us;
+    if (us > gX1ELabVs[9]) gX1ELabVs[9] = us;
+    if (!gX1ELabVs[10] || us < gX1ELabVs[10]) gX1ELabVs[10] = us ? us : 1u;
+}
+uint32_t (*gX1ELabTick)[6], gX1ELabTicks; // elapsed us, per cluster peak % | raw %, busiest core busy us, total us
+static uint32_t labOldCpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current, uint32_t peak, uint32_t sum,
+                               bool first, bool second, bool input, bool animation, bool frame, uint32_t runUs)
+{
+    // knob 2: the rule before December 23, always 160% of the present clock
+    if (sum >= 240u) return 12u;
+    uint32_t level = 0, floor = 0;
+    while (level < 12u && khz[level] < (uint64_t)khz[current] * peak * 160u / 10000u) ++level;
+    if (first && (input || animation)) floor = 3u;
+    else if (first ? frame : (second && (input || animation) && (sum >= 12u || peak >= 8u))) floor = 2u;
+    if (peak >= 85u) {
+        const uint32_t next = current + 2u > 3u ? current + 2u : 3u, burst = runUs >= 23000u ? 12u : runUs >= 15000u ? 9u : 0u;
+        if (floor < next) floor = next;
+        if (floor < burst) floor = burst;
+    }
+    if (floor > 12u) floor = 12u;
+    (void)mode;
+    return level < floor ? floor : level;
+}
+#endif
 #include "X1EGateTimer.h"
 #include "X1EIdleRefresh.h"
 #include "X1EActivity.h"
@@ -894,6 +949,11 @@ private:
     uint64_t fDpuWaits = 0, fDpuWaitUs = 0, fDpuPllTicks = 0, fDpuPllBadReads = 0;
     uint32_t dpuActiveRow(uint32_t line) const;
     bool dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due);
+#if X1E_POWER_LAB
+public:
+    void labLatch(uint32_t ms, uint32_t out[16]);
+private:
+#endif
 public:
     bool panelPhase(uint32_t *us, uint32_t *lines = nullptr, uint32_t to = 0);
     void panelFrame(uint32_t layers); // a new frame, with the layers it brings
@@ -1103,6 +1163,14 @@ static int videoLayerSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_
         value = 0;
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
+#if X1E_POWER_LAB
+    if (value == 9 && gX1EDisplay) {    // as if a monitor were connected
+        gX1EDisplay->videoBlock();
+        IOSleep(3000);
+        __atomic_store_n(&gX1EVideoBlocked, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+#endif
     if (value < 0 || value > 2) return EINVAL;
     __atomic_store_n(&gX1EVideoLayer, value, __ATOMIC_RELEASE);
     __atomic_store_n(&gX1EVideoHeldMs, 0ULL, __ATOMIC_RELAXED);
@@ -2298,6 +2366,9 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     if (lastTick && sampleTime >= lastTick)
         absolutetime_to_nanoseconds(sampleTime - lastTick, &elapsedNs);
     const uint64_t restNs = gov == 3 && lastTick ? x1e_power::sampleRestNs(elapsedNs) : 0u;
+#if X1E_POWER_LAB
+    if (!gX1ELabShort)
+#endif
     if (restNs) {
         uint64_t dl = 0;
         clock_interval_to_deadline(static_cast<uint32_t>(restNs), kNanosecondScale, &dl);
@@ -2353,6 +2424,12 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         uint32_t sumU[3] = { 0u, 0u, 0u };
         uint64_t ticks[3] = {}, busy[3] = {};
         bool okSample = true;
+#if X1E_POWER_LAB
+        if (!gX1ELabTick) gX1ELabTick = static_cast<uint32_t (*)[6]>(IOMallocZero(320u * 24u)); // __DATA has no room to spare
+        uint32_t none[6], *lab = gX1ELabTick ? gX1ELabTick[gX1ELabTicks & 255u] : none;
+        for (unsigned i = 0; i < 6u; ++i) lab[i] = 0;
+        lab[0] = static_cast<uint32_t>(elapsedNs / 1000u);
+#endif
         for (uint32_t c = 0; c < 12u; ++c) {
             uint64_t b = 0, idl = 0;
             if (x1e_get_cpu_busy_idle(c, &b, &idl) != 0) {
@@ -2366,6 +2443,12 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 uint32_t u = (tot > 0ULL) ? static_cast<uint32_t>((db * 100ULL) / tot) : 0u;
                 if (u > 100u) u = 100u;
                 uint32_t d = c >> 2;
+#if X1E_POWER_LAB
+                const uint32_t raw = gX1EClusterHwLvl[d];
+                if (raw > (lab[1 + d] & 0xffffu)) lab[1 + d] = (lab[1 + d] & 0xffff0000u) | raw;
+                if (u > lab[1 + d] >> 16) lab[1 + d] = (lab[1 + d] & 0xffffu) | u << 16;
+                if (db * 125u / 3000u > lab[4]) { lab[4] = static_cast<uint32_t>(db * 125u / 3000u); lab[5] = static_cast<uint32_t>(tot * 125u / 3000u); }
+#endif
                 ticks[d] += tot;
                 busy[d] += db;
                 if (u > maxU[d]) maxU[d] = u;
@@ -2375,6 +2458,9 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             gX1EPrevCpuIdle[c] = idl;
         }
         if (okSample && gX1EPerCpuInit) {
+#if X1E_POWER_LAB
+            ++gX1ELabTicks;
+#endif
             x1eRecordActivity(ticks, busy);
             uint32_t rIdx = gX1EUtilRingIdx;
             gX1EUtilRingIdx = (rIdx + 1u) % kX1EUtilWinTicks;
@@ -2397,6 +2483,10 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
             quiet = totalBusyPct < 60u; // of 1200, half a core
             static x1e_power::CoreSpan span;
+#if X1E_POWER_LAB
+            if (gX1ELabTick) gX1ELabTick[(gX1ELabTicks - 1u) & 255u][5] = totalBusyPct | span.cores << 16;
+            span.fullPct = gX1ELabKnob[4] ? gX1ELabKnob[4] : 300u;
+#endif
             const uint32_t cores = span.step(__atomic_load_n(&gX1ECoreSpan, __ATOMIC_RELAXED) ? mode : x1e_power::legacy, totalBusyPct, elapsedNs);
             // Scrolling has its deadlines in milliseconds, and keeps the deeper idle state.
             x1eUseCores(cores, span.heavy && !animBoost && mode != x1e_power::saver);
@@ -2421,7 +2511,16 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 saturatedUs[d] = !x1e_power::saturated(maxU[d]) ? 0u : fullUs < 1000000u ? static_cast<uint32_t>(fullUs) : 1000000u;
                 climbing |= mode && saturatedUs[d];
             }
+#if X1E_POWER_LAB
+            // bench: 1 without the shared clock; else margin in percent, lowest and highest level
+            frameClock.margin = gX1ELabPace[0] > 1u ? gX1ELabPace[0] & 0xffu : 140u;
+            frameClock.low = gX1ELabPace[0] >> 8 ? gX1ELabPace[0] >> 8 & 0xfu : 3u;
+            frameClock.high = gX1ELabPace[0] >> 8 ? gX1ELabPace[0] >> 12 & 0xfu : 9u;
+#endif
             uint32_t frameL = mode ? frameClock.step(mode, kX1EOppKhz, nextL, maxU, saturatedUs, animBoost, uiActive, elapsedNs) : 0u;
+#if X1E_POWER_LAB
+            if (gX1ELabPace[0] == 1u) frameL = 0u;
+#endif
             for (uint32_t d = 0; d < 3u; ++d) {
                 uint32_t curL = gX1EClusterHwLvl[d];
                 const bool paced = frameL && saturatedUs[d] < x1e_power::FrameClock::longUs;
@@ -2432,6 +2531,17 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                                         inputBoost, animBoost, top1Cluster, top2Cluster);
                 uint32_t cap = budget.limit(mode, d == top1Cluster);
                 if (cap > thermalMaxLvl) cap = thermalMaxLvl;
+#if X1E_POWER_LAB
+                if (gX1ELabKnob[2] == 1u)
+                    wantL = labOldCpuLevel(mode, kX1EOppKhz, curL, maxU[d], sumU[d], d == top1Cluster, d == top2Cluster,
+                                           inputBoost, animBoost, uiActive, saturatedUs[d]);
+                if (gX1ELabKnob[1] && cap > gX1ELabKnob[1]) cap = gX1ELabKnob[1];
+                if (gX1ELabNoFloor && mode && wantL == x1e_power::cpuFloor && // bench: the two lowest clocks as before
+                    !(d == top1Cluster ? uiActive : d == top2Cluster && (inputBoost || animBoost) && (sumU[d] >= 12u || maxU[d] >= 8u))) {
+                    const uint64_t need = (uint64_t)kX1EOppKhz[curL] * maxU[d] * (kX1EOppKhz[curL] > 1500000u ? 110u : 135u) / 10000u;
+                    wantL = need <= 710400u ? 0u : need <= 806400u ? 1u : 2u;
+                }
+#endif
                 if (wantL > cap) wantL = cap;
 
                 if (paced) {
@@ -2442,12 +2552,19 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                     nextL[d] = wantL;
                     gX1EClusterHoldTicks[d] = mode ? ((inputBoost || animBoost) ? 4u : 2u) :
                                                      ((inputBoost || animBoost) ? 16u : 6u);
+#if X1E_POWER_LAB
+                    if (gX1ELabPace[1] && mode && (inputBoost || animBoost)) gX1EClusterHoldTicks[d] = gX1ELabPace[1];
+#endif
                     gX1EClusterDownDiv[d] = 0u;
                 } else if (curL > cap) {
                     nextL[d] = cap;
                     gX1EClusterHoldTicks[d] = 0u;
                     gX1EClusterDownDiv[d] = 0u;
                 } else if (wantL < curL) {
+#if X1E_POWER_LAB
+                    // bench: 2 keeps the hold and then drops straight to the target, 3 drops at once
+                    if (gX1ELabKnob[2] == 3u || (gX1ELabKnob[2] == 2u && !gX1EClusterHoldTicks[d])) nextL[d] = wantL; else
+#endif
                     if (gX1EClusterHoldTicks[d] > 0u) {
                         gX1EClusterHoldTicks[d]--;
                         nextL[d] = curL;
@@ -2473,6 +2590,9 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                     frameL != 0u, x1eVideoMpps(shared),
                     shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED));
                 const uint32_t fixed = __atomic_load_n(&x1e_memory_vote::gFixedMhz, __ATOMIC_RELAXED);
+#if X1E_POWER_LAB
+                if (!fixed && gX1ELabKnob[5] && want > gX1ELabKnob[5]) x1e_memory_vote::set(gX1ELabKnob[5]); else
+#endif
                 x1e_memory_vote::set(fixed ? fixed : hold.step(want, elapsedNs));
             }
         } else if (okSample) {
@@ -3484,6 +3604,9 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                 if (len != 16u || data[12] || data[13] || data[14] || data[15])
                     tp->ucsi.step = x1e_batt::UcsiSession::Failed;
             } else if (op == x1e_batt::kOpUcsiRead) {
+#if X1E_POWER_LAB
+                if (gX1ELabUcsiStep == 2u && len == 12u + sizeof(gX1ELabUcsiReply)) memcpy(gX1ELabUcsiReply, data + 12u, sizeof(gX1ELabUcsiReply));
+#endif
                 tp->ucsi.received(data + 12u, len - 12u);
             }
         }
@@ -3696,6 +3819,34 @@ static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint
     }
     if (session.reading || session.writing) return;
     if (!enabled && session.step != UcsiSession::Start) return;
+#if X1E_POWER_LAB
+    if (gX1ELabUcsiStep && session.step == UcsiSession::Idle) {
+        if (gX1ELabUcsiStep == 2u && (session.cci & UcsiSession::kDone)) gX1ELabUcsiStep = 3u;
+        else if (gX1ELabUcsiStep == 4u && (session.cci & UcsiSession::kAck)) { gX1ELabUcsiStep = 0; return; }
+        if (gX1ELabUcsiStep & 1u) {
+            const uint64_t control = gX1ELabUcsiStep == 1u ? gX1ELabUcsi : UcsiSession::kCommandAck;
+            UcsiWriteReq request = {};
+            request.owner = kOwnerUcsi;
+            request.type = kTypeReqResp;
+            request.opcode = kOpUcsiWrite;
+            memcpy(request.buf + 8, &control, sizeof(control));
+            if (qcom_glink_send(&gX1EGlink, gX1EPmicChan, &request, sizeof(request)) == QcomGlinkOk) {
+                session.cci = 0;
+                session.writing = true;
+                clock_interval_to_deadline(5, NSEC_PER_SEC, &session.deadline);
+                ++gX1ELabUcsiStep;
+            }
+        } else {
+            PmicGlinkHdr request = {kOwnerUcsi, kTypeReqResp, kOpUcsiRead};
+            if (qcom_glink_send(&gX1EGlink, gX1EPmicChan, &request, sizeof(request)) == QcomGlinkOk) {
+                clock_interval_to_deadline(5, NSEC_PER_SEC, &session.deadline);
+                session.notified = false;
+                session.reading = true;
+            }
+        }
+        return;
+    }
+#endif
     UcsiSession::Stage target;
     const uint64_t control = session.next(enabled, target);
     if (control) {
@@ -4023,6 +4174,13 @@ static void x1ePortFirmwareCheck(const x1e_batt::TypecPanSnap &pan, uint64_t now
         x1ePortPowerCheck(pan, now, limits.settle, ready && gX1EPortCharge && x1e_adsp_pas::gHavePowered);
         return;
     }
+#if X1E_POWER_LAB
+    if (gX1ELabSockets & 0x400u) { // as if the display had just been pulled out
+        gX1ELabSockets &= ~0x400u;
+        (void)x1ePortStart(kX1EPortUsual);
+        return;
+    }
+#endif
     const auto &port = pan.ports[gX1EPortDisplay];
     const bool done = gX1EPortWatch.done(pan.ucsi, gX1EPortDisplay, port.valid ? port.mux : 0u, now, limits);
     if (gX1EPortWatch.shown && gX1EPortDisplay < 2u && pan.ucsi.conn[gX1EPortDisplay].power == 3u) gX1EPorts[gX1EPortDisplay].tries = 0;
@@ -4050,6 +4208,13 @@ static bool x1ePortNeedsSystem()
         p.last = x1e_spmi::readAlone(p.channel, 8, 4, r) ? x1e_port_fw::wire(r) : x1e_port_fw::Unknown;
         gX1EPortWoke |= p.state.needs(p.last, x1e_adsp_pas::gPowered);
     }
+#if X1E_POWER_LAB
+    if ((gX1ELabSockets & 0x800u) && gX1EPortLooks >= 8u) { // as if something had happened there
+        if (gX1ELabSockets & 0x1000u) gX1EPortCharge = 1; // and that is a display to be charged from
+        gX1ELabSockets &= ~0x1800u;
+        gX1EPortWoke = true;
+    }
+#endif
     return gX1EPortWoke;
 }
 
@@ -4078,6 +4243,9 @@ static void x1ePortFirmwareSettle(X1EPlatformShared *shared)
     gX1EPortLooks = 0;
     gX1EPortWoke = false;
     x1e_sleep_watch_port(gX1EPortCharge && x1e_adsp_pas::gHavePowered ? x1ePortNeedsSystem : nullptr);
+#if X1E_POWER_LAB
+    if (gX1ELabSockets & 0x800u) x1e_sleep_watch_port(x1ePortNeedsSystem);
+#endif
 }
 
 static int x1ePortPowerSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -5333,6 +5501,9 @@ static bool gX1ELidSysctlRegistered = false;
 
 static int x1eReadLidOpenRaw()
 {
+#if X1E_POWER_LAB
+    if (gX1ELabLid) return 0;
+#endif
     if (!gX1ELidReg) {
         if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidGpioPhys, 0x1000ULL)) {
             gX1ELidMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
@@ -5452,6 +5623,9 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         if (gX1ECpuFreqReady && gov >= 1)
             (void)x1eCpuFreqSetAllClustersKhz(gov == 2 ? gX1ECpuMaxKhz : 2515200u);
         x1eUsbPhyStandby(false);
+#if X1E_POWER_LAB
+        if (gX1ELabLid) --gX1ELabLid;
+#endif
         if (gX1EPortLooks)
             IOLog("[x1e-adsp-pas] USB-C ports in the sleep: %s to %s, %s to %s, %u looks\n", x1e_port_fw::name(gX1EPortAsleep[0].state.before),
                   x1e_port_fw::name(gX1EPortAsleep[0].last), x1e_port_fw::name(gX1EPortAsleep[1].state.before),
@@ -5525,6 +5699,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     if (gX1ECursorSysctlsRegistered)
         return;
     IOLog("XnuDisplay: R1 registering cursor sysctls...\n");
+#if X1E_POWER_LAB
+#endif
     sysctl_register_oid(&sysctl__debug_x1e_cursor_model);
     sysctl_register_oid(&sysctl__debug_x1e_cursor_test);
     sysctl_register_oid(&sysctl__debug_x1e_cursor_regs);
@@ -6541,6 +6717,12 @@ void XnuDisplay::vblTick(uint64_t hwTs)
     if (display->fPrevVblTs && vblTs > display->fPrevVblTs)
         display->fPeriodEst.observe(vblTs, display->fPrevVblTs, nominalPeriod);
     display->fPrevVblTs = vblTs;
+#if X1E_POWER_LAB
+    if (static int32_t at[2]; !display->fPanel && (at[0] != display->fCursorLastCx || at[1] != display->fCursorLastCy)) {
+        at[0] = display->fCursorLastCx; at[1] = display->fCursorLastCy; gX1ELabCursorTicks++;
+    }
+    if (!display->fPanel && display->fDpuMdp && display->fDpuIntfOff) x1eLabVsync(display->fDpuMdp[(display->fDpuIntfOff + 0xb0u) / 4u], display->fDpuVTotal);
+#endif
     if (hwTs)
         display->fVBLDue = hwTs;
     // Release any latched flip & kCurrentSwap BEFORE notifying WindowServer of VBL so its immediate
@@ -7795,6 +7977,25 @@ void XnuDisplay::program_hardware_gated()
         surface = fShown;
         area = ioSurfaceWidth(fShown) * ioSurfaceHeight(fShown);
     }
+#if X1E_POWER_LAB
+    {
+        uint32_t id[4] = {};
+        for (unsigned n = 0; n < 4; ++n)
+            if (IOSurface *s = (layers >> n & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * n) : nullptr) id[n] = static_cast<uint32_t>(ioSurfaceID(s));
+        x1eLabNote(layers, id[0], id[1], id[2], id[3]);
+    }
+    if (gX1ELabTick) { // per layer mask: swaps, and of each layer the surface, its format and where it goes
+        uint32_t *row = gX1ELabTick[260] + 17u * (layers & 15u);
+        ++row[0];
+        for (unsigned i = 0; i < kSwapLayerCount; i++) {
+            IOSurface *c = (layers >> i & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * i) : nullptr;
+            row[1 + 4 * i] = c ? static_cast<uint32_t>(ioSurfaceWidth(c) | ioSurfaceHeight(c) << 16) : 0u;
+            row[2 + 4 * i] = c ? ioSurfacePixelFormat(c) : 0u;
+            row[3 + 4 * i] = static_cast<uint32_t>(at<int32_t>(swap, 81 + 16 * i)) << 16 | (at<int32_t>(swap, 85 + 16 * i) & 0xffff);
+            row[4 + 4 * i] = static_cast<uint32_t>(at<int32_t>(swap, 89 + 16 * i)) << 16 | (at<int32_t>(swap, 93 + 16 * i) & 0xffff);
+        }
+    }
+#endif
     uint32_t maskBit = 1u << (layers & 15u);
     if (!(fSeenLayerMasks & maskBit)) {   // log each layer mask once per boot instead of spamming on alternating cursor/desktop swaps
         fSeenLayerMasks |= maskBit;
@@ -7984,6 +8185,9 @@ void XnuDisplay::copyLoop()
         if (fOverlay) {   // a new frame of the video leaves the GPU alone
             drawn = !fOverlay->copyNew || surface != fOverlay->desktop;
             fOverlay->desktop = surface;
+#if X1E_POWER_LAB
+            x1eLabNote(0x200u, static_cast<uint32_t>(ioSurfaceID(surface)), drawn, fOverlay->copyNew, fCopyRefresh);
+#endif
         }
         if (fOverlay && fOverlay->copyNew) {
             fOverlay->copyNew = false;
@@ -10127,6 +10331,9 @@ bool XnuDisplay::videoTakeSwap(void *swap, uint8_t layers)
         next.target = {at<int32_t>(swap, 81 + 16 * layer), at<int32_t>(swap, 85 + 16 * layer),
                        at<int32_t>(swap, 89 + 16 * layer), at<int32_t>(swap, 93 + 16 * layer)};
         changed = true;
+#if X1E_POWER_LAB
+        if (gX1ELabSwap) memcpy(gX1ELabSwap, swap, kSwapNext);
+#endif
     }
     if (!changed) return false;
     videoSet(fOverlay->swap, next);
@@ -10240,6 +10447,9 @@ void XnuDisplay::videoPrepare()
         else if (!x1e_dpu_video::plan(f, fOverlay->shown.source, fOverlay->shown.target, fOverlay->shown.desktopW, fOverlay->shown.desktopH,
                                       (mixer & 0xffff) * 2, mixer >> 16, fOverlay->plan)) error = "placement";
         else if (!videoMap(surface, bytes)) error = "mapping";
+#if X1E_POWER_LAB
+        if (gX1ELabKnob[7]) error = "test";
+#endif
         const auto &t = fOverlay->shown.target;
         snprintf(gX1EVideoLayerText, sizeof(gX1EVideoLayerText), "%s, %ux%u %#x, planes %llu %llu, rows %llu %llu, %d,%d %dx%d at %d,%d %dx%d of %ux%u, frame %llu, flushed %llu",
                  error ? error : "shown", f.width, f.height, f.format, f.luma, f.chroma, f.lumaStride, f.chromaStride,
@@ -10334,6 +10544,10 @@ uint32_t XnuDisplay::videoStageLocked()
     static constexpr uint32_t kQos[] = {0x48u, 0x60u, 0x64u, 0x68u, 0x6cu, 0x74u, 0x78u, 0x134u, 0x330u};
     auto reg = [this](uint32_t offset) -> volatile uint32_t & { return fDpuMdp[offset / 4u]; };
     fVideoNew = false;
+#if X1E_POWER_LAB
+    x1eLabNote(0x100u, fOverlay->shown.surface ? static_cast<uint32_t>(ioSurfaceID(fOverlay->shown.surface)) : 0u,
+               0u, 0u);
+#endif
     const bool on = fOverlay->shown.surface && gX1EVideoOwner == this, above = gX1EVideoLayer == 2 && !fPanel;
     if (!on && !fVideoLayers) return 0u;
     const uint32_t stage = above ? 4u : 2u;     // where the cursor is otherwise, which is drawn into the desktop now
@@ -10935,6 +11149,9 @@ void XnuDisplay::dpuVsyncIrqHandler(void *ctx)
     if (mdpStat & kIntf5VsyncBit) {
         d->fDpuMdp[0x18u / 4u] = kIntf5VsyncBit;
         __asm__ volatile("dsb sy" ::: "memory");
+#if X1E_POWER_LAB
+        x1eLabVsync(d->fDpuMdp[(d->fDpuIntfOff + 0xb0u) / 4u], d->fDpuVTotal);
+#endif
         __atomic_store_n(&d->fDpuIrqLastTs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&d->fDpuIrqLastHwFrame, d->fDpuMdp[(d->fDpuIntfOff + kIntfFrameCount) / 4u], __ATOMIC_RELAXED);
         __atomic_add_fetch(&d->fDpuIrqCount, 1ULL, __ATOMIC_RELAXED);
@@ -11046,6 +11263,27 @@ uint32_t XnuDisplay::dpuActiveRow(uint32_t line) const
 }
 
 // The VBL tick's time from the INTF line counter: just after the panel latches a frame, so that the tick finds the flip taken.
+#if X1E_POWER_LAB
+// Bench: at which lines the frame counter moves and a flip is taken: more than 16 before, before, 0, 1-3, 4-7, 8-15, 16-31, later.
+void XnuDisplay::labLatch(uint32_t ms, uint32_t out[16])
+{
+    if (!fDpuMdp || !fDpuIntfOff || !fDpuVTotal) return;
+    volatile uint32_t *const line = &fDpuMdp[(fDpuIntfOff + kIntfLineCount) / 4u], *const count = &fDpuMdp[(fDpuIntfOff + kIntfFrameCount) / 4u],
+        *const flush = &fDpuMdp[(x1e_typec_dp::kMdpCtl0 + x1e_typec_dp::kCtlFlush) / 4u];
+    uint64_t end = 0;
+    nanoseconds_to_absolutetime(ms * 1000000ULL, &end);
+    end += mach_absolute_time();
+    uint32_t frame = *count, waiting = *flush & 3u;
+    while (mach_absolute_time() < end) {
+        const uint32_t at = *line, f = *count, w = *flush & 3u;
+        const uint32_t before = fDpuVTotal - at;
+        const uint32_t bin = at > fDpuVTotal / 2 ? (before > 16u ? 0u : 1u) : !at ? 2u : at < 4u ? 3u : at < 8u ? 4u : at < 16u ? 5u : at < 32u ? 6u : 7u;
+        if (f != frame) ++out[bin];
+        if (waiting && !w) ++out[8u + bin];
+        frame = f; waiting = w;
+    }
+}
+#endif
 bool XnuDisplay::dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due)
 {
     if (!fDpuPll || !fDpuMdp || !fDpuVTotal || !period)
@@ -11056,6 +11294,9 @@ bool XnuDisplay::dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due)
         return false;
     }
     uint32_t lines = (fDpuVTotal + x1e_display::IdleRefresh::afterLatch - line) % fDpuVTotal;
+#if X1E_POWER_LAB
+    if (gX1ELabOldTick) lines = (2u * fDpuVTotal - line) % fDpuVTotal;
+#endif
     if (lines < fDpuVTotal / 4u)   // just past a tick (or right before one): the next blanking, a whole frame later
         lines += fDpuVTotal;
     *due = now + period * lines / fDpuVTotal;
@@ -11216,6 +11457,9 @@ void XnuDisplay::panelFrame(uint32_t layers)
     static x1e_power::FrameBeat beat;
     if (desktop && beat.late(ticks))
         __atomic_fetch_add(&gX1EFramesLate, 1u, __ATOMIC_RELAXED);
+#if X1E_POWER_LAB
+    if (gX1ELabTick) ++gX1ELabTick[256][ticks < 23u ? ticks : 23u];
+#endif
 }
 
 // Every tick. Only at 120 Hz: the slower rates are within the range the panel states.
@@ -11225,6 +11469,9 @@ void XnuDisplay::panelStill_gated()
         fDpuIntfOff < 0x34000u || !fDisplayOn || fRefreshHz != 120u || fLatchPending || fPendingCopy || fRefreshLeft)
         return;
     X1EPanelPeriod hw{fDpuCtlLock, fDpuMdp, fDpuIntfOff, fDpuVTotal, !dpuRateSwitching()};
+#if X1E_POWER_LAB
+    gX1EIdleRefresh.quietTenths = gX1ELabKnob[6] ? gX1ELabKnob[6] : 20u;
+#endif
     (void)gX1EIdleRefresh.still(hw, x1eUptimeMs());
 }
 

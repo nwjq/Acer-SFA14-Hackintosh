@@ -109,6 +109,9 @@ static int reconnect(EngineState &engine)
     }
     // The firmware retains the HFI rings. Reconnect, without a new SYS_INIT.
     int err = triggerCtrlInitLocked();
+#if X1E_POWER_LAB
+    if (gX1ELabKnob[4] == 2u) { gX1ELabKnob[4] = 0; err = -110; }
+#endif
     if (err) return err;
     engine.fwBooted = engine.sysReady = true;
     engine.lastErr = 0;

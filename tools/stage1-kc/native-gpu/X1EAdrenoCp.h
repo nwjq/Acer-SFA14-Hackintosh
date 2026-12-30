@@ -32,6 +32,9 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                          uint32_t writeCount = 0, bool writesComplete = false);
 IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs, bool tellLost = false); // whether a reset took the work
 uint64_t x1eGpuLastSubmittedFence();
+#if X1E_POWER_LAB
+void x1eGpuLabWaitState(uint64_t fence, char *text, size_t size);
+#endif
 uint64_t x1eGpuReadTimestamp();
 uint64_t x1eGpuFaultCount();
 uint64_t x1eGpuSuspendCount();

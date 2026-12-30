@@ -181,6 +181,20 @@ public:
         pump();
     }
 
+#if X1E_POWER_LAB
+    volatile uint32_t labDrop = 0;      // bench: so many completions go unnoticed
+    void labState(uint32_t out[8]) const // without the lock
+    {
+        const volatile CQE *cq = static_cast<const volatile CQE *>(cq_.va);
+        const uint64_t now = mach_absolute_time();
+        uint64_t oldest = 0;
+        uint32_t op = 0;
+        for (const Slot &slot : slots_)
+            if (slot.request && now - slot.sentAt > oldest) { oldest = now - slot.sentAt; op = slot.command.cdw0; }
+        out[0] = inFlight_; out[1] = head_ | tail_ << 8 | phase_ << 16; out[2] = cq[head_].status | cq[head_].cid << 16;
+        out[3] = root_->r32(0x830); out[4] = root_->r32(0x828); out[5] = bar_->r32(kCSTS); out[6] = op; out[7] = (uint32_t)(oldest / 24000u);
+    }
+#endif
 
 private:
     static constexpr uint32_t kListEntries = kPageSize / sizeof(uint64_t);
@@ -353,6 +367,9 @@ private:
                     IOLog("[x1e-nvme] completion %#x for no command\n", cid);
                     continue;
                 }
+#if X1E_POWER_LAB
+                if (labDrop) { labDrop = labDrop - 1; continue; }
+#endif
                 retire(slot, status >> 1, finished);
             }
             if (n && !away_) bar_->w32(cqDoorbell_, head_);

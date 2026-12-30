@@ -29,6 +29,10 @@ extern const uint32_t x1e_gmu_fw_size;
 extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 }
 
+#if X1E_POWER_LAB
+extern uint32_t gX1ELabKnob[8];
+extern uint32_t gX1ELabGpu;
+#endif
 namespace {
 
 // Physical windows (verified from X1E80100 DT and Stage 4.2)
@@ -1289,9 +1293,19 @@ static bool voteGpuOpp(uint32_t oppIdx, uint32_t minBwIdx = 0u)
         bwIdx = minBwIdx;
     if (bwIdx >= kNumBwLevels)
         bwIdx = kNumBwLevels - 1u;
+#if X1E_POWER_LAB
+    if (gX1ELabKnob[0] && bwIdx > gX1ELabKnob[0]) bwIdx = gX1ELabKnob[0];
+    if (gX1ELabGpu & 32u) return false;
+#endif
     struct __attribute__((packed)) { uint32_t header, ack_type, freq, bw; } voteMsg = { 0, 1u, oppIdx, bwIdx };
+#if X1E_POWER_LAB
+    x1eGpuNote('v', 0u, 0u, gGmu.curOpp, oppIdx, bwIdx);
+#endif
     if (!hfiSendAndWaitAck(30u, &voteMsg, sizeof(voteMsg), "DCVS_VOTE", false))
         return false;
+#if X1E_POWER_LAB
+    x1eGpuNote('V', 0u, 1u, gGmu.curOpp, oppIdx, gmuRd(gGmu.gmuCore.va, kGmuRpmhPowerState));
+#endif
     __atomic_store_n(&gGmu.curOpp, oppIdx, __ATOMIC_RELEASE);
     __atomic_store_n(&gGmu.curBwIdx, bwIdx, __ATOMIC_RELEASE);
     return true;
@@ -1664,6 +1678,10 @@ static void gpuDcvsThread(void *, wait_result_t)
         }
         if (mode && (inputActive || animActive) && rtLock == 0) {
             uint32_t floor = x1e_power::gpuFloor;
+#if X1E_POWER_LAB
+            if (gX1ELabKnob[3] == 99u) floor = sampleBusyPct >= 40u ? 11u : sampleBusyPct >= 22u ? 9u : inputActive ? 8u : 6u;
+            else if (floor < gX1ELabKnob[3]) floor = gX1ELabKnob[3];
+#endif
             if (!inputActive && floor > static_cast<uint32_t>(rtAnimOpp))
                 floor = static_cast<uint32_t>(rtAnimOpp);
             if (want < floor) {
@@ -1702,6 +1720,9 @@ static void gpuDcvsThread(void *, wait_result_t)
             wantBw = minBwIdx;
         if (wantBw >= kNumBwLevels)
             wantBw = kNumBwLevels - 1u;
+#if X1E_POWER_LAB
+        if (gX1ELabKnob[0] && wantBw > gX1ELabKnob[0]) wantBw = gX1ELabKnob[0];
+#endif
 
         if (want != cur || wantBw != __atomic_load_n(&gGmu.curBwIdx, __ATOMIC_RELAXED)) {
             if (voteGpuOpp(want, minBwIdx)) {
@@ -1972,11 +1993,21 @@ bool x1eGmuGxAcquire()
     if (!gGmu.gxLock) return x1eGmuIsGxPowered();
     IOLockLock(gGmu.gxLock);
     ++gGmu.gxUsers;
+#if X1E_POWER_LAB
+    if (gX1ELabGpu & 16u) { gX1ELabGpu &= ~16u; IOLockUnlock(gGmu.gxLock); return false; }
+#endif
     unsigned us = 0;
+#if X1E_POWER_LAB
+    const uint32_t before = gmuRd(gGmu.gmuCore.va, kGmuRpmhPowerState);
+    const bool held = gGmu.oobGpuSetHeld;
+#endif
     if (!gGmu.oobGpuSetHeld && gGmu.hfiReady && !setGxHold(true, &us)) {
         IOLog("[x1e-gpu] GX hold failed after %u us, GX_GDSCR=%#x\n", us, rd32(gGmu.gpuccVa, kCcGxGdscr));
         x1eGmuNoteFault("GX hold");
     }
+#if X1E_POWER_LAB
+    if (!held) x1eGpuNote('H', 0u, gGmu.oobGpuSetHeld, us, before, gGmu.gxUsers);
+#endif
     const bool on = gGmu.oobGpuSetHeld;
     IOLockUnlock(gGmu.gxLock);
     return on;
@@ -1987,6 +2018,9 @@ void x1eGmuGxRelease()
     if (!gGmu.gxLock) return;
     IOLockLock(gGmu.gxLock);
     if (gGmu.gxUsers) --gGmu.gxUsers;
+#if X1E_POWER_LAB
+    if (!gGmu.gxUsers && gGmu.oobGpuSetHeld) x1eGpuNote('R', 0u, 0u, 0u, 0u, 0u);
+#endif
     if (!gGmu.gxUsers && gGmu.ifpc && gGmu.ifpcWanted && gGmu.oobGpuSetHeld && gGmu.hfiReady) setGxHold(false, nullptr);
     IOLockUnlock(gGmu.gxLock);
 }

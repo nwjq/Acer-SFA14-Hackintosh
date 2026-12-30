@@ -36,6 +36,7 @@ extern volatile uint32_t x1e_klog_pos;
 extern void (* volatile x1e_klog_flush_fn)(void);
 unsigned panic_active(void);
 extern "C" void x1e_klog_flush_now(void);
+int x1e_nvme_lab(uint32_t op, uint32_t arg, uint32_t out[8]);
 }
 
 namespace {
@@ -275,6 +276,9 @@ private:
     char revision_[16] = "1.0";
     char info_[4] = "";
 
+#if X1E_POWER_LAB
+    friend int x1e_nvme_lab(uint32_t op, uint32_t arg, uint32_t out[8]);
+#endif
     static void publishAfterBSD(void *arg, wait_result_t);
     static void logTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void panicFlushLog(void);
@@ -334,6 +338,11 @@ constexpr uint32_t kLogRingHdrBytes = 64;
 constexpr uint32_t kLogRingBodyCap = kLogRingTotalBytes - kLogRingHdrBytes;
 } // namespace
 
+#if X1E_POWER_LAB
+static bool gLabHoldLog;
+static volatile uint32_t gLabLogMs = 3000;
+static volatile uint32_t gLabDropPolled;
+#endif
 
 void
 X1ENVMeBlock::setup_klog_ring()
@@ -410,6 +419,9 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     if (!panic_ctx && cur_pos == klog_last_pos_) {
         return;
     }
+#if X1E_POWER_LAB
+    if (!panic_ctx && gLabHoldLog) return;
+#endif
     if (panic_ctx) {
         panicking_ = true;
         if (asleep_) {
@@ -483,6 +495,9 @@ X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
     if (self) {
         self->flush_klog(false);
         sender->setTimeoutMS(3000);
+#if X1E_POWER_LAB
+        sender->setTimeoutMS(gLabLogMs);
+#endif
     }
 }
 
@@ -550,6 +565,9 @@ X1ENVMeBlock::submit(Queue &q, SQE cmd, uint32_t *dw0_out)
                 q.phase ^= 1;
             }
             bar_.w32(doorbell(q.qid, true), q.head);
+#if X1E_POWER_LAB
+            if (gLabDropPolled) { gLabDropPolled = 0; continue; }
+#endif
             if (got_cid != cid) {       // of another command: taking it for ours would report data that is not there yet
                 IOLog("[x1e-nvme] completion cid %u != submitted %u\n", got_cid, cid);
                 continue;
@@ -1433,6 +1451,66 @@ X1ENVMeBlock::start(IOService *provider)
     return true;
 }
 
+#if X1E_POWER_LAB
+// Bench only. 0 reads the power state, APST and temperature, 1 asks for a power state, 2 turns APST on or off,
+// 3 sets its idle times (ms to PS3, high half ms from there to PS4), 4 holds the log back, 5 loses that many completions,
+// 6 loses the next one of the polled queue, 7 shows the queue: commands out, head/tail/phase, next entry, MSI status and
+// enable, CSTS, the oldest command and its age in ms.
+extern "C" int
+x1e_nvme_lab(uint32_t op, uint32_t arg, uint32_t out[8])
+{
+    auto *d = X1ENVMeBlock::s_instance_;
+    static DMA page;
+    if (!d || (!page.va && !page.alloc(kPageSize))) return -1;
+    if (op == 4) { gLabHoldLog = arg != 0; return 0; }
+    if (op == 8) { gLabLogMs = arg ? arg : 3000; return 0; }
+    if (op == 5) { d->async_.labDrop = arg; return 0; }
+    if (op == 6) { gLabDropPolled = arg; return 0; }
+    if (op == 7) { d->async_.labState(out); return 0; }
+    if (op == 9) {  // the lent memory: 0 takes it back, 1 gives it again, 2 asks
+        SQE c = {};
+        c.cdw0 = arg == 2 ? 0x0a : 0x09; c.cdw10 = 0x0d; c.prp1 = page.pa;
+        IOLockLock(d->io_lock_);
+        const int state = arg == 1 ? !d->lend_memory(true) : d->submit(d->admin_, c, &out[0]);
+        IOLockUnlock(d->io_lock_);
+        out[1] = d->lent_pages_; out[2] = d->lent_count_;
+        return state;
+    }
+    auto run = [&](uint32_t opcode, uint32_t cdw10, uint32_t cdw11, uint32_t nsid, uint32_t *dw0) {
+        SQE c = {};
+        c.cdw0 = opcode; c.nsid = nsid; c.prp1 = page.pa; c.cdw10 = cdw10; c.cdw11 = cdw11;
+        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)page.va, kPageSize);
+        __builtin_arm_dsb(0xf);
+        const int rc = d->submit(d->admin_, c, dw0);
+        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)page.va, kPageSize);
+        __builtin_arm_dsb(0xf);
+        return rc;
+    };
+    auto *table = static_cast<uint64_t *>(page.va);
+    int rc = -1;
+    IOLockLock(d->io_lock_);
+    if (op == 0) {
+        rc = run(0x0a, 0x02, 0, 0, &out[0]);
+        if (!rc) rc = run(0x0a, 0x0c, 0, 0, &out[1]);
+        out[2] = (uint32_t)table[0]; out[3] = (uint32_t)table[3];
+        if (!rc) rc = run(0x02, 0x7fu << 16 | 2u, 0, 0xffffffffu, nullptr);
+        const uint8_t *log = static_cast<const uint8_t *>(page.va);
+        out[4] = log[1] | log[2] << 8;
+        out[5] = OSReadLittleInt32(log, 112); out[6] = OSReadLittleInt32(log, 128); out[7] = OSReadLittleInt32(log, 144); // cycles, hours, unsafe
+    } else if (op == 1) {
+        rc = run(0x09, 0x02, arg, 0, &out[0]);
+    } else if (op == 2 || op == 3) {
+        rc = run(0x0a, 0x0c, 0, 0, &out[0]);
+        if (!rc && op == 3) {
+            for (unsigned i = 0; i < 3; ++i) table[i] = (uint64_t)(arg & 0xffffu) << 8 | 3u << 3;
+            table[3] = (uint64_t)(arg >> 16) << 8 | 4u << 3;
+        }
+        if (!rc) rc = run(0x09, 0x0c, op == 3 || arg, 0, &out[1]);
+    }
+    IOLockUnlock(d->io_lock_);
+    return rc;
+}
+#endif
 
 void
 X1ENVMeBlock::free()

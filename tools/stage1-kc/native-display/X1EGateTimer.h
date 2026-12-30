@@ -7,6 +7,10 @@
 #include <IOKit/IOWorkLoop.h>
 #include <kern/thread_call.h>
 
+#if X1E_POWER_LAB
+extern uint32_t gX1ELabOldTick;
+#endif
+
 class X1EGateTimer {
 public:
     typedef void (*Action)(OSObject *owner);
@@ -42,7 +46,11 @@ public:
     void wakeAtTime(uint64_t due)
     {
         const uintptr_t turn = __atomic_add_fetch(&turn_, 1u, __ATOMIC_ACQ_REL);
-        thread_call_enter_delayed_with_leeway(call_, reinterpret_cast<thread_call_param_t>(turn), due, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
+        uint32_t urgency = THREAD_CALL_DELAY_SYS_CRITICAL;
+#if X1E_POWER_LAB
+        if (gX1ELabOldTick) urgency = THREAD_CALL_DELAY_USER_NORMAL;
+#endif
+        thread_call_enter_delayed_with_leeway(call_, reinterpret_cast<thread_call_param_t>(turn), due, 0, urgency);
     }
 
     void cancelTimeout()

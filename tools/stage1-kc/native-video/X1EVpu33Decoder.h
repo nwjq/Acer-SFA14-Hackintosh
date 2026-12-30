@@ -9,6 +9,9 @@
  */
 #pragma once
 
+#if X1E_POWER_LAB
+extern uint32_t gX1ELabStage;
+#endif
 #include "X1EVpu33DecFixture.h"
 
 namespace x1e_vpu33 {
@@ -696,6 +699,9 @@ static void decProcessMsgLocked(DecSession &s, const uint8_t *raw, uint32_t byte
 static int decSendStageCheckedLocked(DecSession &s, uint32_t w, uint32_t h)
 {
     uint32_t stg = s.stageFallback ? 1u : decStageFor(w, h);
+#if X1E_POWER_LAB
+    if (gX1ELabStage) stg = gX1ELabStage;
+#endif
     const bool confirm = (stg == 2u);
     s.stageReqPending = confirm;
     s.stageWaitAck    = confirm;
