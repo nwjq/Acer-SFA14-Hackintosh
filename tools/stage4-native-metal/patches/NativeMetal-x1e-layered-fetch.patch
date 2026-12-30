@@ -1,0 +1,200 @@
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3502,13 +3502,6 @@
+                         }
+                         let has_fb_fetch_barrier =
+                             has_pass_flag(pass_flags, pass_id, PASS_FLAG_FB_FETCH_BARRIER);
+-                        if has_fb_fetch_barrier && array_len > 1 {
+-                            note_reject_detail(format!(
+-                                "pass {}: layered framebuffer fetch (array_len={}) is unsupported",
+-                                pass_id, array_len
+-                            ));
+-                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+-                        }
+                         // Layer 2/5/7 GMEM policy: validate Multi-MRT (1..=8), backend approval,
+                         // 16x4 fast-resolve padding safety, optional per-MRT MSAA resolve targets
+                         // (BLIT_EVENT_STORE or Mesa store_cp_blit), and absence of real self-feedback;
+@@ -3537,7 +3530,7 @@
+                             let has_midpass_barrier =
+                                 has_pass_flag(pass_flags, pass_id, PASS_FLAG_MIDPASS_BARRIER);
+                             let fb_fetch_gmem_unsupported = has_fb_fetch_barrier
+-                                && (samples > 1
++                                && (array_len > 1 || samples > 1
+                                     || !rp.color_attachments.iter().any(|a| a.texture.id != 0));
+                             let sysmem_illegal_ds = rp.depth_stencil_attachment.is_some_and(|ds| {
+                                 registry.get_live(ds.texture).map_or(true, |m| {
+@@ -3591,7 +3584,7 @@
+                                         sysmem_reason = if tiles > 1 && has_uav_write {
+                                             "gmem downgraded: several bins with storage writes"
+                                         } else if fb_fetch_gmem_unsupported {
+-                                            "gmem downgraded: msaa or depth-only fb-fetch"
++                                            "gmem downgraded: layered, msaa or depth-only fb-fetch"
+                                         } else if has_midpass_barrier && !sysmem_illegal_ds {
+                                             "gmem downgraded: mid-pass barrier"
+                                         } else {
+@@ -8220,7 +8213,7 @@
+     }
+
+     #[test]
+-    fn nm03_layered_fb_fetch_rejected_and_msaa_demoted() {
++    fn nm03_layered_and_msaa_fb_fetch_use_sysmem() {
+         use native_metal_schema::{BlendFactor, BlendOp, CullMode};
+         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+         let mut cache = CacheOwnershipTracker::default();
+@@ -8315,7 +8308,7 @@
+             ps_sysval_regs: 0,
+         };
+
+-        // 1. Layered FB-fetch (array_len = 2) rejected in BOTH GMEM and SYSMEM!
++        // 1. Layered FB-fetch needs a SYSMEM array descriptor regardless of the requested mode.
+         for mode in [RenderMode::Gmem, RenderMode::Sysmem] {
+             let mut plan = CommandPlan::new(
+                 10,
+@@ -8343,10 +8336,11 @@
+             plan.bind_render_pipeline(pso).unwrap();
+             plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+             plan.end_render_pass().unwrap();
+-            assert!(matches!(
+-                plan.freeze_to_batch(&reg, &mut cache, 1),
+-                Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+-            ));
++            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
++            let pl = extract_begin_pass_payload(&frozen.batch_bytes);
++            assert_eq!(pl.render_mode, RenderMode::Sysmem as u32);
++            assert_eq!(pl.reserved, 2);
++            assert_eq!(pl.colors[0].array_pitch_bytes, 64 * 256);
+         }
+
+         // 2. Non-layered MSAA 4x FB-fetch demotes cleanly from GMEM to SYSMEM!
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -164,8 +164,8 @@
+         g_pm4_last_tag = "fb_no_bound_rt";
+         return false;
+     }
+-    if (rp.reserved > 1u) {
+-        // Layered framebuffer fetch requires gl_Layer + 2D-array descriptors (not yet wired).
++    const bool layered = rp.reserved > 1u;
++    if (layered && gmem_plan) {
+         g_pm4_last_tag = "fb_layered";
+         return false;
+     }
+@@ -206,14 +206,15 @@
+             tp.gpu_va = att.va;
+             tp.width = att.width ? att.width : rp.render_width;
+             tp.height = att.height ? att.height : rp.render_height;
+-            tp.depth_or_layers = 1u;
++            tp.depth_or_layers = layered ? rp.reserved : 1u;
+             tp.stride_bytes = att.stride_bytes;
+-            tp.array_pitch_bytes = 0u; // single-layer FB-fetch: let descriptor packer derive exact UBWC/TILED/LINEAR pitch
++            tp.array_pitch_bytes = layered ? att.array_pitch_bytes : 0u;
+             tp.mip_levels = 1u;
+             tp.sample_count = samples;
+             tp.pixel_format = att.pixel_format;
+             tp.layout = att.layout;
+-            tp.tex_type = (samples > 1u) ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D;
++            tp.tex_type = layered ? NM_A740_TEX_2D_ARRAY :
++                          (samples > 1u ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D);
+         }
+         uint32_t *dst = out_words.data() + i * NM_A740_BINDLESS_DESC_DWORDS;
+         const NmEmitStatus pst = nm_a740_pack_texture_descriptor(&tp, dst);
+@@ -4143,20 +4144,13 @@
+                             }
+                         }
+                         if (sys_end < hdr.command_count) {
+-                            bool sys_has_fb_fetch_barrier = false;
+                             for (uint32_t j = ci + 1u; j < sys_end; ++j) {
+                                 if (commands[j].opcode == NM_CMD_BARRIER) {
+                                     sys_has_any_barrier = true;
+-                                    if (commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
+-                                        sys_has_fb_fetch_barrier = true;
+-                                    }
++                                    break;
+                                 }
+                             }
+                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
+-                            if (rp.reserved > 1u && (sys_fb_mask != 0u || sys_has_fb_fetch_barrier)) {
+-                                g_pm4_last_tag = "sys_fb_layered";
+-                                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+-                            }
+                             if (sys_fb_mask != 0u) {
+                                 if (!pack_fb_fetch_descriptors(rp, nullptr, sys_fb_mask,
+                                                                sys_fb_desc_words, sys_fb_tex_count)) {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -661,6 +661,7 @@
+     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
+     std::vector<uint32_t> dyn_tg_indices_;
+     nir_builder b_{};
++    nir_def *fragment_layer_ = nullptr;
+     LoweredReflectionMeta meta_;
+     NmAirStatus status_ = NM_AIR_OK;
+     std::string err_;
+@@ -2059,6 +2060,22 @@
+             return true;
+         };
+
++        // One flat input for all color attachments and any explicit layer
++        // argument. The linker supplies zero if the vertex stage omits it.
++        auto load_layer = [&]() -> bool {
++            if (fragment_layer_) return true;
++            uint32_t base;
++            if (!alloc_frag_input_base(base)) return false;
++            struct _nir_load_input_indices idx{};
++            idx.base = static_cast<int>(base);
++            idx.range = 1;
++            idx.dest_type = nir_type_uint32;
++            idx.io_semantics.location = VARYING_SLOT_LAYER;
++            idx.io_semantics.num_slots = 1;
++            fragment_layer_ = _nir_build_load_input(&b_, 1, 32, nir_imm_int(&b_, 0), idx);
++            return true;
++        };
++
+         av = AirVal{};
+         av.type_id = tid;
+
+@@ -2427,15 +2444,8 @@
+                 break;
+             }
+             case AirArgKind::LayerId: {
+-                uint32_t lbase = 0;
+-                if (!alloc_frag_input_base(lbase)) return false;
+-                struct _nir_load_input_indices idx{};
+-                idx.base = static_cast<int>(lbase);
+-                idx.range = 1;
+-                idx.dest_type = nir_type_uint32;
+-                idx.io_semantics.location = VARYING_SLOT_LAYER;
+-                idx.io_semantics.num_slots = 1;
+-                av.ssa = cast_sysval_to_type(_nir_build_load_input(&b_, 1, 32, nir_imm_int(&b_, 0), idx), tid);
++                if (!load_layer()) return false;
++                av.ssa = cast_sysval_to_type(fragment_layer_, tid);
+                 break;
+             }
+             case AirArgKind::ViewportIndex: {
+@@ -2492,7 +2502,10 @@
+                 nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 2u);
+                 tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
+                 tex->sampler_dim = is_ms_fb ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
+-                tex->coord_components = 2;
++                if (!load_layer()) return false;
++                px = nir_vec3(&b_, nir_channel(&b_, px, 0), nir_channel(&b_, px, 1), fragment_layer_);
++                tex->is_array = true;
++                tex->coord_components = 3;
+                 tex->dest_type = fp ? static_cast<nir_alu_type>(nir_type_float | bs)
+                                     : static_cast<nir_alu_type>(nir_type_uint | bs);
+                 if (opts_.bindless) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -19,7 +19,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v63-x1e-mip-stores+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v64-x1e-layered-fetch+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
