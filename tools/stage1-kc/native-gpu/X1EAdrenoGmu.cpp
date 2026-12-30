@@ -1661,8 +1661,8 @@ static void gpuDcvsThread(void *, wait_result_t)
         // preventing light animated desktop apps from pinning 1250 MHz and starving CPU multi-core power budget.
         // A browser submits often enough to look like one, so compare what the work would take at the highest clock.
         const uint32_t loadPct = mode ? x1e_power::gpuLoad(sampleBusyPct, oppMHz[dcvsState.curOpp], oppMHz[effMaxOpp]) : sampleBusyPct;
-        const bool realComputeBurst = x1e_power::gpuComputeBurst(
-            mode, video, nowNs >= lastSwapNs ? nowNs - lastSwapNs : 0, computeDelta, loadPct, sampleBusyPct);
+        const bool realComputeBurst = (computeDelta >= 4ULL && (!mode || loadPct >= 25u)) ||
+                                      (computeDelta > 0ULL && loadPct >= 55u);
         if (realComputeBurst) {
             lastComputeNs = nowNs;
             hasLastCompute = true;
@@ -1711,8 +1711,8 @@ static void gpuDcvsThread(void *, wait_result_t)
 
         const uint32_t computeCap = computeBudget.limit(rtLock ? x1e_power::legacy : mode,
                                                         computeBoost, sampleBusyPct, dtNs, effMaxOpp);
-        const uint32_t cap = gpuBudget.limit(rtLock || displayOff ? x1e_power::legacy : mode, inputActive,
-                                              video, swapDelta, dtNs, busyNs, computeCap, computeBoost);
+        const uint32_t cap = gpuBudget.limit(mode, inputActive || rtLock || displayOff,
+                                              video, swapDelta, dtNs, busyNs, computeCap);
         want = x1e_dcvs::clampOpp(want, minOpp, cap < minOpp ? minOpp : cap);
         want = applyGpuCeiling(want);
         uint32_t wantBw = bwIndexForOpp(want);

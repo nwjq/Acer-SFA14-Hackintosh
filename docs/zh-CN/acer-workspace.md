@@ -19,17 +19,17 @@
 
 ## 宏碁上实际用到什么
 
-2026 年 12 月 30 日核对，macOS 27.3（26C62），日常和备用启动镜像均为 [m704](acer-sfa14-11.md#dp-retry)，Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.1。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
+2026 年 12 月 30 日核对，macOS 27.3（26C62），日常和备用启动镜像均为 [m705](acer-sfa14-11.md#gpu-restore)，Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.1。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
 
 | 功能 | 主要源码 | 宏碁上的位置和启动方式 |
 |---|---|---|
 | 启动、键鼠、电池、USB-C、睡眠 | [board.patch](../../tools/acer-sfa14-11/board.patch)、`Acer*.h`、[native-input/](../../tools/stage1-kc/native-input/) 等驱动 | EFI 分区 `EFI/UniXNU/Payloads/` 下的 `acer-core.macho` 或 `acer-side.macho`。同名 `.adt`、`.gpuaddon`、`.trustcache` 随镜像配套 |
-| CPU 和 GPU 实时调频 | [native-display/](../../tools/stage1-kc/native-display/)、[native-gpu/](../../tools/stage1-kc/native-gpu/) 与机型补丁 | 内核驱动执行，Helper 同步电源模式和 GPU 曲线 |
+| CPU 和 GPU 实时调频 | [native-display/](../../tools/stage1-kc/native-display/)、[native-gpu/](../../tools/stage1-kc/native-gpu/) 与机型补丁 | 内核驱动执行，m705 沿用 m702 的 GPU 自动调频。Helper 同步电源模式和 GPU 降压曲线 |
 | 图形渲染 | [stage4-native-metal/](../../tools/stage4-native-metal/) 和 `native-gpu/` | `/Library/GPUBundles/NativeAdrenoMetalV2.bundle` 配合内核 GPU 驱动 |
 | 声音、视频与计算 | `native-audio/`、`native-video/`、`native-cdsp/`、`tools/cdsp-npu/` 和机型安装脚本 | [音频插件 2.1](acer-sfa14-11.md#batch-2) `/Library/Audio/Plug-Ins/HAL/X1EAudio.driver`，另有视频编码、NPU 等服务。DSP 固件从 `/private/var/firmware/qcom/x1e80100/ACER/SFA14-11/` 加载 |
 | 无线、蓝牙、外屏 | `native-wifi/`、`native-bt/`、[stage5-wifi/](../../tools/stage5-wifi/)、[stage5-bt/](../../tools/stage5-bt/)、`install-dp.sh` | 内核驱动配合 `/usr/local/libexec/` 中的 `x1e-wpa_supplicant`、`x1e-bluetool`、[`x1e-dp0d`](acer-sfa14-11.md#dp-retry) |
 | 内置摄像头 | `native-usb/`、`AcerUvc*.h` | 内置 USB 摄像头走 UVC。`stage5-camera/` 是另一套相机方案 |
-| 控制台界面 | [monitor/](../../tools/acer-sfa14-11/monitor/) | `/Applications/宏碁控制台.app` 中的 `AcerMonitor`。可单独退出 |
+| 控制台界面 | [monitor/](../../tools/acer-sfa14-11/monitor/) | `/Applications/宏碁控制台.app` 中的 `AcerMonitor`。可单独退出。默认显示电量和功耗。接电停充时显示插头和电量，点击即可打开控制台。在「录制与偏好」中可更换菜单栏显示内容 |
 | 系统后台 | [helper/](../../tools/acer-sfa14-11/helper/)、`power.c` | 包内 `Contents/Library/LaunchServices/AcerHelper`。开机启动，负责模式、GPU 曲线、键盘灯、指纹管理和匹配 |
 | 读头与锁屏解锁 | [fingerprint/](../../tools/acer-sfa14-11/fingerprint/)、[screen-unlock/](../../tools/acer-sfa14-11/fingerprint/screen-unlock/) | 读头库和工具在 `/usr/local/libexec/acer-touchid/`。包内 `Contents/Library/LoginItems/AcerUnlock.app` 登录后运行，实指匹配后解锁当前会话。开机登录、钥匙串和应用的原生 Touch ID 授权仍走系统原有流程 |
 | 听写 | [dictation/](../../tools/acer-sfa14-11/dictation/) | `/Applications/AcerDictation.app` 独立使用 |
@@ -40,9 +40,9 @@
 
 | 内容 | 什么时候运行 |
 |---|---|
-| `/Applications/AcerDiagnostics/` | 手动启动。`AcerCapture` 检查相机，`AcerShot` 截屏，`AcerLoop` 检查音频回环，`AcerTone` 发测试音，`AcerPermission` 检查权限。五个工具均未注册开机或登录启动项 |
+| `/Applications/AcerDiagnostics/` | 手动启动。`AcerCapture` 检查相机，`AcerShot` 截屏，`AcerLoop` 检查音频回环，`AcerTone` 发测试音，`AcerPermission` 检查权限，`DragReference` 测量窗口拖动。六个工具均未注册开机或登录启动项 |
 | `check-*`、`test-*`、[efficiency/](../../tools/acer-sfa14-11/efficiency/)、`tools/perf-suite/`、`tools/frame-pacing/` | 开发者按需调用。测试程序不会随控制台启动 |
 | `ff84ba9` 功耗实验和 USB-C 记录 | 相关驱动代码由 `X1E_POWER_LAB` 控制，默认关闭。核对时日用内核没有注册 `debug.x1e_lab` |
 | `7497664` 原生指纹认证实验 | `ec34158` 已将其封存为[独立补丁](../../tools/acer-sfa14-11/experiments/native-touchid.patch.disabled)。日常构建不应用，现用的读头和锁屏服务独立工作 |
 
-宏碁用户目录的 `~/acer-test/` 放测试材料与采集结果。旧的睡眠联网记录在 `~/acer-test/archive/2026-12-net7/`，校验清单随附。它们不参与日常启动。
+宏碁用户目录的 `~/acer-test/` 放测试材料与采集结果。`archive/2026-12-net7/` 保存旧的睡眠联网记录。`archive/2026-12-staging-apps/` 保存 11 份旧测试应用（包括四份旧控制台）、原路径清单和校验值，避免 Spotlight 搜出多个控制台。Geekbench 仍在 `gb144/`，只在手动测试时使用。

@@ -1,6 +1,6 @@
 # 宏碁 SFA14-11 · 上游更新
 
-**2026 年 12 月 30 日，三批均已合入并装机。** 宏碁当前使用 [m704](docs/zh-CN/acer-sfa14-11.md#dp-retry)、配套 Metal 插件和 X1EAudio 2.1。按批次查看[触控、图形与网络文件系统](docs/zh-CN/acer-sfa14-11.md#batch-1)、[耳机与 USB-C](docs/zh-CN/acer-sfa14-11.md#batch-2)、[GPU 与隔空投送](docs/zh-CN/acer-sfa14-11.md#batch-3)的实测范围。
+**2026 年 12 月 30 日，三批均已装机验证，第三批保留隔空投送，GPU 恢复原有自动调频。** 宏碁当前使用 [m705](docs/zh-CN/acer-sfa14-11.md#gpu-restore)、配套 Metal 插件和 X1EAudio 2.1。按批次查看[触控、图形与网络文件系统](docs/zh-CN/acer-sfa14-11.md#batch-1)、[耳机与 USB-C](docs/zh-CN/acer-sfa14-11.md#batch-2)、[GPU 与隔空投送](docs/zh-CN/acer-sfa14-11.md#batch-3)的实测范围。
 
 [目录与实机对照](docs/zh-CN/acer-workspace.md) · [实测记录](docs/zh-CN/acer-sfa14-11.md) · [长期验收清单](MILESTONES.md) · [开发约定](AGENTS.md)
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | 1 · m701 | 触控板停顿及枚举通过。Metal 随机画面 64/64、ASTC 112/112、纹理拷贝 128/128。SMB、NFSv3 均通过本机挂载读写 | 真人拖动、Dock 和网页观感、外部 NAS 互通 |
 | 2 · m702，外屏跟进至 m704 | WCD9385 芯片、内置音频和睡醒正常。m703 实插外屏，m704 修复链路训练重试，带屏重启和睡醒均恢复 2560×1600、120 Hz 与供电 | 3.5 mm 耳麦实插暂缓。未做断电冷启动 |
-| 3 · m703 | 视频与界面混合时平均频率降至约 410 MHz，未测出节电。系统分享面板可发现对端，AWDL 双向各 64 MiB 校验通过，Wi-Fi 同时联网 | 访达完整收发、首次配对、长期续航 |
+| 3 · m703，m705 恢复原策略 | 视频与界面混合时平均频率降至约 410 MHz，未测出节电。m705 恢复 m702 的自动策略，静音短测稳定在 550 MHz。系统分享面板可发现对端，AWDL 双向各 64 MiB 校验通过，Wi-Fi 同时联网 | 访达完整收发、首次配对、长期续航 |
 
 ## 候选来源
 
