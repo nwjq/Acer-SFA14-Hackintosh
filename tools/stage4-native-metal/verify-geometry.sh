@@ -17,7 +17,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 probes=(geometry stage_input strides tessellation icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores mip_writes_threadgroup
-        argument_buffers shader_results command_buffers)
+        argument_buffers mutable_arguments large_arguments shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
     probes+=(astc_textures srgb packed video420 bc3d edges lod avatars)
@@ -46,7 +46,7 @@ run() {
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
-        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|GFXIndirectCommandBuffers|CMPIndirectCommandBuffers|RasterOrderGroups|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
+        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|PullModelInterpolation|IndirectStageInRegion|DepthBoundsTesting|ArgumentBuffers(Tier2)?|Indirect(Writable)?Textures|FunctionPointers(FromRender)?|(Render)?DynamicLibraries|BinaryArchives|GFXIndirectCommandBuffers|CMPIndirectCommandBuffers|RasterOrderGroups|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
         count=$(grep -c '^PASS ' geometry.log || true)
         printf 'geometry passes = %s\n' "$count"
     else
@@ -96,6 +96,7 @@ if [ "$1" = write ]; then
 else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
                       supportsShaderBarycentricCoordinates supportsPullModelInterpolation supportsDepthBoundsTesting supportsArgumentBuffers \
+                      supportsArgumentBuffersTier2 supportsIndirectTextures supportsIndirectWritableTextures \
                       supportsFunctionPointers supportsFunctionPointersFromRender supportsDynamicLibraries supportsRenderDynamicLibraries supportsBinaryArchives supportsGFXIndirectCommandBuffers supportsCMPIndirectCommandBuffers supportsRasterOrderGroups \
                       supportsMSAADepthResolve supportsMSAADepthResolveFilter \
                       supportsMSAAStencilResolve supportsMSAAStencilResolveFilter; do
@@ -119,7 +120,6 @@ if [ "$1" = check ]; then
 else
     run gpu_pipelines 32
 fi
-run gpu_patches 144
 run gpu_patches 144
 run gpu_compute 48
 run gpu_kernels 48
@@ -158,8 +158,10 @@ fi
 run mip_stores 100
 run mip_writes_threadgroup 10
 run argument_buffers "$argument_count"
+run mutable_arguments 48
+run large_arguments 8
 if [ "$1" = check ]; then
-    grep -qx 'tier=1 maxSamplers=4095' argument_buffers.log
+    grep -qx 'tier=2 maxSamplers=4095' argument_buffers.log
     run_cases shader_results nonuniform-argbuf-texture nonuniform-bound-texture-array nonuniform-sample \
               nonuniform-loop-exit-index nonuniform-texture-write argbuf-buffer-per-thread
     run_cases command_buffers argbuf-texture-array argbuf-handle-from-memory argbuf-gpuHandle

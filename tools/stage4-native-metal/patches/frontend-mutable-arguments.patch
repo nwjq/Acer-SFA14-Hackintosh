@@ -1,0 +1,66 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -31593,6 +31593,12 @@
+             };
+             _scratchPhysAcc.clear();
+
++            // Graphics address exports use the same 32-entry UBO as compute.
++            // An ICB already supplies its own GPU-populated address table.
++            const bool exportAddresses = !_icbTables && hasReflSlotMask && reflSlotMask &&
++                (reflSlotMask[0] & (1ull << NM_A740_SLOT_BUF_VA_TABLE));
++            uint64_t addresses[32];
++            if (exportAddresses) memset(addresses, 0, sizeof(addresses));
+             uint32_t bm = activeBufMask;
+             while (bm != 0u) {
+                 const uint32_t slot = (uint32_t)__builtin_ctz(bm);
+@@ -31691,6 +31697,7 @@
+                         chosenResVal = chosenTbuf->_res;
+                         va = chosenTbuf->_res.gpu_va + chosenOff;
+                     }
++                    if (exportAddresses) addresses[slot] = va;
+                     const NmEmitStatus pst = (isUbo && chosenBuf)
+                         ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, chosenBuf, chosenOff, sz,
+                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &chosenResVal,
+@@ -31723,6 +31730,17 @@
+                 }
+                 markWritten(NM_A740_SLOT_BUF_VA_TABLE);
+                 pushRef(_icbTables->_res, 0);
++            } else if (exportAddresses) {
++                __unsafe_unretained NMV2TransientBO *data = nil;
++                uint64_t offset = 0;
++                if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, addresses, sizeof(addresses), 64, &data, &offset) ||
++                    !data || nm_a740_pack_ubo_descriptor(data->_res.gpu_va + offset, sizeof(addresses),
++                                                          slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
++                    [self _recordError:NM_V2_ERR_BACKEND message:@"cannot export graphics buffer addresses"];
++                    return NO;
++                }
++                markWritten(NM_A740_SLOT_BUF_VA_TABLE);
++                pushRef(data->_res, 0);
+             }
+             constexpr uint32_t sampleSlot = x1e_stage::sampleSlot;
+             static_assert(sampleSlot < x1e_mip::slot(1, true) && sampleSlot < 256);
+@@ -34496,8 +34514,10 @@
+ - (NSUInteger)bufferRobustnessSupport { return 0; }
+ - (NSUInteger)sparseTexturesSupport { return 0; }
+ - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+-// Tier 1 uses the CPU encoder. Higher tiers require additional resource types.
+-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
++// Only advertise mutable tables when AIR uses the shared resource ID layout.
++- (MTLArgumentBuffersTier)argumentBuffersSupport {
++    return nm_v2_use_argument_handles() ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
++}
+ - (BOOL)areRasterOrderGroupsSupported { return YES; }
+ - (BOOL)areBarycentricCoordsSupported { return YES; }
+ - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+@@ -34617,7 +34637,9 @@
+ - (BOOL)supportsArrayOfTextures { return YES; }
+ - (BOOL)supportsArrayOfSamplers { return YES; }
+ - (BOOL)supportsArgumentBuffers { return nm_v2_use_argument_handles(); }
+-- (BOOL)supportsArgumentBuffersTier2 { return NO; }
++- (BOOL)supportsArgumentBuffersTier2 { return nm_v2_use_argument_handles(); }
++- (BOOL)supportsIndirectTextures { return nm_v2_use_argument_handles(); }
++- (BOOL)supportsIndirectWritableTextures { return nm_v2_use_argument_handles(); }
+ - (BOOL)supportsNativeHardwareFP16 { return YES; }
+ - (BOOL)supportsSIMDGroup { return YES; }
+ - (BOOL)supportsSIMDShufflesAndBroadcast { return YES; }
