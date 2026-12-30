@@ -1,0 +1,166 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9620,6 +9620,8 @@
+ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+ @public
+     MTLRenderPipelineDescriptor *_extendableDescriptor;
++    MTLRenderPipelineDescriptor *_icbSource;
++    NMV2RenderPipelineState *_icbVariant;
+     BOOL _allowsIndirect;
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+@@ -10518,6 +10520,8 @@
+     NMV2RenderSlotTable *_slots;
+     // The command buffer retains useResource/useHeap objects.
+     std::vector<__unsafe_unretained id> _icbInputs;
++    NMV2Buffer *_icbTables;
++    NSUInteger _icbTableOffset;
+     BOOL _ownsSlots;
+     uint32_t _viewportCount;
+     uint32_t _scissorCount;
+@@ -25733,7 +25737,7 @@
+     if (_ended) return;
+     if (!nm_icb::get(buffer, range)) return nm_icb::fail(_cmdBuf, @"invalid ICB reset");
+     auto list = (NMV2IndirectList *)buffer;
+-    if (nm_icb::canEncode(list)) {
++    if (nm_icb::blitOnGPU(list)) {
+         auto b = nm_icb::backing(list);
+         if (!b) return nm_icb::fail(_cmdBuf, @"missing GPU command storage");
+         if (range.length) [self fillBuffer:b range:nm_icb::bytes(list, range) value:0];
+@@ -25750,7 +25754,7 @@
+     auto dst = nm_icb::get(destination, dstRange);
+     if (!src || !dst || src.device != dst.device || src->_descriptor.commandTypes != dst->_descriptor.commandTypes)
+         return nm_icb::fail(_cmdBuf, @"incompatible ICB copy");
+-    if (nm_icb::canEncode(src) || nm_icb::canEncode(dst)) {
++    if (nm_icb::blitOnGPU(src) || nm_icb::blitOnGPU(dst)) {
+         auto a = nm_icb::backing(src), b = nm_icb::backing(dst);
+         if (!a || !b) return nm_icb::fail(_cmdBuf, @"incompatible GPU command storage");
+         if (src->_barriers->load(std::memory_order_relaxed))
+@@ -28759,7 +28763,7 @@
+         resource = ((NMV2VisibleFunctionTable *)resource)->_selectors;
+     }
+     if ([resource isKindOfClass:[NMV2IndirectList class]]) {
+-        if (!(usage & MTLResourceUsageWrite) && !nm_icb::canEncode((NMV2IndirectList *)resource)) return;
++        if (!(usage & MTLResourceUsageWrite) && !nm_icb::blitOnGPU((NMV2IndirectList *)resource)) return;
+         resource = nm_icb::backing((NMV2IndirectList *)resource);
+         if (!resource) return nm_icb::fail(_cmdBuf, @"unsupported GPU command descriptor");
+     }
+@@ -31443,6 +31447,10 @@
+             // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
+             // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
+             uint32_t maxSlot = reflectedMaxSlot;
++            if (_icbTables) {
++                activeBufMask = 0;
++                maxSlot = std::max<uint32_t>(maxSlot, NM_A740_SLOT_BUF_VA_TABLE);
++            }
+             if (activeBufMask != 0u) {
+                 const uint32_t hiBuf = 31u - (uint32_t)__builtin_clz(activeBufMask);
+                 maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUFFER_BASE + hiBuf);
+@@ -31649,6 +31657,17 @@
+                     }
+                 }
+             }
++            if (_icbTables) {
++                const NSUInteger start = bindlessSlot ? x1e_icb::fragment : x1e_icb::vertex;
++                const NSUInteger end = bindlessSlot ? x1e_icb::bindingStride : x1e_icb::fragment;
++                const uint64_t va = _icbTables->_res.gpu_va + _icbTableOffset + start;
++                if (nm_a740_pack_ubo_descriptor(va, end - start, slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
++                    [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid indirect buffer table"];
++                    return NO;
++                }
++                markWritten(NM_A740_SLOT_BUF_VA_TABLE);
++                pushRef(_icbTables->_res, 0);
++            }
+             constexpr uint32_t sampleSlot = x1e_stage::sampleSlot;
+             static_assert(sampleSlot < x1e_mip::slot(1, true) && sampleSlot < 256);
+             if (bindlessSlot == 1u && (reflSlotMask[sampleSlot / 64] & (1ULL << (sampleSlot % 64)))) {
+@@ -32396,7 +32415,7 @@
+         resource = ((NMV2VisibleFunctionTable *)resource)->_selectors;
+     }
+     if ([resource isKindOfClass:[NMV2IndirectList class]]) {
+-        if (!(usage & MTLResourceUsageWrite) && !nm_icb::canEncode((NMV2IndirectList *)resource)) return;
++        if (!(usage & MTLResourceUsageWrite) && !nm_icb::blitOnGPU((NMV2IndirectList *)resource)) return;
+         resource = nm_icb::backing((NMV2IndirectList *)resource);
+         if (!resource) return nm_icb::fail(_cmdBuf, @"unsupported GPU command descriptor");
+     }
+@@ -39763,6 +39782,7 @@
+                                        fsPreloaded);
+     uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
+
++    const bool icb = objc_getAssociatedObject(descriptor, &nm_icb::bindingKey) != nil;
+ #if NM_V2_HAS_AIR_COMPILER
+     auto fnHasAirSource = [](NMV2Function *fn) -> BOOL {
+         if (!fn) return NO;
+@@ -39782,6 +39802,33 @@
+     }
+     x1e_stage::Layout patchLayout{};
+     patchLayout.amplification = maxViews > 1;
++    if (icb) {
++        if (!vsHasAirSource || vsFn.patchType != MTLPatchTypeNone) {
++            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"indirect bindings require vertex AIR");
++            return nil;
++        }
++        patchLayout.icbBindings = 1;
++        auto desc = descriptor.vertexDescriptor;
++        for (NSUInteger i = 0; desc && i < 31; ++i) {
++            auto a = desc.attributes[i];
++            if (a.format == MTLVertexFormatInvalid) continue;
++            auto b = a.bufferIndex < 31 ? desc.layouts[a.bufferIndex] : nil;
++            x1e_stage::Kind kind = x1e_stage::Kind::Float;
++            uint32_t bits = 0, lanes = 0;
++            nm_stage_format(a.format, kind, bits, lanes);
++            const bool fixed = b.stepFunction == MTLVertexStepFunctionConstant;
++            const bool dynamic = b.stride == kNMV2BufferLayoutStrideDynamic;
++            if (!bits || !b || (!fixed && !dynamic && (!b.stride || b.stride >= UINT32_MAX)) ||
++                a.offset > UINT32_MAX || b.stepFunction > MTLVertexStepFunctionPerInstance ||
++                (!fixed && b.stepRate != 1)) {
++                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported indirect vertex layout");
++                return nil;
++            }
++            patchLayout.attr[i] = {uint32_t(a.bufferIndex), fixed ? 0u : uint32_t(b.stride),
++                uint32_t(a.offset), bits, lanes, uint32_t(b.stepFunction), fixed ? 0u : 1u, 0, kind};
++            patchLayout.mask |= 1u << i;
++        }
++    }
+     if (vsFn.patchType != MTLPatchTypeNone && descriptor.vertexDescriptor) {
+         auto desc = descriptor.vertexDescriptor;
+         patchLayout.patchPoints = (uint32_t)vsFn.patchControlPointCount;
+@@ -39810,8 +39857,8 @@
+         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
+         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+         if ((nm_archive::current || (fsResolvedLinked.count > 0 && fsMissingLinked == 0) ||
+-             needSampleClone || patchLayout.amplification) && fsHasAirSource) {
+-            x1e_stage::Scope viewScope(patchLayout.amplification ? &patchLayout : nullptr);
++             needSampleClone || icb || patchLayout.amplification) && fsHasAirSource) {
++            x1e_stage::Scope viewScope((icb || patchLayout.amplification) ? &patchLayout : nullptr);
+             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
+             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
+                                                NO, YES, nullptr, error, pipelineSamples, fsPreloaded)) {
+@@ -39847,7 +39894,7 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"barycentric pipeline requires vertex AIR");
+         return nil;
+     }
+-    const bool specializeVS = patchLayout.mask || patchLayout.barycentrics || patchLayout.amplification;
++    const bool specializeVS = icb || patchLayout.mask || patchLayout.barycentrics || patchLayout.amplification;
+     if ((nm_archive::current || specializeVS || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
+         x1e_stage::Scope scope(specializeVS ? &patchLayout : nullptr);
+         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+@@ -40289,7 +40336,8 @@
+     }
+     static const char kHexDigits[] = "0123456789abcdef";
+     char keyBuf[35];
+-    keyBuf[0] = descriptor.supportIndirectCommandBuffers ? 'i' : 'g'; keyBuf[1] = 'r'; keyBuf[2] = ':';
++    keyBuf[0] = icb ? 'b' : (descriptor.supportIndirectCommandBuffers ? 'i' : 'g');
++    keyBuf[1] = 'r'; keyBuf[2] = ':';
+     for (size_t i = 0; i < 16u; ++i) {
+         keyBuf[3u + i * 2u] = kHexDigits[(cacheDigest[i] >> 4u) & 0xFu];
+         keyBuf[4u + i * 2u] = kHexDigits[cacheDigest[i] & 0xFu];
+@@ -40555,6 +40603,7 @@
+
+     NMV2RenderPipelineState *pso = [[NMV2RenderPipelineState alloc] init];
+     pso->_allowsIndirect = descriptor.supportIndirectCommandBuffers;
++    if (pso->_allowsIndirect && !icb) pso->_icbSource = [descriptor copy];
+     pso->_device = (id<MTLDevice>)self;
+     pso->_backendBox = st->_backendBox;
+     pso->_vertexFunction = vsFn;

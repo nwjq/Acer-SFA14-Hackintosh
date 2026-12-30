@@ -1,0 +1,531 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp b/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include <cstdint>
++#include "air_to_nir/X1EStageInput.hpp"
+
+ namespace x1e_icb {
+ // The handle in an argument buffer points to a 16-byte count/stride header.
+@@ -14,5 +15,11 @@
+ // {topology,index element size (zero for direct),gpuAddress.lo,.hi}.
+ // A prepass matches the address against explicitly bound MTLBuffers.
+ constexpr uint32_t indexedStride = 2 * packet;
++// Non-inherited records follow the same draw prefix with two separate
++// stage address tables. The vertex table also carries dynamic strides.
++constexpr uint32_t vertex = indexedStride;
++constexpr uint32_t fragment = vertex + sizeof(x1e_stage::AddressTable);
++constexpr uint32_t bindingStride = fragment + 32 * sizeof(uint64_t);
++constexpr uint32_t bindingCapacity = (UINT32_MAX - header) / bindingStride;
+ constexpr uint32_t capacity = (UINT32_MAX - header) / stride;
+ } // namespace x1e_icb
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -43,7 +43,7 @@
+ struct Layout {
+     Attribute attr[31];
+     uint32_t mask, indexSlot;
+-    uint32_t patchPoints, pointIndexBits, barycentrics, amplification;
++    uint32_t patchPoints, pointIndexBits, barycentrics, amplification, icbBindings;
+ };
+ inline const Layout *&current() {
+     static thread_local const Layout *layout = nullptr;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -627,7 +627,8 @@
+             vb.desc_set = stage_desc_set();
+             vb.desc_slot = 31u;
+             vb.address_space = 2u;
+-            vb.buffer_size = x1e_stage::current() ? sizeof(x1e_stage::AddressTable) : 256u;
++            vb.buffer_size = x1e_stage::current() && entry_.stage != AirStage::Fragment
++                                 ? sizeof(x1e_stage::AddressTable) : 256u;
+             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
+             meta_.bindings.push_back(vb);
+         }
+@@ -1401,9 +1402,14 @@
+         return base;
+     }
+
++    bool icb_bindings() const {
++        const auto *layout = x1e_stage::current();
++        return layout && layout->icbBindings && (entry_.stage == AirStage::Vertex || entry_.stage == AirStage::Fragment);
++    }
++
+     bool can_materialize_buffer_va(const PointerRef &p) const {
+         if (p.kind == PtrKind::GlobalAddr) return true;
+-        if (entry_.stage == AirStage::Compute &&
++        if ((entry_.stage == AirStage::Compute || icb_bindings()) &&
+             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+              p.kind == PtrKind::ArgumentBuffer) &&
+             p.metal_index < 31u) {
+@@ -1416,7 +1422,7 @@
+         if (p.kind == PtrKind::GlobalAddr) {
+             return effective_global_va(p);
+         }
+-        if (entry_.stage == AirStage::Compute &&
++        if ((entry_.stage == AirStage::Compute || icb_bindings()) &&
+             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+              p.kind == PtrKind::ArgumentBuffer) &&
+             p.metal_index < 31u) {
+@@ -1585,7 +1591,7 @@
+     nir_def *stage_fetch(uint32_t slot, nir_def *off, uint32_t nc, uint32_t bits) {
+         // Specialization can redirect both an indexed attribute and its index
+         // stream to a byte address. Such slots have no ordinary SSBO descriptor.
+-        if (opts_.global_addr_buffer_mask & (1u << slot)) {
++        if (icb_bindings() || (opts_.global_addr_buffer_mask & (1u << slot))) {
+             PointerRef p{};
+             p.kind = PtrKind::DeviceBuffer;
+             p.metal_index = slot;
+@@ -1593,10 +1599,12 @@
+             struct _nir_load_ubo_indices ubo{};
+             ubo.align_mul = 4;
+             ubo.range = sizeof(x1e_stage::AddressTable);
+-            nir_def *length = _nir_build_load_ubo(&b_, 1, 32, make_bindless_handle(stage_desc_set(), 31),
++            nir_def *length = icb_bindings() ? nir_imm_int(&b_, -1) :
++                _nir_build_load_ubo(&b_, 1, 32, make_bindless_handle(stage_desc_set(), 31),
+                 nir_imm_int(&b_, offsetof(x1e_stage::AddressTable, bytes) + slot * 4), ubo);
+             nir_def *valid = nir_iand(&b_, nir_ult(&b_, off, length),
+                 nir_uge(&b_, nir_isub(&b_, length, off), nir_imm_int(&b_, nc * bits / 8)));
++            if (icb_bindings()) valid = nir_iand(&b_, valid, nir_ine_imm(&b_, base, 0));
+             nir_if *nif = nir_push_if(&b_, valid);
+             struct _nir_load_global_indices idx{};
+             idx.access = ACCESS_NON_WRITEABLE;
+@@ -1616,6 +1624,10 @@
+
+     nir_def *stage_element(const x1e_stage::Layout &layout, const x1e_stage::Attribute &a) {
+         if (!a.rate) return nir_imm_int(&b_, 0);
++        if (icb_bindings()) {
++            auto *id = a.axis == 2 ? nir_load_instance_id(&b_) : nir_load_vertex_id(&b_);
++            return a.rate == 1 ? id : nir_udiv(&b_, id, nir_imm_int(&b_, a.rate));
++        }
+         nir_def *base = nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_));
+         nir_def *gid = nir_iadd(&b_, base, nir_load_local_invocation_id(&b_));
+         nir_def *coord = nir_channel(&b_, gid, a.axis);
+@@ -2311,6 +2323,13 @@
+                     }
+                     meta_.uses_shared_mem = true;
+                     record_binding(NM_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);
++                } else if (icb_bindings()) {
++                    av.ptr.kind = PtrKind::DeviceBuffer;
++                    av.ptr.global_va = materialize_buffer_va(av.ptr);
++                    if (!av.ptr.global_va)
++                        return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "missing indirect stage buffer");
++                    av.ptr.kind = PtrKind::GlobalAddr;
++                    record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
+                 } else if (arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
+                            arg.buffer_size > 0u && arg.buffer_size <= 65536u) {
+                     av.ptr.kind = PtrKind::ConstantBuffer;
+@@ -2390,6 +2409,12 @@
+                 if (!opts_.bindless) {
+                     b_.shader->info.num_ubos = std::max(b_.shader->info.num_ubos,
+                                                         static_cast<uint8_t>(arg.location_index + 1));
++                }
++                if (icb_bindings()) {
++                    av.ptr.global_va = materialize_buffer_va(av.ptr);
++                    if (!av.ptr.global_va)
++                        return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "missing indirect argument buffer");
++                    av.ptr.kind = PtrKind::GlobalAddr;
+                 }
+                 record_binding(NM_AIR_BIND_ARGUMENT_BUFFER, arg, arg.location_index);
+                 break;
+@@ -2662,7 +2687,7 @@
+                 next_vert_attr = std::max(next_vert_attr, loc + 1);
+                 if (arg.stage_io_tag == "air.patch_input")
+                     return lower_stage_input(arg, loc, nc, bs, fp, av, patch_index(patch_state()));
+-                if (entry_.stage == AirStage::Compute)
++                if (entry_.stage == AirStage::Compute || icb_bindings())
+                     return lower_stage_input(arg, loc, nc, bs, fp, av);
+                 // On Adreno A6XX/A7XX, VFD_DEST_CNTL_INSTR has no HALF_PRECISION bit — VFD always
+                 // unpacks vertex attributes into 32-bit full registers (rN.c). Always load 32-bit
+@@ -5869,59 +5894,100 @@
+                               AirVal &out) {
+         out.type_id = inst.type_id;
+
++        const bool vertex = name == "air.set_vertex_buffer_render_command.p1i8" ||
++                            name == "air.set_vertex_buffer_render_command.p2i8";
++        const bool fragment = name == "air.set_fragment_buffer_render_command.p1i8" ||
++                              name == "air.set_fragment_buffer_render_command.p2i8";
+         const bool index16 = name == "air.draw_indexed_primitives_render_command.p1i16";
+         const bool indexed = index16 || name == "air.draw_indexed_primitives_render_command.p1i32";
+-        if (indexed || name == "air.reset_render_command" || name == "air.draw_primitives_render_command") {
+-            const bool draw = name == "air.draw_primitives_render_command";
+-            if (args.size() != (indexed ? 8 : draw ? 7 : 2) ||
++        const bool draw = name == "air.draw_primitives_render_command";
++        const bool reset = name == "air.reset_render_command";
++        if (indexed || draw || reset || vertex || fragment) {
++            using namespace x1e_icb;
++            const bool bind = vertex || fragment;
++            if (args.size() != (indexed ? 8 : draw ? 7 : reset ? 2 : vertex ? 5 : 4) ||
+                 !args[0].is_ptr || args[0].ptr.kind != PtrKind::GlobalAddr)
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid render command handle");
+             for (size_t i = 1; i < args.size(); ++i) {
+-                if (indexed && i == 4) continue;
+-                if (!args[i].ssa || args[i].ssa->num_components != 1 || args[i].ssa->bit_size != 32)
++                if ((indexed && i == 4) || (bind && i == 2)) continue;
++                if (!args[i].ssa || args[i].ssa->num_components != 1 ||
++                    args[i].ssa->bit_size != (vertex && i == 3 ? 64 : 32))
+                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid render command argument");
+             }
+-            nir_def *indices = nullptr;
+-            if (indexed && (!args[4].is_ptr || !(indices = materialize_buffer_va(args[4].ptr))))
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "missing indirect index buffer address");
+-
++            nir_def *address = nullptr;
++            if (indexed || bind) {
++                const auto &p = args[bind ? 2 : 4];
++                if (!p.is_ptr || !(address = materialize_buffer_va(p.ptr)))
++                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "missing indirect buffer address");
++            }
+             auto *handle = effective_global_va(args[0].ptr);
+             auto *slot = args[1].ssa;
+             auto *bound = nir_push_if(&b_, nir_ine_imm(&b_, handle, 0));
+             struct _nir_load_global_indices load{};
+-            load.align_mul = x1e_icb::header;
+-            auto *header = _nir_build_load_global(&b_, 2, 32, handle, load);
+-            auto *count = nir_channel(&b_, header, 0);
+-            auto *valid = nir_push_if(&b_, nir_ult(&b_, slot, nir_umin(&b_, count, nir_imm_int(&b_, x1e_icb::capacity))));
++            load.align_mul = header;
++            auto *info = _nir_build_load_global(&b_, 2, 32, handle, load);
++            auto *count = nir_channel(&b_, info, 0);
++            auto *bytes = nir_channel(&b_, info, 1);
++            auto *tables = nir_ieq_imm(&b_, bytes, bindingStride);
++            auto *limit = nir_bcsel(&b_, tables, nir_imm_int(&b_, bindingCapacity), nir_imm_int(&b_, capacity));
++            auto *ok = nir_ult(&b_, slot, nir_umin(&b_, count, limit));
++            if (bind)
++                ok = nir_iand(&b_, ok, nir_iand(&b_, tables, nir_ult_imm(&b_, args.back().ssa, 31)));
++            auto *valid = nir_push_if(&b_, ok);
++            auto *compact = nir_ior(&b_, tables, nir_ieq_imm(&b_, bytes, indexedStride));
++            auto *size = nir_bcsel(&b_, compact, bytes, nir_imm_int(&b_, stride));
++            auto *off = nir_imul(&b_, slot, size);
++            auto *base = nir_iadd(&b_, handle, nir_u2u64(&b_, nir_iadd_imm(&b_, off, header)));
+             auto *zero = nir_imm_zero(&b_, 4, 32);
+-            auto store = [&](uint32_t stride, uint32_t i, nir_def *data) {
+-                auto *off = nir_imul_imm(&b_, slot, stride);
+-                auto *base = nir_iadd(&b_, handle, nir_u2u64(&b_, off));
+-                auto *addr = nir_iadd_imm(&b_, base, x1e_icb::header + i * x1e_icb::packet);
++            auto store = [&](nir_def *offset, nir_def *data) {
++                auto *addr = nir_iadd(&b_, base, nir_u2u64(&b_, offset));
+                 struct _nir_store_global_indices st{};
+-                st.write_mask = 0xf;
+-                st.align_mul = x1e_icb::packet;
++                st.write_mask = (1u << data->num_components) - 1;
++                st.align_mul = 4 * data->num_components;
+                 _nir_build_store_global(&b_, data, addr, st);
+             };
+-            auto *packet = draw ? nir_vec4(&b_, args[4].ssa, args[5].ssa, args[3].ssa, args[6].ssa) : zero;
+-            auto *compact = nir_push_if(&b_, nir_ieq_imm(&b_, nir_channel(&b_, header, 1), x1e_icb::indexedStride));
+-            auto *info = draw ? nir_vector_insert_imm(&b_, zero, args[2].ssa, 0) : zero;
+-            if (indexed) {
+-                auto *va = nir_unpack_64_2x32(&b_, indices);
+-                packet = nir_vec4(&b_, args[3].ssa, args[5].ssa, args[6].ssa, args[7].ssa);
+-                info = nir_vec4(&b_, args[2].ssa, nir_imm_int(&b_, index16 ? 2 : 4),
+-                                nir_channel(&b_, va, 0), nir_channel(&b_, va, 1));
+-            }
+-            store(x1e_icb::indexedStride, 0, packet);
+-            store(x1e_icb::indexedStride, 1, info);
+-            if (!indexed) {
+-                nir_push_else(&b_, compact);
+-                for (uint32_t i = 0; i < x1e_icb::primitives; ++i) {
+-                    auto *data = draw ? nir_bcsel(&b_, nir_ieq_imm(&b_, args[2].ssa, i), packet, zero) : zero;
+-                    store(x1e_icb::stride, i, data);
+-                }
+-            }
+-            nir_pop_if(&b_, compact);
++            if (bind) {
++                auto *index = args.back().ssa;
++                auto *offset = nir_iadd_imm(&b_, nir_imul_imm(&b_, index, 8),
++                                            vertex ? x1e_icb::vertex : x1e_icb::fragment);
++                store(offset, nir_unpack_64_2x32(&b_, address));
++                if (vertex) {
++                    auto *step = nir_iadd_imm(&b_, nir_imul_imm(&b_, index, 4),
++                        x1e_icb::vertex + offsetof(x1e_stage::AddressTable, strides));
++                    store(step, nir_u2u32(&b_, args[3].ssa));
++                }
++            } else if (reset) {
++                auto *cursor = nir_local_variable_create(b_.impl, glsl_uint_type(), "icb.reset");
++                nir_store_var(&b_, cursor, nir_imm_int(&b_, 0), 1);
++                auto *loop = nir_push_loop(&b_);
++                auto *offset = nir_load_var(&b_, cursor);
++                auto *end = nir_push_if(&b_, nir_uge(&b_, offset, size));
++                nir_jump(&b_, nir_jump_break);
++                nir_pop_if(&b_, end);
++                store(offset, zero);
++                nir_store_var(&b_, cursor, nir_iadd_imm(&b_, offset, packet), 1);
++                nir_pop_loop(&b_, loop);
++            } else {
++                auto *data = draw ? nir_vec4(&b_, args[4].ssa, args[5].ssa, args[3].ssa, args[6].ssa) : zero;
++                auto *shortForm = nir_push_if(&b_, compact);
++                auto *meta = nir_vector_insert_imm(&b_, zero, args[2].ssa, 0);
++                if (indexed) {
++                    auto *va = nir_unpack_64_2x32(&b_, address);
++                    data = nir_vec4(&b_, args[3].ssa, args[5].ssa, args[6].ssa, args[7].ssa);
++                    meta = nir_vec4(&b_, args[2].ssa, nir_imm_int(&b_, index16 ? 2 : 4),
++                                    nir_channel(&b_, va, 0), nir_channel(&b_, va, 1));
++                }
++                store(nir_imm_int(&b_, 0), data);
++                store(nir_imm_int(&b_, packet), meta);
++                if (draw) {
++                    nir_push_else(&b_, shortForm);
++                    for (uint32_t i = 0; i < primitives; ++i) {
++                        auto *value = nir_bcsel(&b_, nir_ieq_imm(&b_, args[2].ssa, i), data, zero);
++                        store(nir_imm_int(&b_, i * packet), value);
++                    }
++                }
++                nir_pop_if(&b_, shortForm);
++            }
+             nir_pop_if(&b_, valid);
+             nir_pop_if(&b_, bound);
+             return true;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v71-x1e-indexed-icb+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v72-x1e-icb-bindings+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+--- a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
++++ b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+@@ -6,6 +6,7 @@
+ #include "air_to_nir/X1EIndirectABI.hpp"
+
+ namespace nm_icb {
++static char bindingKey;
+ struct Binding {
+     NSUInteger index, offset, stride;
+     id<MTLBuffer> buffer;
+@@ -56,7 +57,7 @@
+     nm_icb::Record _r;
+     NMV2Buffer *_gpu;
+     NSUInteger _offset;
+-    bool _indexed;
++    bool _indexed, _bindings;
+     std::shared_ptr<std::atomic_bool> _barriers;
+ }
+ - (void)_publish;
+@@ -67,7 +68,25 @@
+     if (!_gpu)
+         return;
+     auto *p = (MTLDrawPrimitivesIndirectArguments *)((uint8_t *)_gpu.contents + _offset);
+-    if (_indexed) {
++    if (_bindings) {
++        auto *base = reinterpret_cast<uint8_t *>(p);
++        memset(base, 0, x1e_icb::bindingStride);
++        auto write = [&](const nm_icb::Bindings &bindings, uint32_t offset) {
++            auto *addresses = reinterpret_cast<uint64_t *>(base + offset);
++            for (const auto &b : bindings) {
++                if (!b.buffer || b.offset >= b.buffer.length || b.index >= 31)
++                    continue;
++                addresses[b.index] = b.buffer.gpuAddress + b.offset;
++                if (offset == x1e_icb::vertex) {
++                    auto *table = reinterpret_cast<x1e_stage::AddressTable *>(base + offset);
++                    table->strides[b.index] = uint32_t(b.stride);
++                }
++            }
++        };
++        write(_r.vertex, x1e_icb::vertex);
++        write(_r.fragment, x1e_icb::fragment);
++    }
++    if (_indexed || _bindings) {
+         auto *words = reinterpret_cast<uint32_t *>(p);
+         memset(words, 0, x1e_icb::indexedStride);
+         const bool idx = _r.type == MTLIndirectCommandTypeDrawIndexed;
+@@ -103,12 +122,18 @@
+ }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+     nm_icb::bind(_r.vertex, {i, o, NSNotFound, b});
++    if (_bindings)
++        [self _publish];
+ }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i {
+     nm_icb::bind(_r.vertex, {i, o, s, b});
++    if (_bindings)
++        [self _publish];
+ }
+ - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+     nm_icb::bind(_r.fragment, {i, o, NSNotFound, b});
++    if (_bindings)
++        [self _publish];
+ }
+ - (void)setKernelBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+     nm_icb::bind(_r.kernel, {i, o, NSNotFound, b});
+@@ -288,6 +313,8 @@
+     return (list->_descriptor.commandTypes & MTLIndirectCommandTypeDrawIndexed) != 0;
+ }
+ static NSUInteger stride(NMV2IndirectList *list) {
++    if (!list->_descriptor.inheritBuffers)
++        return x1e_icb::bindingStride;
+     return indexed(list) ? x1e_icb::indexedStride : x1e_icb::stride;
+ }
+ static NSRange bytes(NMV2IndirectList *list, NSRange slots) {
+@@ -296,9 +323,14 @@
+ static bool canEncode(NMV2IndirectList *list) {
+     auto d = list->_descriptor;
+     constexpr NSUInteger supported = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+-    return !(d.commandTypes & ~supported) && d.inheritPipelineState && d.inheritBuffers &&
+-           d.inheritDepthStencilState && d.inheritDepthBias && d.inheritDepthClipMode && d.inheritCullMode &&
+-           d.inheritFrontFacingWinding && d.inheritTriangleFillMode && list->_count <= x1e_icb::capacity;
++    return !(d.commandTypes & ~supported) && d.inheritPipelineState && d.inheritDepthStencilState &&
++           d.inheritDepthBias && d.inheritDepthClipMode && d.inheritCullMode && d.inheritFrontFacingWinding &&
++           d.inheritTriangleFillMode &&
++           list->_count <= (d.inheritBuffers ? x1e_icb::capacity : x1e_icb::bindingCapacity);
++}
++static bool blitOnGPU(NMV2IndirectList *list) {
++    // Keep CPU-only per-slot bindings sparse, including blit-only copies.
++    return canEncode(list) && (list->_descriptor.inheritBuffers || list->_gpu);
+ }
+ // The same backing supports CPU record updates, GPU encoders, blits and
+ // indirect draws. Keep CPU-only lists sparse until the first GPU use.
+@@ -364,6 +396,7 @@
+             s->_barriers = list->_barriers;
+             s->_offset = header + stride(list) * i;
+             s->_indexed = indexed(list);
++            s->_bindings = !list->_descriptor.inheritBuffers;
+         }
+         return s;
+     }
+@@ -545,13 +578,14 @@
+ // disable all others. Never put a shader-provided pointer into a PM4 packet.
+ kernel void nmIndexICB(device const uint *range [[buffer(0)]],device uint4 *out [[buffer(1)]],
+                        constant uint4 &params [[buffer(2)]],device const uint4 *in [[buffer(3)]],
+-                       device const ulong2 *buffers [[buffer(4)]],uint i [[thread_position_in_grid]]) {
++                       device const ulong2 *buffers [[buffer(4)]],constant uint &stride [[buffer(5)]],
++                       uint i [[thread_position_in_grid]]) {
+     if(i>=params.y)return;
+     uint slot=params.x+i;
+     uint choices=params.z+params.w*10;
+     uint base=i*choices;
+     if(slot>=range[0] && slot-range[0]<range[1]) {
+-        uint4 a=in[2*slot],meta=in[2*slot+1];
++        uint4 a=in[stride*slot],meta=in[stride*slot+1];
+         if(a.x && a.y && meta.x<5) {
+             if(!meta.y && params.z) {
+                 out[2*(base+meta.x)]=a;
+@@ -732,7 +766,7 @@
+ // Adreno fixes the index BO, element size and topology at encoding time.
+ // Only consider buffers the app declared for vertex access, plus the index
+ // references of host commands that were published to the same GPU list.
+-static void executeIndexed(NMV2RenderCommandEncoder *e, NMV2IndirectList *list, NSRange range, id<MTLBuffer> ranges,
++static void executeCompact(NMV2RenderCommandEncoder *e, NMV2IndirectList *list, NSRange range, id<MTLBuffer> ranges,
+                            NSUInteger rangeOffset) {
+     auto cb = e->_cmdBuf;
+     auto src = nm_v2_as_buffer(ranges);
+@@ -753,24 +787,25 @@
+         inputs.push_back(b);
+         spans.push_back({b->_res.gpu_va, b->_length});
+     };
+-    for (id r : e->_icbInputs) {
+-        if (NMV2Buffer *b = nm_v2_as_buffer(r)) {
+-            add(b);
+-        } else {
+-            NMV2Heap *heap = r;
+-            NSArray<NMV2Buffer *> *buffers = nil;
+-            @synchronized(heap) {
+-                buffers = heap->_indexBuffers.allObjects;
++    if (indexed(list)) {
++        for (id r : e->_icbInputs) {
++            if (NMV2Buffer *b = nm_v2_as_buffer(r)) {
++                add(b);
++            } else {
++                NMV2Heap *heap = r;
++                NSArray<NMV2Buffer *> *buffers = nil;
++                @synchronized(heap) {
++                    buffers = heap->_indexBuffers.allObjects;
++                }
++                for (NMV2Buffer *b in buffers)
++                    if (!b->_aliasable)
++                        add(b);
+             }
+-            for (NMV2Buffer *b in buffers)
+-                if (!b->_aliasable)
+-                    add(b);
+-        }
+-    }
+-    for (auto &[i, r] : snapshot(cb, list, range))
+-        if (r.type == MTLIndirectCommandTypeDrawIndexed)
+-            add(nm_v2_as_buffer(r.indices));
+-
++        }
++        for (auto &[i, r] : snapshot(cb, list, range))
++            if (r.type == MTLIndirectCommandTypeDrawIndexed)
++                add(nm_v2_as_buffer(r.indices));
++    }
+     const uint32_t direct = (list->_descriptor.commandTypes & MTLIndirectCommandTypeDraw) ? primitives : 0;
+     const NSUInteger choices = direct + inputs.size() * 2 * primitives;
+     constexpr NSUInteger size = x1e_icb::indexedStride;
+@@ -811,6 +846,8 @@
+     [cs setBytes:cfg length:sizeof(cfg) atIndex:2];
+     [cs setBuffer:list->_gpu offset:header atIndex:3];
+     [cs setBuffer:table offset:0 atIndex:4];
++    uint32_t vectors = uint32_t(stride(list) / 16);
++    [cs setBytes:&vectors length:4 atIndex:5];
+     [cs dispatchThreadgroups:MTLSizeMake((range.length + 31) / 32, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+     [cs endEncoding];
+@@ -818,8 +855,34 @@
+         return fail(cb, @"indexed ICB prepass failed");
+
+     const bool barriers = list->_barriers->load(std::memory_order_relaxed);
++    auto pipeline = e->_pipeline;
++    const bool bindings = !list->_descriptor.inheritBuffers;
++    if (bindings) {
++        // Specialize just the indirect path. The original pipeline can
++        // still draw directly, with the parent's existing bindings.
++        @synchronized(pipeline) {
++            if (!pipeline->_icbVariant) {
++                MTLRenderPipelineDescriptor *d = [pipeline->_icbSource copy];
++                if (!d)
++                    return fail(cb, @"indirect bindings require an ICB pipeline");
++                d.binaryArchives = nil;
++                objc_setAssociatedObject(d, &bindingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++                NSError *error = nil;
++                pipeline->_icbVariant =
++                    (NMV2RenderPipelineState *)[cb->_device newRenderPipelineStateWithDescriptor:d error:&error];
++                if (!pipeline->_icbVariant)
++                    return fail(cb, error.localizedDescription ?: @"indirect pipeline failed");
++            }
++        }
++        [e setRenderPipelineState:pipeline->_icbVariant];
++        e->_icbTables = list->_gpu;
++    }
+     NSUInteger offset = 0;
+     for (NSUInteger i = 0; i < range.length; ++i) {
++        if (bindings) {
++            e->_icbTableOffset = header + (range.location + i) * stride(list);
++            e->_vsBindlessDirty = e->_fsBindlessDirty = YES;
++        }
+         for (NSUInteger j = 0; j < direct; ++j, offset += size)
+             [e drawPrimitives:MTLPrimitiveType(j) indirectBuffer:out indirectBufferOffset:offset];
+         for (auto &b : inputs) {
+@@ -841,6 +904,11 @@
+                           afterStages:MTLRenderStageVertex | MTLRenderStageFragment
+                          beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+     }
++    if (bindings) {
++        e->_icbTables = nil;
++        e->_vsBindlessDirty = e->_fsBindlessDirty = YES;
++        [e setRenderPipelineState:pipeline];
++    }
+ }
+
+ // A render pass cannot be split for replay. Save the parent bindings and
+@@ -860,8 +928,8 @@
+             return;
+         if (!e->_pipeline)
+             return fail(cb, @"missing inherited GPU command pipeline");
+-        if (indexed(list))
+-            return executeIndexed(e, list, range, ranges, rangeOffset);
++        if (indexed(list) || !list->_descriptor.inheritBuffers)
++            return executeCompact(e, list, range, ranges, rangeOffset);
+         auto packets = ranges ? selectRange(cb, {}, ranges, rangeOffset, true, list->_gpu) : list->_gpu;
+         if (!packets)
+             return fail(cb, @"invalid GPU draw list range");
