@@ -1158,7 +1158,7 @@ index 1bf2fe9..9831e8b 100644
  @implementation NMV2DeviceMethods
  
  - (BOOL)respondsToSelector:(SEL)selector {
-@@ -32317,6 +32859,58 @@ - (BOOL)isFloat32FilteringSupported { return YES; }
+@@ -32317,5 +32859,57 @@ - (BOOL)isFloat32FilteringSupported { return YES; }
  - (BOOL)supports32BitMSAA { return YES; }
  - (BOOL)isMsaa32bSupported { return YES; }
  - (BOOL)supportsQueryTextureLOD { return YES; }
@@ -1216,7 +1216,6 @@ index 1bf2fe9..9831e8b 100644
 +}
  - (BOOL)supportsBCTextureCompression { return YES; }
  - (BOOL)isBCTextureCompressionSupported { return YES; }
- - (BOOL)supportsASTCTextureCompression { return NO; }
 @@ -33094,7 +33688,31 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          sDisableUbwc = (env != nullptr && env[0] == '1');
      });

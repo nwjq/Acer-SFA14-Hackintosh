@@ -1,0 +1,498 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -54,6 +54,9 @@
+ #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+ #include "air_to_nir/X1EMipWrite.hpp"
+ #include "air_to_nir/X1EThreadgroup.hpp"
++#include <optional>
++#include "air_to_nir/X1EStageInput.hpp"
++#include "air_to_nir/X1EPatchTable.hpp"
+ #include "X1EMetalPackCache.hpp"
+ #include <os/log.h>
+ extern "C" uint32_t x1e_ws_trackA_flags(void);
+@@ -9217,6 +9220,7 @@
+     NSString *_name;
+     NSString *_specializedName;
+     MTLFunctionType _functionType;
++    uint8_t _tess;
+     MTLFunctionOptions _options;
+     NSData *_metallibData; // Optional raw MTLB/FAT32 bytes for on-demand air-to-nir compilation
+     NSArray *_dependentLibraries; // MTLCompileOptions.libraries of the owning library (linked at compile)
+@@ -9536,6 +9540,7 @@
+     uint32_t _inlineSamplerCount;
+     NSString *_label;
+     MTLLinkedFunctions *_linkedFunctionsDescriptor;
++    NSData *_stageLayout;
+     BOOL _exactTgLayout;                    // compiled for one set of dynamic threadgroup lengths
+     NSCache<NSData *, id> *_tgVariants;     // exact-layout variants, keyed by x1e_tg::Key
+     NSMutableDictionary<NSString *, id> *_tpgSpecCache;
+@@ -9571,6 +9576,9 @@
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     NMV2Function *_vertexFunction;
++    uint32_t _patchLimit, _patchPow2;
++    id<MTLBuffer> _patchTable;
++    MTLTessellationFactorStepFunction _patchStep;
+     NMV2Function *_fragmentFunction;
+     NSArray<NMV2Function *> *_vertexLinkedFunctions;
+     NSArray<NMV2Function *> *_fragmentLinkedFunctions;
+@@ -10372,6 +10380,7 @@
+     BOOL _ended;
+     MTLDispatchType _dispatchType;
+     NMV2ComputePipelineState *_pipeline;
++    BOOL _unsupportedStageOrigin;
+     __unsafe_unretained NMV2ComputePipelineState *_lastEmittedComputePso;
+     __unsafe_unretained NMV2ComputePipelineState *_lastCsBindlessPso;
+     uint64_t _threadgroupMemLengths[kNMV2MaxComputeBufferSlots];
+@@ -10456,6 +10465,9 @@
+     uint8_t _stencilBackRef;
+     float _blendColor[4];
+     BOOL _blendColorDirty;
++    id<MTLBuffer> _patchFactors;
++    NSUInteger _patchOffset, _patchInstanceStride;
++    float _boundMin, _boundMax;
+     float _depthBias;
+     float _depthSlopeScale;
+     float _depthBiasClamp;
+@@ -16190,7 +16202,7 @@
+         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
+         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
+         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u &&
+-            !x1e_tg::current() && !hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
++            !x1e_stage::current() && !x1e_tg::current() && !hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
+             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
+             return YES;
+         }
+@@ -16304,7 +16316,7 @@
+         bool haveKey = false;
+         bool cacheHit = false;
+         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-        if (!x1e_tg::current() && !captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {
++        if (!fn->_tess && !x1e_stage::current() && !x1e_tg::current() && !captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+             }
+@@ -16444,7 +16456,8 @@
+             }
+         }
+ #endif
+-        if (ast == NM_AIR_ERR_MISSING_LINKED_FUNCTION && allowDeferOnMissingLinked &&
++        if ((ast == NM_AIR_ERR_MISSING_LINKED_FUNCTION || ast == NM_AIR_ERR_MISSING_STAGE_INPUT) &&
++            allowDeferOnMissingLinked &&
+             resolvedLinked.count == 0) {
+             // Stage B Run #8 (#385.1): Functions referencing visible/stitched callees (e.g. RenderBox
+             // custom_*_fragment -> custom_fn.MTL_VISIBLE_FN_REF) cannot compile until pipeline creation
+@@ -17134,8 +17147,8 @@
+ - (NSString *)name { return _specializedName ?: _name; }
+ - (MTLFunctionType)functionType { return _functionType; }
+ - (MTLFunctionOptions)options { return _options; }
+-- (MTLPatchType)patchType { return MTLPatchTypeNone; }
+-- (NSInteger)patchControlPointCount { return 0; }
++- (MTLPatchType)patchType { return (MTLPatchType)(_tess & 3); }
++- (NSInteger)patchControlPointCount { return _tess >> 2; }
+ - (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
+ - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+ - (NSData *)_pluginReturnDataLocked {
+@@ -17360,6 +17373,7 @@
+         specialized->_device = _device;
+         specialized->_parentLibrary = _parentLibrary;
+         specialized->_name = [_name copy];
++        specialized->_tess = _tess;
+         specialized->_functionType = _functionType;
+         specialized->_options = _options;
+         specialized->_appleFunction = appleFn;
+@@ -18359,6 +18373,7 @@
+     fn->_isOpenCL = src->_isOpenCL;
+     fn->_name = [src->_name copy];
+     fn->_specializedName = [src->_specializedName copy];
++    fn->_tess = src->_tess;
+     fn->_functionType = src->_functionType;
+     fn->_options = src->_options;
+     fn->_metallibData = src->_metallibData;
+@@ -18640,6 +18655,7 @@
+     fn->_parentLibrary = self;
+     fn->_isOpenCL = (proto->_isOpenCL || _isOpenCL);
+     fn->_name = [proto->_name copy];
++    fn->_tess = proto->_tess;
+     fn->_functionType = proto->_functionType;
+     fn->_metallibData = proto->_metallibData ?: _metallibData;
+     fn->_appleFunction = proto->_appleFunction;
+@@ -18678,6 +18694,7 @@
+     fn->_parentLibrary = self;
+     fn->_isOpenCL = (proto->_isOpenCL || _isOpenCL);
+     fn->_name = [proto->_name copy];
++    fn->_tess = proto->_tess;
+     fn->_functionType = proto->_functionType;
+     fn->_metallibData = proto->_metallibData ?: _metallibData;
+     fn->_appleFunction = proto->_appleFunction;
+@@ -25240,6 +25257,7 @@
+     enc->_blendColor[2] = 0.0f;
+     enc->_blendColor[3] = 0.0f;
+     enc->_blendColorDirty = NO;
++    enc->_boundMax = 1.0f;
+     enc->_depthBias = 0.0f;
+     enc->_depthSlopeScale = 0.0f;
+     enc->_depthBiasClamp = 0.0f;
+@@ -27656,9 +27674,12 @@
+         if (_pipeline) _computePipelineDirty = YES;
+     }
+ }
+-- (void)setStageInRegion:(MTLRegion)region { (void)region; }
++- (void)setStageInRegion:(MTLRegion)region {
++    _unsupportedStageOrigin = region.origin.x || region.origin.y || region.origin.z;
++}
+ - (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
+     (void)indirectBuffer; (void)offset;
++    _unsupportedStageOrigin = YES;
+ }
+ - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
+ - (void)setSamplerState:(id<MTLSamplerState>)sampler
+@@ -28300,6 +28321,15 @@
+         return;
+     }
+     NMV2ComputePipelineState *origPipe = _pipeline;
++    if (origPipe->_stageLayout && _unsupportedStageOrigin) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"stage input requires a direct zero origin");
++        }
++        return;
++    }
++    std::optional<x1e_stage::Scope> stageScope;
++    if (origPipe->_stageLayout)
++        stageScope.emplace(static_cast<const x1e_stage::Layout *>(origPipe->_stageLayout.bytes));
+     BOOL swappedSpecPipe = NO;
+     uint32_t largeBufMask = 0u;
+     if (origPipe->_hasAirCompiled && origPipe->_function) {
+@@ -28321,7 +28351,10 @@
+                 const uint64_t sz = _boundSizes[encSlot]
+                     ? _boundSizes[encSlot]
+                     : ((b->_length > off) ? (b->_length - off) : 0ULL);
+-                if (sz > 134217728ULL) { // > 128 MiB: route to 64-bit GlobalAddr via VA table
++                // A740 buffer descriptors count 16-bit elements. An odd byte
++                // address cannot be represented, even for a tiny uchar stream.
++                const bool odd = ((b->_res.gpu_va + off) & 1u) != 0u;
++                if (sz > 134217728ULL || odd) {
+                     largeBufMask |= (1u << slot);
+                 }
+             }
+@@ -28827,7 +28860,11 @@
+                 const uint64_t sz = _boundSizes[encSlot] ? _boundSizes[encSlot] : (b->_length - _boundOffsets[encSlot]);
+                 NmV2ResourceInfo boundRes = b->_res;
+                 uint64_t boundOff = _boundOffsets[encSlot];
+-                if (va != 0 && sz > 0) {
++                // Only omit a descriptor if this variant actually reads the
++                // byte address from the VA table. Retain the normal BO reference.
++                const bool oddGlobal = (va & 1u) && !isUbo && _pipeline->_usesBufferVaTable &&
++                    (_pipeline->_globalAddrBufMask & (1u << slot));
++                if (va != 0 && sz > 0 && !oddGlobal) {
+                     const NmEmitStatus pst = isUbo
+                         ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, b, _boundOffsets[encSlot], sz,
+                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff)
+@@ -31241,7 +31278,9 @@
+     }
+
+     if (bnd.flags != 0u) {
+-        const int32_t rc = nm_v2_batch_commit_draw_bundle(_cmdBuf->_batch, &bnd);
++        const int32_t rc = (bnd.flags & NM_V2_DRAW_BUNDLE_DEPTH_STENCIL) && (_boundMin != 0.0f || _boundMax != 1.0f)
++            ? nm_v2_batch_commit_draw_bundle_with_bounds(_cmdBuf->_batch, &bnd, _boundMin, _boundMax)
++            : nm_v2_batch_commit_draw_bundle(_cmdBuf->_batch, &bnd);
+         if (rc != NM_V2_OK) {
+             [self _recordError:rc message:@"nm_v2_batch_commit_draw_bundle failed"];
+             return NO;
+@@ -32076,6 +32115,8 @@
+     _lastRecordedReadIbEnd = 0ULL;
+     memset(_useMemo, 0, sizeof(_useMemo));
+     _pipeline = nil;
++    _patchFactors = nil;
++    _patchOffset = _patchInstanceStride = 0;
+     _depthStencil = nil;
+     if (_slots) {
+         memset(_slots, 0, sizeof(*_slots));
+@@ -32089,6 +32130,8 @@
+     _fillMode = 0u;
+     _stencilFrontRef = 0;
+     _stencilBackRef = 0;
++    _boundMin = 0.0f;
++    _boundMax = 1.0f;
+     _depthBias = 0.0f;
+     _depthSlopeScale = 0.0f;
+     _depthBiasClamp = 0.0f;
+@@ -32127,14 +32170,24 @@
+         _slots = nullptr;
+     }
+ }
+-// Tessellation, tile shaders and depth-bounds testing are not supported (supportsTessellation,
+-// supportsTileShaders and supportsDepthBoundsTesting are NO). State setters are ignored; draws and
+-// dispatches that need them fail the command buffer instead of drawing something else.
+-- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound { (void)minBound; (void)maxBound; }
++// Direct regular patches use the vertex shader. Unsupported layouts and
++// indirect draws still return an explicit error.
++- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
++    if (!(0.0f <= minBound && minBound <= maxBound && maxBound <= 1.0f)) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid depth bounds"];
++        return;
++    }
++    if (minBound == _boundMin && maxBound == _boundMax) return;
++    _boundMin = minBound;
++    _boundMax = maxBound;
++    _depthStencilDirty = YES;
++}
+ - (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
+                              offset:(NSUInteger)offset
+                      instanceStride:(NSUInteger)instanceStride {
+-    (void)buffer; (void)offset; (void)instanceStride;
++    _patchFactors = buffer;
++    _patchOffset = offset;
++    _patchInstanceStride = instanceStride;
+ }
+ - (void)setTessellationFactorScale:(float)scale { (void)scale; }
+ - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+@@ -32144,9 +32197,51 @@
+ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+          instanceCount:(NSUInteger)instanceCount
+           baseInstance:(NSUInteger)baseInstance {
+-    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
+-    (void)patchIndexBufferOffset; (void)instanceCount; (void)baseInstance;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
++    if (!patchCount || !instanceCount) return;
++    if (_ended || !_slots || !_pipeline || !_pipeline->_patchLimit || !nm_v2_as_buffer(_patchFactors) || patchIndexBuffer ||
++        numberOfPatchControlPoints != _pipeline->_vertexFunction.patchControlPointCount ||
++        _patchInstanceStride || _pipeline->_patchStep > MTLTessellationFactorStepFunctionPerPatch ||
++        _patchOffset > _patchFactors.length || patchStart > UINT32_MAX || patchCount > UINT32_MAX - patchStart ||
++        baseInstance > UINT32_MAX || instanceCount > UINT32_MAX - baseInstance) {
++        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported patch draw layout"];
++        return;
++    }
++    const bool quad = _pipeline->_vertexFunction.patchType == MTLPatchTypeQuad;
++    const uint32_t bytes = quad ? 12 : 8;
++    const uint32_t stride = _pipeline->_patchStep == MTLTessellationFactorStepFunctionConstant ? 0 : bytes;
++    const uint32_t limit = _pipeline->_patchLimit;
++    uint64_t vertices = 6ull * limit * limit * patchCount;
++    if (vertices > UINT32_MAX || (patchStart + patchCount - 1) * stride + bytes > _patchFactors.length - _patchOffset) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"patch draw exceeds factor buffer or vertex range"];
++        return;
++    }
++    const uint32_t params[] = {(uint32_t)patchStart,limit,stride,_pipeline->_patchPow2};
++    auto *s = _slots;
++    const uint32_t mask = _vsBufMask;
++    struct Saved {
++        NMV2Buffer *buffer;
++        NMV2TransientBO *transient;
++        uint64_t offset, size;
++    } saved[3];
++    for (unsigned i = 28; i <= 30; ++i)
++        saved[i - 28] = {s->vertexBuffers[i], s->vertexTransientBuffers[i], s->vertexOffsets[i], s->vertexSizes[i]};
++    [self setVertexBuffer:_pipeline->_patchTable offset:0 atIndex:28];
++    [self setVertexBytes:params length:sizeof(params) atIndex:29];
++    [self setVertexBuffer:_patchFactors offset:_patchOffset atIndex:30];
++    if (s->vertexTransientBuffers[29]) {
++        [self drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertices
++               instanceCount:instanceCount baseInstance:baseInstance];
++    }
++    for (unsigned i = 28; i <= 30; ++i) {
++        auto &prev = saved[i - 28];
++        s->vertexBuffers[i] = prev.buffer;
++        s->vertexTransientBuffers[i] = prev.transient;
++        s->vertexOffsets[i] = prev.offset;
++        s->vertexSizes[i] = prev.size;
++    }
++    _vsBufMask = mask;
++    _vsDirtyBufMask |= (7u << 28);
++    _vertexBuffersDirty = YES;
+ }
+ - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+       patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+@@ -33074,7 +33169,9 @@
+ - (NSUInteger)maxFunctionConstantIndices { return 65536; }
+ - (NSUInteger)maxVertexAmplificationCount { return 1; }
+ - (NSUInteger)maxVertexAmplificationFactor { return 1; }
+-- (NSUInteger)maxTessellationFactor { return 0; }
++// A direct patch reserves six vertex invocations per cell. Report the
++// tested grid size (384 vertices/patch), not the fixed-function hardware limit.
++- (NSUInteger)maxTessellationFactor { return 8; }
+ - (NSUInteger)maxCustomSamplePositions { return 0; }
+ - (float)maxLineWidth { return 1.0f; }
+ - (float)maxPointSize { return 511.0f; }
+@@ -33158,7 +33255,8 @@
+ - (BOOL)supportsBCTextureCompression { return YES; }
+ - (BOOL)isBCTextureCompressionSupported { return YES; }
+-- (BOOL)supportsASTCTextureCompression { return NO; }
+-- (BOOL)isASTCPixelFormatsSupported { return NO; }
++// All 14 LDR and sRGB footprints. ASTC HDR is separate.
++- (BOOL)supportsASTCTextureCompression { return YES; }
++- (BOOL)isASTCPixelFormatsSupported { return YES; }
+ - (BOOL)supportsMeshShaders { return NO; }
+ - (BOOL)supportsTileShaders { return NO; }
+ - (BOOL)supportsImageBlocks { return NO; }
+@@ -33223,7 +33321,7 @@
+ - (BOOL)supportsRenderPassWithoutRenderTarget { return NO; }
+ - (BOOL)supportsLayeredRendering { return YES; }
+ - (BOOL)supportsFragmentOnlyEncoders { return NO; }
+-- (BOOL)supportsDepthBoundsTesting { return NO; }
++- (BOOL)supportsDepthBoundsTesting { return YES; }
+ - (BOOL)supportsSparseTextures { return NO; }
+ - (BOOL)supportsSparseHeaps { return NO; }
+ - (BOOL)supportsPlacementSparse { return NO; }
+@@ -35957,6 +36055,7 @@
+         fn->_device = (id<MTLDevice>)self;
+         fn->_name = fnName;
+         fn->_metallibData = lib->_metallibData;
++        fn->_tess = entry.tess;
+         switch (entry.type) {
+             case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
+             case NM_AIR_STAGE_FRAGMENT: fn->_functionType = MTLFunctionTypeFragment; break;
+@@ -37689,6 +37788,7 @@
+     fn->_isOpenCL = src->_isOpenCL;
+     fn->_name = [src->_name copy];
+     fn->_specializedName = [src->_specializedName copy];
++    fn->_tess = src->_tess;
+     fn->_functionType = src->_functionType;
+     fn->_options = src->_options;
+     fn->_metallibData = src->_metallibData;
+@@ -37834,7 +37934,7 @@
+             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
+     }
+     const BOOL needsCloneCompile =
+-        hasAirSource && (x1e_tg::current() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||
++        hasAirSource && (x1e_stage::current() || x1e_tg::current() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||
+                          (resolvedLinked.count > 0 && missingLinked == 0));
+     if (needsCloneCompile) {
+         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
+@@ -37886,6 +37986,8 @@
+             fn->_inlineSamplerCount, globalAddrBufferMask, uboSpecCount,
+         };
+         CC_SHA256_Update(&lctx, layoutWords, (CC_LONG)sizeof(layoutWords));
++        if (auto *layout = x1e_stage::current())
++            CC_SHA256_Update(&lctx, layout, (CC_LONG)sizeof(*layout));
+         if (auto *request = x1e_tg::current())
+             CC_SHA256_Update(&lctx, &request->layout, (CC_LONG)sizeof(request->layout));
+         if (uboSpecCount > 0u && uboSpecSlots && uboSpecOffsets && uboSpecValues) {
+@@ -38065,6 +38167,8 @@
+     }
+     pso->_label = [label copy];
+     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
++    if (auto *layout = x1e_stage::current())
++        pso->_stageLayout = [NSData dataWithBytes:layout length:sizeof(*layout)];
+     pso->_exactTgLayout = x1e_tg::current() && x1e_tg::current()->applied;
+     pso->_isTpgSpecialized = hasLocalOverride;
+     pso->_globalAddrBufMask = globalAddrBufferMask;
+@@ -38141,6 +38245,54 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute pipeline descriptor is nil");
+         return nil;
+     }
++    MTLStageInputOutputDescriptor *stage = descriptor.stageInputDescriptor;
++    x1e_stage::Layout layout{};
++    if (stage) {
++        for (NSUInteger i = 0; i < 31; ++i) {
++            MTLAttributeDescriptor *attr = stage.attributes[i];
++            if (!attr || attr.format == MTLAttributeFormatInvalid) continue;
++            NSUInteger slot = attr.bufferIndex;
++            MTLBufferLayoutDescriptor *b = slot < 31 ? stage.layouts[slot] : nil;
++            using Kind = x1e_stage::Kind;
++            const NSUInteger f = attr.format;
++            Kind kind = Kind::Float;
++            uint32_t bits = 0, lanes = 0;
++            if (f >= MTLAttributeFormatUChar2 && f <= MTLAttributeFormatShort4Normalized) {
++                // Four groups of 2/3/4 channels per width: unsigned, signed,
++                // unsigned normalized, signed normalized.
++                const uint32_t n = f - MTLAttributeFormatUChar2;
++                bits = n < 12 ? 8 : 16;
++                lanes = 2 + n % 3;
++                kind = static_cast<Kind>((n / 3) % 4);
++            } else if (f >= MTLAttributeFormatUChar && f <= MTLAttributeFormatShortNormalized) {
++                bits = f < MTLAttributeFormatUShort ? 8 : 16;
++                lanes = 1;
++                kind = static_cast<Kind>((f - MTLAttributeFormatUChar) % 4);
++            } else if (f == MTLAttributeFormatHalf ||
++                       (f >= MTLAttributeFormatHalf2 && f <= MTLAttributeFormatHalf4)) {
++                bits = 16;
++                lanes = f == MTLAttributeFormatHalf ? 1 : 2 + (f - MTLAttributeFormatHalf2);
++            } else if (f >= MTLAttributeFormatFloat && f <= MTLAttributeFormatUInt4) {
++                bits = 32;
++                lanes = 1 + (f - MTLAttributeFormatFloat) % 4;
++                if (f >= MTLAttributeFormatInt) kind = f < MTLAttributeFormatUInt ? Kind::Int : Kind::UInt;
++            }
++            if (!bits || !b || b.stepRate != 1 ||
++                (b.stepFunction != MTLStepFunctionThreadPositionInGridX &&
++                 b.stepFunction != MTLStepFunctionThreadPositionInGridY) ||
++                !b.stride || b.stride > UINT32_MAX || attr.offset > UINT32_MAX ||
++                (b.stride | attr.offset) % (bits / 8)) {
++                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                    [NSString stringWithFormat:@"unsupported stage input %@[%lu] format=%lu stride=%lu step=%lu rate=%lu offset=%lu",
++                        descriptor.computeFunction.name, i, attr.format, b.stride, b.stepFunction, b.stepRate, attr.offset]);
++                return nil;
++            }
++            layout.attr[i] = {(uint32_t)slot, (uint32_t)b.stride, (uint32_t)attr.offset,
++                              bits, lanes, b.stepFunction == MTLStepFunctionThreadPositionInGridY ? 1u : 0u, kind};
++            layout.mask |= 1u << i;
++        }
++    }
++    x1e_stage::Scope scope(layout.mask ? &layout : nullptr);
+     id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
+                                                                  linkedFunctions:descriptor.linkedFunctions
+                                                               preloadedLibraries:descriptor.preloadedLibraries
+@@ -38541,6 +38693,25 @@
+         CC_SHA256_Update(&ctx, bindingPerInstance, sizeof(bindingPerInstance));
+         CC_SHA256_Update(&ctx, &attrCount, sizeof(attrCount));
+         CC_SHA256_Update(&ctx, parsedAttrs, sizeof(parsedAttrs));
++        // The same post-tessellation shader can be used with several
++        // different coordinate tables and rounding rules.
++        if (vsFn.patchType != MTLPatchTypeNone) {
++            if ((descriptor.tessellationPartitionMode != MTLTessellationPartitionModeInteger &&
++                 descriptor.tessellationPartitionMode != MTLTessellationPartitionModePow2) ||
++                descriptor.maxTessellationFactor > 64 || !descriptor.maxTessellationFactor ||
++                descriptor.tessellationFactorScaleEnabled ||
++                descriptor.tessellationFactorStepFunction > MTLTessellationFactorStepFunctionPerPatch ||
++                descriptor.tessellationControlPointIndexType != MTLTessellationControlPointIndexTypeNone) {
++                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported patch pipeline layout");
++                return nil;
++            }
++            const uint32_t patchKey[] = {
++                vsFn->_tess, (uint32_t)descriptor.maxTessellationFactor,
++                (uint32_t)descriptor.tessellationPartitionMode, (uint32_t)descriptor.tessellationFactorStepFunction,
++                (uint32_t)descriptor.tessellationOutputWindingOrder,
++            };
++            CC_SHA256_Update(&ctx, patchKey, sizeof(patchKey));
++        }
+         // Only hashed when set, so the layout hash (and every cached pipeline key) of static layouts is unchanged.
+         if (bindingDynamicStrideMask != 0u) {
+             CC_SHA256_Update(&ctx, &bindingDynamicStrideMask, sizeof(bindingDynamicStrideMask));
+@@ -38688,6 +38859,15 @@
+         id cached = st->_pipelineCache[cacheKey];
+         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
+             return (id<MTLRenderPipelineState>)cached;
++        }
++    }
++    id<MTLBuffer> patchTable = nil;
++    if (vsFn.patchType != MTLPatchTypeNone) {
++        patchTable = x1e_patch::table((id<MTLDevice>)self, vsFn.patchType == MTLPatchTypeQuad,
++                                           descriptor.maxTessellationFactor, descriptor.tessellationOutputWindingOrder == MTLWindingClockwise);
++        if (!patchTable) {
++            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot create patch coordinate table");
++            return nil;
+         }
+     }
+
+@@ -38926,6 +39106,12 @@
+     pso->_device = (id<MTLDevice>)self;
+     pso->_backendBox = st->_backendBox;
+     pso->_vertexFunction = vsFn;
++    if (vsFn.patchType != MTLPatchTypeNone) {
++        pso->_patchPow2 = descriptor.tessellationPartitionMode == MTLTessellationPartitionModePow2;
++        pso->_patchLimit = descriptor.maxTessellationFactor;
++        pso->_patchStep = descriptor.tessellationFactorStepFunction;
++        pso->_patchTable = patchTable;
++    }
+     pso->_fragmentFunction = fsFn;
+     pso->_vertexLinkedFunctions = [vsResolvedLinked copy];
+     pso->_fragmentLinkedFunctions = [fsResolvedLinked copy];
+@@ -39311,7 +39497,7 @@
+ }
+ - (NSUInteger)doubleFPConfig { return 0; }
+ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+-- (BOOL)supportsTessellation { return NO; }
++- (BOOL)supportsTessellation { return YES; }
+ - (BOOL)supportsIndirectTessellation { return NO; }
+ - (BOOL)supportsIndirectStageInRegion { return NO; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return NO; }

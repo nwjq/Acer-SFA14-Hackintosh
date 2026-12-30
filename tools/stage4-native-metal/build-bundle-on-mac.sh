@@ -55,7 +55,7 @@ python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
 cp "$WORK/"{X1EMetalPackCache,X1ENpuOffload,X1EFreeWakeup}.hpp "$OBJ/"
-for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync frontend-compiler-fixes frontend-runtime-fixes frontend-argument-buffers frontend-mip-writes frontend-threadgroup-memory frontend-compositor-pacing frontend-gl-depth-range frontend-resource-completion frontend-compute-order; do
+for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync frontend-compiler-fixes frontend-runtime-fixes frontend-argument-buffers frontend-mip-writes frontend-threadgroup-memory frontend-compositor-pacing frontend-gl-depth-range frontend-resource-completion frontend-compute-order frontend-patch-draw; do
   (cd "$OBJ" && git apply --check "$WORK/$layer.patch" && git apply "$WORK/$layer.patch")
 done
 PHOTOS_LDFLAGS=()
@@ -92,6 +92,9 @@ AIR_FLAGS=(
   -isystem "$MESA_BLD/src/freedreno/isa"
   -isystem "$MESA_BLD/src/util"
 )
+# Build the regular-domain topology generator from our pinned Mesa tree.
+xcrun clang++ "${AIR_FLAGS[@]}" -c "$MESA_SRC/src/gallium/auxiliary/tessellator/tessellator.cpp" -o "$OBJ/air_tessellator.o" &
+compile_pids+=("$!")
 for f in air_cache.cpp air_metadata.cpp air_to_nir.cpp air_to_nir_cabi.cpp bitcode_reader.cpp ir3_pipeline.cpp mtlb_parser.cpp; do
   unit="$SRC/cpp/air-to-nir/src/$f"
   if [[ -f "$OBJ/air/$f" ]]; then unit="$OBJ/air/$f"; fi
@@ -123,6 +126,7 @@ compile_pids+=("$!")
 xcrun clang++ "${COMMON_FLAGS[@]}" -std=c++20 -DX1E_PHOTOS_XR_TRACE="${X1E_PHOTOS_XR_TRACE:-0}" -fobjc-arc -Wno-deprecated-declarations \
   -I"$OBJ" \
   -I"$OBJ/air" \
+  -isystem "$MESA_SRC/src" \
   -I"$SRC/objc/NativeAdrenoMetalV2" \
   -I"$SRC/schema/include" \
   -I"$SRC/cpp/pm4-a740/include" \

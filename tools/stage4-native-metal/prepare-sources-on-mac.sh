@@ -103,6 +103,12 @@ if ! cat "${fixes[@]}" | git -C src apply --check -R --whitespace=nowarn 2>/dev/
   cat "${fixes[@]}" | git -C src apply --whitespace=nowarn
 fi
 
+# Preserve the previous fixes as a complete series on an incremental rebuild.
+draw_patch="$WORK/patches/NativeMetal-x1e-patch-draw.patch"
+if ! git -C src apply --check -R --whitespace=nowarn "$draw_patch" 2>/dev/null; then
+  git -C src apply --whitespace=nowarn "$draw_patch"
+fi
+
 if [ ! -d mesa ]; then
   git clone -q --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git mesa
   git -C mesa checkout -q 85fda3b36405bcaea8bffc64aa4f2651dc90770d
