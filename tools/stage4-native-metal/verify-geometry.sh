@@ -11,7 +11,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input tessellation depth_bounds barycentric)
+probes=(geometry stage_input tessellation depth_bounds barycentric multisample)
 for probe in "${probes[@]}"; do
     xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal \
         "$here/probes/$probe.mm" -o "$probe"
@@ -28,7 +28,7 @@ run() {
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
-        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|IndirectStageInRegion|DepthBoundsTesting))=' geometry.log
+        grep -E '^(maxTessellationFactor|supports(Tessellation|IndirectTessellation|ShaderBarycentricCoordinates|IndirectStageInRegion|DepthBoundsTesting|MSAA(Depth|Stencil)Resolve(Filter)?))=' geometry.log
         printf 'geometry passes = %s\n' "$(grep -c '^PASS ' geometry.log)"
     else
         tail -1 "$probe.log"
@@ -39,19 +39,21 @@ if [ "$1" = write ]; then
     grep -q '^GPU Apple' geometry.log || { echo 'Expected an Apple GPU for reference images' >&2; exit 1; }
 else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
-                      supportsShaderBarycentricCoordinates supportsDepthBoundsTesting; do
+                      supportsShaderBarycentricCoordinates supportsDepthBoundsTesting \
+                      supportsMSAADepthResolve supportsMSAADepthResolveFilter \
+                      supportsMSAAStencilResolve supportsMSAAStencilResolveFilter; do
         grep -qx "$capability=1" geometry.log || { echo "Missing $capability" >&2; exit 1; }
     done
     grep -qx 'maxTessellationFactor=64' geometry.log || exit 1
 fi
 run stage_input
 run tessellation "$1" tessellation.bin
-# Request actual multisampling during these checks, irrespective of the
-# driver's default. The barycentric probe also checks partial pixel coverage.
+# Use application defaults. Barycentric also verifies partial coverage.
 if [ "$1" = check ]; then
-    NATIVE_METAL_SINGLE_SAMPLE=0 run depth_bounds
+    run depth_bounds
 fi
-NATIVE_METAL_SINGLE_SAMPLE=0 run barycentric
+run barycentric
+run multisample
 SCRIPT
 bash run write
 COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run geometry.bin tessellation.bin |
