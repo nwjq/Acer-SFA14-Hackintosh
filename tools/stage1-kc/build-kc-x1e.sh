@@ -152,6 +152,11 @@ python3 -I "$ROOT/tools/stage5-wifi/build-ath12k-objs.py" --incremental-awdl
 SDK_KERN_INC="$DVM/toolchains/sdks/MacOSX26.1.sdk/System/Library/Frameworks/Kernel.framework/Headers"
 NET_INC="$WORK/inc-net"
 mkdir -p "$AES_OUT" "$STANDIN_OUT" "$NVME_OUT" "$DISP_OUT" "$METAL_OUT" "$EAN_OUT" "$NET_OUT" "$HID_OUT" "$USB_OUT" "$GPU_PROBE_OUT" "$WIFI_PROBE_OUT" "$NET_INC/IOKit"
+TOUCHID_DIR="$ROOT/tools/stage1-kc/native-touchid"
+TOUCHID_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1ETouchID"
+TOUCHID_INC="$ROOT/tools/acer-sfa14-11/fingerprint"
+export TOUCHID_DIR TOUCHID_OUT TOUCHID_INC X1E_TOUCHID_JSON="$TOUCHID_OUT/X1ETouchID.json"
+mkdir -p "$TOUCHID_OUT"
 # X1EEthernet needs Apple's open-source IONetworkingFamily-188 headers (APSL-2.0); the SDK's copy lacks the reserved
 # vtable slots it links against (_RESERVEDIONetworkController5 ...). Fetched once into build/.
 NET_HEADERS="${IONETWORKING_DIR:-$ROOT/build/IONetworkingFamily-188}"
@@ -305,6 +310,40 @@ compile_obj(standin_src, standin_obj)
     },
     "personalities": {}
 }, indent=2) + "\n")
+
+# Acer Realtek Touch ID kernel glue: ACM biometry credential channel for acer-biometrickitd.
+touchid_dir = Path(os.environ["TOUCHID_DIR"]).resolve()
+touchid_out = Path(os.environ["TOUCHID_OUT"]).resolve()
+touchid_inc = Path(os.environ["TOUCHID_INC"]).resolve()
+touchid_obj = touchid_out / "X1ETouchID.o"
+compile_obj(touchid_dir / "X1ETouchID.cpp", touchid_obj, extra_flags=[f"-I{touchid_inc}"])
+(touchid_out / "objects.json").write_text(json.dumps([str(touchid_obj)], indent=2) + "\n")
+(touchid_out / "X1ETouchID.json").write_text(json.dumps({
+    "name": "X1ETouchID",
+    "bundle": "com.x1e.driver.TouchID",
+    "version": "1.0.0",
+    "objects": str(touchid_out / "objects.json"),
+    "start": "_x1e_touchid_start",
+    "stop": "_x1e_touchid_stop",
+    "libraries": {
+        "com.apple.kpi.bsd": "18.0.0",
+        "com.apple.kpi.iokit": "18.0.0",
+        "com.apple.kpi.libkern": "18.0.0",
+        "com.apple.kpi.mach": "18.0.0",
+        "com.apple.kpi.private": "18.0.0",
+        "com.apple.kpi.unsupported": "18.0.0"
+    },
+    "personalities": {
+        "X1ETouchIDService": {
+            "CFBundleIdentifier": "com.x1e.driver.TouchID",
+            "IOClass": "X1ETouchIDService",
+            "IOProviderClass": "IOResources",
+            "IOResourceMatch": "IOKit",
+            "IOMatchCategory": "X1ETouchIDService"
+        }
+    }
+}, indent=2) + "\n")
+
 
 # stage 2.2a: read-only NVMe IOBlockStorageDevice (adopts SN740 after ExitBootServices, publishes /dev/disk0)
 nvme_obj = nvme_out / "X1ENVMeBlock.o"

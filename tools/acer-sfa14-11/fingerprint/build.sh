@@ -14,16 +14,20 @@ codesign --verify --strict "$out/$lib"
 
 # Realtek operations stay in the standalone USB driver. Only the native
 # catalog links against the private Apple frameworks via the upstream stubs.
+# The root-only kernel channel adds ACM credentials after a sensor match.
+xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -std=c11 -Wall -Wextra -Werror \
+    -O2 -c AcerKernelAuth.c -o "$out/AcerKernelAuth.o"
 catalog=libAcerNativeTouchID.dylib
 objc=(xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -O2
       -Wall -Wextra -Werror -FNativeTouchID/stubs -framework BiometricKit
       -framework BiometricSupport -framework Foundation -framework IOKit -L"$out" -Wl,-rpath,@loader_path)
-"${objc[@]}" -dynamiclib -install_name "@rpath/$catalog" AcerNativeTouchID.m \
+"${objc[@]}" -dynamiclib -install_name "@rpath/$catalog" AcerNativeTouchID.m "$out/AcerKernelAuth.o" \
     -lAcerFingerprintReader -o "$out/$catalog"
 "${objc[@]}" check.m -lAcerNativeTouchID -lAcerFingerprintReader -o "$out/check-reader"
 "${objc[@]}" cli.m -lAcerNativeTouchID -o "$out/acer-fingerprint"
 "${objc[@]}" AcerTouchIDServer.m -lAcerNativeTouchID -o "$out/acer-biometrickitd"
 "${objc[@]}" check-native.m -framework LocalAuthentication -o "$out/check-native"
+rm -f "$out/AcerKernelAuth.o"
 for f in "$catalog" check-reader acer-fingerprint acer-biometrickitd check-native; do
     codesign --force -s - "$out/$f"
     codesign --verify --strict "$out/$f"
