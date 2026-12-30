@@ -1,6 +1,6 @@
 # 宏碁 SFA14-11 · 上游更新
 
-**2026 年 12 月 30 日，三批均已装机验证，第三批保留隔空投送，GPU 恢复原有自动调频。** 宏碁当前使用 [m706](docs/zh-CN/acer-sfa14-11.md#scroll-recovery)、配套 Metal 插件和 X1EAudio 2.1。按批次查看[触控、图形与网络文件系统](docs/zh-CN/acer-sfa14-11.md#batch-1)、[耳机与 USB-C](docs/zh-CN/acer-sfa14-11.md#batch-2)、[GPU 与隔空投送](docs/zh-CN/acer-sfa14-11.md#batch-3)的实测范围。
+**2026 年 12 月 30 日，三批均已装机验证，第三批保留隔空投送，GPU 恢复原有自动调频。** 宏碁当前使用 [m708](docs/zh-CN/acer-sfa14-11.md#audio-init)、配套 Metal 插件和 X1EAudio 2.1。按批次查看[触控、图形与网络文件系统](docs/zh-CN/acer-sfa14-11.md#batch-1)、[耳机与 USB-C](docs/zh-CN/acer-sfa14-11.md#batch-2)、[GPU 与隔空投送](docs/zh-CN/acer-sfa14-11.md#batch-3)的实测范围。
 
 [目录与实机对照](docs/zh-CN/acer-workspace.md) · [实测记录](docs/zh-CN/acer-sfa14-11.md) · [长期验收清单](MILESTONES.md) · [开发约定](AGENTS.md)
 

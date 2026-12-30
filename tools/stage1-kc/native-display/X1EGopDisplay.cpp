@@ -4031,6 +4031,8 @@ static bool x1ePortTurnRound(unsigned port)
 // Replaces the running firmware. Sound stops for about a second, the battery and the ports are asked anew.
 static void x1ePortChange(bool powered)
 {
+    // Recheck audio after negotiation, outside the battery/GLINK lock.
+    x1e_audio::SetupGuard guard;
     const bool sound = x1e_audio::leave();
     x1e_typec_dp::pauseDisplay(true);
     IOLockLock(gX1EBattLock);

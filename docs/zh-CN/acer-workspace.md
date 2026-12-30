@@ -19,7 +19,7 @@
 
 ## 宏碁上实际用到什么
 
-2026 年 12 月 30 日核对，macOS 27.3（26C62），日常和备用启动镜像均为 [m706](acer-sfa14-11.md#scroll-recovery)，Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.2。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
+2026 年 12 月 30 日核对，macOS 27.3（26C62），日常和备用启动镜像均为 [m708](acer-sfa14-11.md#audio-init)，Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.2。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
 
 | 功能 | 主要源码 | 宏碁上的位置和启动方式 |
 |---|---|---|

@@ -334,6 +334,7 @@ struct EngineState {
     volatile uint32_t stepReq = 0; // >=10: staged bring-up command
 
     IOLock *lock = nullptr;
+    IOLock *setupLock = nullptr;
     // GPR RX answer ring (filled on GLINK poll thread, consumed on audio thread)
     static constexpr uint32_t kRxRing = 32u;
     X1EArAnswer rxRing[kRxRing];
@@ -403,6 +404,19 @@ struct EngineState {
 };
 
 static EngineState gEng;
+
+// The USB-C worker may have started negotiating before audio even got its
+// first request. Serialize the actual firmware replacement with initial
+// bring-up. Neither the GLINK callback nor the park/resume path may take
+// this lock: both must keep running while the two workers wait for them.
+class SetupGuard {
+    IOLock *const lock;
+public:
+    SetupGuard() : lock(gEng.setupLock) { if (lock) IOLockLock(lock); }
+    ~SetupGuard() { if (lock) IOLockUnlock(lock); }
+    SetupGuard(const SetupGuard &) = delete;
+    SetupGuard &operator=(const SetupGuard &) = delete;
+};
 static X1EAudio *gService = nullptr;
 
 static inline uint64_t nowMs()
@@ -2445,16 +2459,37 @@ static void leaveProcessor()
     gEng.stage = 20;
 }
 
+static bool waitForProcessor(uint64_t start, bool waitForReply)
+{
+    while (!x1eAudioGlinkIsUp() || (waitForReply && !x1eAudioProcessorReady())) {
+        if (nowMs() - start >= 5000u) return false;
+        IOSleep(20);
+        x1eAudioGlinkPoll();
+    }
+    return true;
+}
+
+static void startHardware(bool serve)
+{
+    SetupGuard guard;
+    // The first SPF probe can go unanswered on cold boot. Wait for the
+    // channel here and use the PRM requests below to verify the DSP.
+    if (!waitForProcessor(nowMs(), false)) {
+        gEng.stage = -20;
+        IOLog("X1EAudio: no ADSP channel before initial setup\n");
+        return;
+    }
+    if (!runStepSmmuDma() || !runStepPrm()) return;
+    bringUpLpassHardware();
+    if (serve) (void)runStepGraphsAndServe();
+}
+
 // The new one knows nothing yet: the start-up again, without what has stayed, which is the memory both sides share, the
 // rings and the service the plug-in is connected to, and the delays measured at the start-up.
 static bool returnToProcessor()
 {
     const uint64_t start = nowMs();
-    bool up = false;
-    while (!(up = x1eAudioGlinkIsUp() && x1eAudioProcessorReady()) && nowMs() - start < 5000u) {
-        IOSleep(20);
-        x1eAudioGlinkPoll();
-    }
+    const bool up = waitForProcessor(start, true);
     IOLockLock(gEng.lock);
     gEng.rxTail = gEng.rxHead;
     IOLockUnlock(gEng.lock);
@@ -2639,12 +2674,7 @@ static void workerThread(void *, wait_result_t)
         }
         if (x1eAudioGlinkIsUp()) {
             IOSleep(1500); // let full ADSP + sensors settle cleanly
-            if (runStepSmmuDma() && runStepPrm()) {
-                bringUpLpassHardware();
-                if (gEng.bootMode >= 3) {
-                    (void)runStepGraphsAndServe();
-                }
-            }
+            startHardware(gEng.bootMode >= 3);
         } else {
             gEng.stage = -5;
         }
@@ -2688,12 +2718,13 @@ static void workerThread(void *, wait_result_t)
         } else if (sreq == 30u) {
             bringUpLpassHardware();
         } else if (sreq == 40u) {
-            (void)runStepGraphsAndServe();
+            // After a lost channel the new DSP no longer has our clock
+            // votes. Never start the graphs alone from a failed setup.
+            SetupGuard guard;
+            if (gEng.stage == 50) (void)runStepGraphsAndServe();
+            else IOLog("X1EAudio: graph setup requires live LPASS (stage=%d)\n", gEng.stage);
         } else if (sreq == 50u) {
-            if (runStepSmmuDma() && runStepPrm()) {
-                bringUpLpassHardware();
-                (void)runStepGraphsAndServe();
-            }
+            startHardware(true);
         }
 
         const uint64_t now = nowMs();
@@ -2844,6 +2875,12 @@ static inline void startIfEnabled()
     gEng.bootMode = (int32_t)mode;
     gEng.lock = IOLockAlloc();
     if (!gEng.lock) return;
+    gEng.setupLock = IOLockAlloc();
+    if (!gEng.setupLock) {
+        IOLockFree(gEng.lock);
+        gEng.lock = nullptr;
+        return;
+    }
     thread_t th = THREAD_NULL;
     if (kernel_thread_start(workerThread, nullptr, &th) == KERN_SUCCESS)
         thread_deallocate(th);
