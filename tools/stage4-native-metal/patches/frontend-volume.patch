@@ -1,0 +1,117 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -51,6 +51,7 @@
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
++#include "pm4_a740/volume_layout.hpp"
+ #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+ #include "air_to_nir/X1EMipWrite.hpp"
+@@ -14055,7 +14056,15 @@
+     // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
+     // must never write the shared cache while another thread copies it.
+     uint32_t localDesc[16];
+-    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {
++    if (p.tex_type == NM_A740_TEX_3D && p.mip_levels > 1 && _hasMipLayout) {
++        // Use the parent's actual strides even for a rebased mip range.
++        const uint32_t last = p.mip_levels - 1;
++        if (_baseMipLevel + last >= _mipLayout.mip_levels) return NO;
++        const uint32_t z = std::max(1u, p.depth_or_layers >> last);
++        const uint32_t tail = _mipLayout.level_size[_baseMipLevel + last] / z;
++        if (nm_a740_pack_texture_descriptor_with_min_slice(&p, _swizzle, _minLodClamp, tail, localDesc) != NM_EMIT_OK)
++            return NO;
++    } else if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {
+         return NO;
+     }
+     uint8_t expected = 0u;
+@@ -14369,55 +14378,35 @@
+                                                       uint16_t fmt,
+                                                       NSUInteger mips,
+                                                       NmV2LinearMipLayout *outLayout) {
+-    if (!desc || !outLayout || mips == 0 || mips > 16) return NO;
++    NmV2LinearMipLayout ml{};
++    if (!desc || !outLayout || !mips || mips > std::size(ml.level_pitch)) return NO;
+     const uint32_t bpp = nm_v2_block_size_bytes(fmt);
+     const uint32_t bw = nm_v2_block_width(fmt);
+     const uint32_t bh = nm_v2_block_height(fmt);
+-    if (bpp == 0) return NO;
+-    NmV2LinearMipLayout ml{};
++    if (!bpp || !bw || !bh || !desc.width || !desc.height || !desc.depth ||
++        desc.width > 16384 || desc.height > 16384 || desc.depth > 2048) return NO;
++    ml.width0 = (uint32_t)desc.width;
++    ml.height0 = (uint32_t)desc.height;
++    ml.cpp = bpp;
++    ml.pitchalign_shift = 6u;
+     ml.mip_levels = (uint32_t)mips;
+     ml.array_layers = 1u;
+-    const NSUInteger depth0 = desc.depth ? desc.depth : 1u;
+-    uint64_t off3d = 0;
+-    uint64_t minSlice3d = 0;
+-    uint64_t slice0 = 0;
+-    for (NSUInteger l = 0; l < mips; ++l) {
+-        const uint32_t lw = (desc.width >> l) ? (uint32_t)(desc.width >> l) : 1u;
+-        const uint32_t lh = (desc.height >> l) ? (uint32_t)(desc.height >> l) : 1u;
+-        const uint32_t ld = (depth0 >> l) ? (uint32_t)(depth0 >> l) : 1u;
+-        const uint32_t bx = (lw + bw - 1u) / bw;
+-        uint32_t by = (lh + bh - 1u) / bh;
+-        if (l == mips - 1u) {
+-            by = (by + 3u) & ~3u;
+-        }
+-        const uint32_t pitch = ((bx * bpp) + 63u) & ~63u;
+-        uint64_t sliceBytes = (uint64_t)by * (uint64_t)pitch;
+-        if (l == 0) {
+-            sliceBytes = (sliceBytes + 4095ULL) & ~4095ULL;
+-            slice0 = sliceBytes;
+-        } else if (minSlice3d != 0) {
+-            sliceBytes = minSlice3d;
+-        } else {
+-            uint64_t shrunk = slice0 >> (2u * l);
+-            if (shrunk == 0) shrunk = 1;
+-            const uint64_t minPlane = sliceBytes;
+-            if (pitch != ml.level_pitch[l - 1] / 2u || shrunk < minPlane) {
+-                minSlice3d = sliceBytes = minPlane;
+-            } else {
+-                sliceBytes = shrunk;
+-            }
+-            if ((sliceBytes & 4095ULL) != 0ULL) {
+-                minSlice3d = sliceBytes = (sliceBytes + 4095ULL) & ~4095ULL;
+-            }
+-        }
+-        const uint64_t lvlBytes = sliceBytes * (uint64_t)ld;
+-        ml.level_offset[l] = off3d;
+-        ml.level_pitch[l] = pitch;
+-        ml.level_size[l] = lvlBytes;
+-        off3d += lvlBytes;
+-    }
+-    ml.layer_size_bytes = (uint32_t)std::min<uint64_t>(slice0, 0xFFFFF000ULL);
+-    ml.total_bo_bytes = (off3d + 4095ULL) & ~4095ULL;
++    const uint32_t pitch0 = (((ml.width0 + bw - 1u) / bw) * bpp + 63u) & ~63u;
++    const uint32_t unit = bw == 1 ? bpp : 1u;
++    nm_a740::VolumeLayout layout{nm_a740::linear_base_pitch(pitch0, unit, ml.mip_levels), unit};
++    if (!layout.fit(ml.height0, (uint32_t)desc.depth, bh, ml.mip_levels)) return NO;
++    uint64_t offset = 0;
++    for (uint32_t l = 0; l < mips; ++l) {
++        const uint32_t depth = std::max(1u, (uint32_t)desc.depth >> l);
++        const uint64_t bytes = layout.slice(l) * depth;
++        if (bytes > UINT32_MAX - offset) return NO;
++        ml.level_offset[l] = (uint32_t)offset;
++        ml.level_pitch[l] = layout.pitch(l);
++        ml.level_size[l] = (uint32_t)bytes;
++        offset += bytes;
++    }
++    ml.layer_size_bytes = (uint32_t)layout.slice(0);
++    ml.total_bo_bytes = offset;
+     *outLayout = ml;
+     return YES;
+ }
+@@ -40522,7 +40511,7 @@
+ - (BOOL)supportsIndirectStageInRegion { return YES; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return NO; }
+ - (BOOL)supportsCMPIndirectCommandBuffers { return NO; }
+-- (BOOL)supports3DBCTextures { return NO; }
++- (BOOL)supports3DBCTextures { return YES; }
+ - (BOOL)supportsBinaryLibraries { return NO; }
+ - (BOOL)supportsStatefulDynamicLibraries { return NO; }
+ // Render passes refuse depth/stencil resolveTexture.

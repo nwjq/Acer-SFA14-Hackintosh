@@ -32,7 +32,7 @@
 #                        + patches/frontend-compositor-pacing.patch: tells Core Animation alone that the GPU is of family Apple3, or the
 #                          compositor waits for the GPU at every 128th change of render target. yzddmr6/onepluspad-2pro-macos
 #                          (BSD-2-Clause-Patent) reports that family to every process
-#                        + graphics layers from patch-draw through no-targets, with frontend patches where needed:
+#                        + graphics layers from patch-draw through volume, with frontend patches where needed:
 #                          patch domains, stage inputs, barycentrics, depth/stencil resolves, mip stores and array rendering
 #                        + ASTC HDR and ETC2/EAC hardware texture decoding, with frontend-format-queries.patch
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
@@ -106,7 +106,10 @@ done
 # prepared before either extension without replaying overlapping patches.
 hdr="$WORK/patches/NativeMetal-x1e-astc-hdr.patch"
 etc="$WORK/patches/NativeMetal-x1e-etc2.patch"
-if ! cat "${fixes[@]}" "$hdr" "$etc" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
+# The volume layout replaces the 3D descriptor hunk from fix-astc.
+volume="$WORK/patches/NativeMetal-x1e-volume.patch"
+if ! git -C src apply --check -R --whitespace=nowarn "$volume" 2>/dev/null &&
+   ! cat "${fixes[@]}" "$hdr" "$etc" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
   if cat "${fixes[@]}" "$hdr" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
     git -C src apply --whitespace=nowarn "$etc"
   elif cat "${fixes[@]}" | git -C src apply --check -R --whitespace=nowarn 2>/dev/null; then
@@ -123,7 +126,7 @@ fi
 
 # Later geometry changes touch earlier hunks. Find the last fully applied
 # layer before advancing a previous build, and let git check each new patch.
-geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics mip-stores pull-interpolation layer-strides amplification msaa-arrays layered-fetch sample-positions no-targets)
+geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics mip-stores pull-interpolation layer-strides amplification msaa-arrays layered-fetch sample-positions no-targets volume)
 applied=0
 for ((i=${#geometry[@]}; i > 0; i--)); do
   patch="$WORK/patches/NativeMetal-x1e-${geometry[i-1]}.patch"

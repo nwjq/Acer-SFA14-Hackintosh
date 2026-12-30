@@ -20,7 +20,7 @@ probes=(geometry stage_input tessellation amplification depth_bounds barycentric
         argument_buffers shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
-    probes+=(astc_textures srgb packed video420 avatars)
+    probes+=(astc_textures srgb packed video420 bc3d avatars)
     references+=(astc.bin hdr.bin etc.bin video420.bin avatars.bin)
 fi
 for probe in "${probes[@]}"; do
@@ -140,6 +140,7 @@ if [ -x ./astc_textures ]; then
     fi
     run packed 70
     run video420 20 "$1" video420.bin
+    run bc3d 192
     run avatars 28 "$1" avatars.bin
     if [ "$1" = check ]; then
         grep '^PASS _neutral ' avatars.log

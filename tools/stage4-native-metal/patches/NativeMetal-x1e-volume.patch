@@ -1,0 +1,287 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/volume_layout.hpp b/cpp/pm4-a740/include/pm4_a740/volume_layout.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/include/pm4_a740/volume_layout.hpp
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include "pm4_a740/descriptors_a740.h"
++
++namespace nm_a740 {
++
++// A view starts a new chain at the pitch of its base level. If a right
++// shift would leave a fractional texel just past a 64-byte boundary, the
++// parent rounds down but the rebased view may round up. Pad only those
++// chains so both descriptors reach identical rows. Keep in sync with
++// metal-plan/src/layout.rs. Do not alter caller-supplied pitches.
++inline uint32_t linear_base_pitch(uint32_t pitch, uint32_t unit, unsigned levels) {
++    for (unsigned l = 1; l < levels && pitch > (64u << l); ++l) {
++        const uint32_t remainder = pitch % (64u << l);
++        if (remainder && remainder < (unit << l))
++            pitch += (unit << l) - remainder;
++    }
++    return pitch;
++}
++
++// TPL1 derives each pitch from the padded base pitch (Mesa fdl_pitch).
++// Slice strides shrink by four until the 4-bit MIN_LAYERSZ floor is reached.
++// All sizes below are in 4 KiB pages except row pitches, which are in bytes.
++struct VolumeLayout {
++    uint32_t pitch0;
++    // On X1-85, uncompressed mips minify in whole texels before
++    // realigning to 64 bytes. BC formats minify in byte units.
++    uint32_t unitBytes;
++    uint32_t base = 0;
++    uint32_t minimum = 0;
++
++    uint32_t pitch(unsigned level) const {
++        return (std::max(1u, (pitch0 / unitBytes) >> level) * unitBytes + 63u) & ~63u;
++    }
++    uint64_t slice(unsigned level) const {
++        return uint64_t(std::max(base >> (2u * level), minimum)) << 12;
++    }
++
++    // Choose the smallest representable allocation. For every possible
++    // first level at the floor, preceding levels must divide exactly and
++    // each must hold all of its block rows. Rounding up the base stride
++    // can be necessary when a small mip would need more than 15 pages.
++    bool fit(uint32_t height, uint32_t depth, uint32_t blockH, unsigned levels,
++             uint32_t fixedBase = 0) {
++        if (!pitch0 || !unitBytes || !height || !depth || !blockH || !levels || levels > 15) return false;
++        uint64_t need[15], tail[16]{};
++        for (unsigned l = levels; l-- > 0;) {
++            uint32_t rows = (std::max(1u, height >> l) + blockH - 1u) / blockH;
++            if (l + 1 == levels) rows = (rows + 3u) & ~3u;
++            need[l] = (uint64_t(rows) * pitch(l) + 4095u) >> 12;
++            tail[l] = std::max(need[l], tail[l + 1]);
++        }
++        uint64_t lower = fixedBase, best = UINT64_MAX;
++        for (unsigned l = 0; l < levels; ++l) {
++            const uint64_t unit = uint64_t(1) << (2u * l);
++            lower = std::max(lower, need[l] * unit);
++            // Very short textures may need more rows at the padded last level.
++            const uint64_t required = std::max(lower, tail[l + 1] * unit);
++            const uint64_t first = (required + unit - 1u) & ~(unit - 1u);
++            if (first > (UINT32_MAX >> 12) || (fixedBase && first != fixedBase)) break;
++            const uint64_t floor = l + 1 == levels ? 0 : std::max(tail[l + 1], (first / unit + 3u) / 4u);
++            if (floor > 15 || floor > first / unit) continue;
++            uint64_t cost = 0;
++            for (unsigned m = 0; m < levels; ++m)
++                cost += std::max(first >> (2u * m), floor) * std::max(1u, depth >> m);
++            if (cost < best) {
++                best = cost;
++                base = (uint32_t)first;
++                minimum = (uint32_t)floor;
++            }
++        }
++        return best != UINT64_MAX;
++    }
++};
++} // namespace nm_a740
++
++// Subviews retain the parent's slice strides, including its floor.
++extern "C" NmEmitStatus nm_a740_pack_texture_descriptor_with_min_slice(const NmA740TextureDescParams *,
++    const uint8_t swizzle[4], float min_lod, uint32_t min_slice_bytes, uint32_t out[16]);
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -9,6 +9,7 @@
+ #include "pm4_a740/descriptors_a740.h"
+ #include "pm4_a740/mesa_a740_regs.hpp"
+ #include "pm4_a740/ubwc_a740.h"
++#include "pm4_a740/volume_layout.hpp"
+
+ #include <algorithm>
+ #include <cstring>
+@@ -583,7 +584,7 @@
+     }
+     std::memset(out_layout, 0, sizeof(*out_layout));
+
+-    // Exact Mesa 85fda3b36405 fd6_layout.c & freedreno_layout.h `fdl_pitch`:
++    // Based on Mesa fd6_layout.c and fdl_pitch, with base padding for rebased views:
+     // pitchalign_shift = 6 (64B), pitch0 = align(nblocksx0 * cpp, 64) (or caller pitch0_override),
+     // pitch(L) = align(max(pitch0 >> L, 1), 64), last-level nblocksy aligned up to 4.
+     constexpr uint32_t kPitchAlignShift = 6u;
+@@ -603,6 +604,8 @@
+             return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         }
+         pitch0 = pitch0_override;
++    } else {
++        pitch0 = nm_a740::linear_base_pitch(pitch0, bw == 1 ? cpp : 1u, mip_levels);
+     }
+
+     uint64_t offset = 0u;
+@@ -736,6 +739,12 @@
+                                                 const uint8_t swizzle_rgba[4],
+                                                 float min_lod_clamp,
+                                                 uint32_t out_dwords[16]) {
++    return nm_a740_pack_texture_descriptor_with_min_slice(params, swizzle_rgba, min_lod_clamp, 0u, out_dwords);
++}
++
++NmEmitStatus nm_a740_pack_texture_descriptor_with_min_slice(const NmA740TextureDescParams *params,
++                                          const uint8_t swizzle_rgba[4], float min_lod_clamp,
++                                          uint32_t min_slice_bytes, uint32_t out_dwords[16]) {
+     if (!params || !out_dwords || params->gpu_va == 0 || params->width == 0 || params->height == 0) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+@@ -1014,41 +1023,22 @@
+         A6XX_TEX_MEMOBJ_2_TYPE(hw_type);
+     out_dwords[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(array_pitch);
+     if (params->tex_type == NM_A740_TEX_3D) {
+-        // Mesa fd6_view.cc:341-344 + fd6_layout.c:291-324: Adreno A6xx/A7xx TPL1 requires
+-        // TEX_MEMOBJ_3_MIN_LAYERSZ to match the last mip level's 4 KiB-aligned 3D slice stride.
+-        const uint32_t cpp = tex_format_block_bytes(params->pixel_format);
+-        uint64_t slice0 = array_pitch;
+-        uint64_t min_3d_layer_size = 0;
+-        uint64_t last_slice_size = slice0;
+-        uint32_t prev_pitch = params->stride_bytes;
+-        for (uint32_t lvl = 1u; lvl < mips; ++lvl) {
+-            const uint32_t lw = (params->width >> lvl) ? (params->width >> lvl) : 1u;
+-            const uint32_t lh = (params->height >> lvl) ? (params->height >> lvl) : 1u;
+-            const uint32_t bx = (lw + bw - 1u) / bw;
+-            uint32_t by = (lh + bh - 1u) / bh;
+-            if (lvl == mips - 1u) {
+-                by = (by + 3u) & ~3u;
+-            }
+-            const uint32_t pitch_l = ((bx * cpp) + 63u) & ~63u;
+-            uint64_t s = 0;
+-            if (min_3d_layer_size != 0) {
+-                s = min_3d_layer_size;
+-            } else {
+-                s = slice0 >> (2u * lvl);
+-                if (s == 0) s = 1;
+-                const uint64_t min_plane = static_cast<uint64_t>(by) * static_cast<uint64_t>(pitch_l);
+-                if (pitch_l != prev_pitch / 2u || s < min_plane) {
+-                    min_3d_layer_size = s = min_plane;
+-                }
+-                if ((s & 4095ULL) != 0ULL) {
+-                    min_3d_layer_size = s = (s + 4095ULL) & ~4095ULL;
+-                }
+-            }
+-            last_slice_size = s;
+-            prev_pitch = pitch_l;
+-        }
+-        out_dwords[3] |= A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ(
+-            static_cast<uint32_t>(std::min<uint64_t>(last_slice_size, 15ULL * 4096ULL)));
++        uint32_t pages = min_slice_bytes >> 12;
++        if (!min_slice_bytes && mips > 1) {
++            const uint32_t unit = bw == 1 ? tex_format_block_bytes(params->pixel_format) : 1u;
++            nm_a740::VolumeLayout layout{params->stride_bytes, unit};
++            if (!layout.fit(params->height, depth, bh, mips, array_pitch >> 12))
++                return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            pages = layout.minimum;
++        }
++        // A truncated view can end before MIN_LAYERSZ is reached. In
++        // that case the exact fourfold reduction covers the entire view.
++        if (pages > 15) {
++            if (pages != ((array_pitch >> 12) >> (2u * (mips - 1u))))
++                return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            pages = 0;
++        }
++        out_dwords[3] |= A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ(pages << 12);
+     }
+     if (is_ubwc) {
+         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -568,7 +568,21 @@
+         }
+         pitch0_override
+     } else {
+-        min_pitch0_64 as u32
++        // Match pm4_a740/volume_layout.hpp. A subview restarts pitch
++        // minification from its own aligned base row. Avoid fractions
++        // just above a 64-byte boundary which would round differently.
++        let unit = if bw == 1 { cpp } else { 1 };
++        let mut pitch = min_pitch0_64 as u32;
++        for l in 1..mips {
++            if pitch <= 64 << l {
++                break;
++            }
++            let remainder = pitch % (64 << l);
++            if remainder != 0 && remainder < unit << l {
++                pitch += (unit << l) - remainder;
++            }
++        }
++        pitch
+     };
+     let mut level_offset = [0u32; ADRENO740_MAX_MIP_LEVELS];
+     let mut level_pitch = [0u32; ADRENO740_MAX_MIP_LEVELS];
+diff --git a/cpp/pm4-a740/tests/volume_layout_test.cpp b/cpp/pm4-a740/tests/volume_layout_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/tests/volume_layout_test.cpp
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: MIT
++// Run from the prepared NativeMetal source root on the build machine.
++// clang++ -std=c++20 -O2 -Icpp/pm4-a740/include -Ischema/include cpp/pm4-a740/tests/volume_layout_test.cpp
++#include "pm4_a740/volume_layout.hpp"
++#include <bit>
++#include <cstdio>
++
++using nm_a740::linear_base_pitch;
++using nm_a740::VolumeLayout;
++
++static bool checkRows(unsigned pitch, unsigned unit) {
++    const unsigned base = linear_base_pitch(pitch, unit, 15);
++    if (base < pitch || (base & 63u))
++        return false;
++    VolumeLayout parent{base, unit};
++    for (unsigned i = 0; i < 15; ++i) {
++        VolumeLayout view{parent.pitch(i), unit};
++        for (unsigned j = i; j < 15; ++j) {
++            const unsigned linear = (std::max(1u, base >> j) + 63u) & ~63u;
++            if (parent.pitch(j) != view.pitch(j - i) || parent.pitch(j) != linear)
++                return false;
++        }
++    }
++    return true;
++}
++
++static bool checkVolume(unsigned width, unsigned height, unsigned unit, unsigned block) {
++    unsigned levels = std::bit_width(std::max(width, height));
++    unsigned pitch = (((width + block - 1) / block * unit) + 63u) & ~63u;
++    unsigned step = block == 1 ? unit : 1u;
++    VolumeLayout layout{linear_base_pitch(pitch, step, levels), step};
++    if (!layout.fit(height, 8, block, levels) || layout.minimum > 15)
++        return false;
++    for (unsigned l = 0; l < levels; l++) {
++        auto row = std::max(1u, width >> l);
++        if (layout.pitch(l) < (row + block - 1) / block * unit)
++            return false;
++        auto rows = (std::max(1u, height >> l) + block - 1) / block;
++        if (l + 1 == levels)
++            rows = (rows + 3) & ~3u;
++        if (layout.slice(l) < uint64_t(rows) * layout.pitch(l) || (layout.slice(l) & 4095))
++            return false;
++        if (layout.slice(l) != std::max(layout.slice(0) >> (l * 2), uint64_t(layout.minimum) * 4096))
++            return false;
++    }
++    return true;
++}
++int main() {
++    unsigned profiles = 0, ranges = 0;
++    for (unsigned unit : {1u, 2u, 4u, 8u, 16u}) {
++        for (unsigned pitch = 64; pitch <= 262144; pitch += 64) {
++            if (!checkRows(pitch, unit)) {
++                std::printf("FAIL base pitch=%u unit=%u\n", pitch, unit);
++                return 1;
++            }
++            ranges += 15 * 16 / 2;
++        }
++        for (unsigned width = 1; width <= 2048; width += 7)
++            for (unsigned h = 1; h <= 2048; h += 13)
++                for (unsigned block : {1u, 4u}) {
++                    if (!checkVolume(width, h, unit, block)) {
++                        std::printf("FAIL volume=%ux%u unit=%u block=%u\n", width, h, unit, block);
++                        return 1;
++                    }
++                    ++profiles;
++                }
++    }
++    std::printf("PASS %u layouts, %u mip pairs\n", profiles, ranges);
++}
