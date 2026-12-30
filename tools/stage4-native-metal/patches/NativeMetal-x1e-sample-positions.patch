@@ -1,0 +1,265 @@
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -543,6 +543,7 @@
+     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
+     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
+     pass_layer_pitches: Vec<(u32, [u32; 18])>,
++    pass_sample_positions: Vec<(u32, u32)>,
+     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+     oq_scratch: Option<(NmResourceToken, u64, u32)>,
+     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
+@@ -571,6 +572,7 @@
+             pass_visibility: Vec::new(),
+             pass_separate_stencil: Vec::new(),
+             pass_layer_pitches: Vec::new(),
++            pass_sample_positions: Vec::new(),
+             oq_scratch: None,
+             max_ib_dwords: 16384,
+             max_ib_bo_refs: 256,
+@@ -608,6 +610,7 @@
+         self.pass_visibility.clear();
+         self.pass_separate_stencil.clear();
+         self.pass_layer_pitches.clear();
++        self.pass_sample_positions.clear();
+         self.oq_scratch = None;
+         self.committed = false;
+     }
+@@ -875,6 +878,14 @@
+             self.pass_separate_stencil.push((pid, st));
+         }
+         Ok(pid)
++    }
++
++    pub fn set_active_sample_positions(&mut self, positions: u32) -> Result<(), PlanError> {
++        if self.active_pass_id == 0 {
++            return Err(PlanError::PassNotOpen);
++        }
++        self.pass_sample_positions.push((self.active_pass_id, positions));
++        Ok(())
+     }
+
+     // The mip chain and alignment padding belong to the parent texture,
+@@ -2891,6 +2902,9 @@
+                     cur_pass_vis_buf_size = 0;
+                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
+                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
++                    let positions = self.pass_sample_positions
++                        .binary_search_by_key(&pass_id, |&(id, _)| id)
++                        .ok().map(|idx| self.pass_sample_positions[idx].1);
+                     let pitches = if array_len > 1 {
+                         self.pass_layer_pitches.binary_search_by_key(&pass_id, |&(id, _)| id)
+                             .ok().map(|idx| &self.pass_layer_pitches[idx].1)
+@@ -3508,7 +3522,11 @@
+                         // cleanly auto-downgrade to SYSMEM when GMEM budget overflows.
+                         // Why this pass ends up in SYSMEM, for refusal messages further down.
+                         let mut sysmem_reason: &'static str = "sysmem requested by the encoder";
+-                        if rp.render_mode == RenderMode::Gmem {
++                        if positions.is_some() {
++                            // A tile prepass can clear the samples, then the draw
++                            // loads the custom pattern when entering SYSMEM.
++                            pl.render_mode = RenderMode::Sysmem as u32;
++                        } else if rp.render_mode == RenderMode::Gmem {
+                             let has_feedback =
+                                 has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK);
+                             let check_refs: Vec<GmemAttachmentCheck<'_>> =
+@@ -3881,7 +3899,10 @@
+                         begin_pass_flags::RASTER_ORDER_FEEDBACK
+                     } else {
+                         0
+-                    } | vis_flag_bit;
++                    } | vis_flag_bit | positions.map_or(0, |xy| {
++                        begin_pass_flags::CUSTOM_SAMPLE_POSITIONS
++                            | (u64::from(xy) << begin_pass_flags::SAMPLE_POSITIONS_SHIFT)
++                    });
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::BeginPass as u16,
+                         flags: if unsplittable {
+@@ -3894,7 +3915,7 @@
+                         resource_count: 0,
+                         payload_offset: pay_off,
+                         payload_bytes: pay_len,
+-                        // inline_args[2]: bit 0 = raster-ordered feedback, bit 1 = visibility accumulate.
++                        // inline_args[2]: see begin_pass_flags, including optional sample positions.
+                         // inline_args[3..4]: visibilityResultBuffer GPU VA and size (0 when unused).
+                         inline_args: [
+                             u64::from(pass_id),
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3804,6 +3804,22 @@
+         50 => Some(VertexFormat::UInt1010102Norm),
+         51 => Some(VertexFormat::Int1010102Norm),
+         _ => None,
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_set_sample_positions(
++    batch: *mut NmV2CommandBatch,
++    positions: u32,
++) -> i32 {
++    if batch.is_null() {
++        return NM_V2_ERR_INVALID_ARG;
++    }
++    let batch = unsafe { &*batch };
++    let Ok(mut plan) = batch.plan.lock() else { return NM_V2_ERR_FAULT };
++    match plan.set_active_sample_positions(positions) {
++        Ok(()) => NM_V2_OK,
++        Err(_) => NM_V2_ERR_INVALID_ARG,
+     }
+ }
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -703,6 +703,8 @@
+ // Layer strides in order: color[8], depth, separate stencil, color resolves[8].
+ // Submit on the current layered pass before encoding any draw.
+ int32_t nm_v2_batch_set_layer_pitches(NmV2CommandBatch *batch, const uint32_t pitches[18]);
++// One byte per sample: low nibble X, high nibble Y, measured in sixteenths.
++int32_t nm_v2_batch_set_sample_positions(NmV2CommandBatch *batch, uint32_t positions);
+
+ int32_t nm_v2_batch_begin_render_pass_mrt_full(
+     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2118,7 +2118,9 @@
+                 const uint32_t pass_id = static_cast<uint32_t>(cmd.inline_args[0]);
+                 const bool unsplittable = (cmd.inline_args[1] != 0) ||
+                                           ((cmd.flags & NM_CMD_FLAG_IN_UNSPLITTABLE_PASS) != 0);
+-                // inline_args[2] bit 0: framebuffer fetch; bit 1: visibilityResultType == Accumulate.
++                // inline_args[2] carries pass flags and optional sample positions.
++                const bool custom_samples = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_CUSTOM_SAMPLE_POSITIONS) != 0;
++                const uint32_t sample_xy = uint32_t(cmd.inline_args[2] >> NM_BEGIN_PASS_SAMPLE_POSITIONS_SHIFT);
+                 // inline_args[3..4]: visibilityResultBuffer VA & byte length (0 when unused).
+                 const bool raster_order_feedback = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK) != 0ULL;
+                 const bool oq_vis_accum = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE) != 0ULL;
+@@ -4161,6 +4163,7 @@
+                             }
+                             est_color_mask = pass_color_mask(rp);
+                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
++                                (custom_samples ? 24ULL : 0ULL) +
+                                 100ULL * std::popcount(resolve_mask) * sys_layers +
+                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());
+                             PassTokenList unseen_bos;
+@@ -4475,6 +4478,22 @@
+                             x1e_prof_fast_p++;
+                         }
+                     }
++                    if (custom_samples) {
++                        // Keep coverage, depth testing and texture sampling in sync.
++                        // The normal pass preamble resets all three enable bits.
++                        const fd_reg_pair pattern[] = {
++                            GRAS_SC_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = true),
++                            A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = true),
++                            TPL1_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = true),
++                            GRAS_SC_PROGRAMMABLE_MSAA_POS_0(A7XX, .dword = sample_xy),
++                            A6XX_RB_PROGRAMMABLE_MSAA_POS_0(.dword = sample_xy),
++                            TPL1_PROGRAMMABLE_MSAA_POS_0(A7XX, .dword = sample_xy),
++                        };
++                        for (auto reg : pattern) {
++                            st = writer.emit_reg32(reg);
++                            if (st != NM_EMIT_OK) return st;
++                        }
++                    }
+                     cur_pass_state.sysmem_fb_order_toggle = x1e_ws_gmem_live_mode() >= 9u;
+                     cur_sysmem_active_rp = rp;
+                     cur_sysmem_active_rp_valid = (!rp.has_depth_stencil &&
+@@ -4502,7 +4521,8 @@
+                         return e && e[0] != '\0' && e[0] != '0';
+                     }();
+                     const bool lrz_pass_env_ok =
+-                        !sDisableLrz && !sys_fb_raster_order && !sys_has_any_barrier && !need_msaa_gmem_clear_prepass;
++                        !sDisableLrz && !custom_samples && !sys_fb_raster_order &&
++                        !sys_has_any_barrier && !need_msaa_gmem_clear_prepass;
+                     if (limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u) {
+                         if (lrz_pass_env_ok && rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) {
+                             const auto &ds = rp.depth_stencil;
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -21,6 +21,7 @@
+ // Graphics slots 200..204 hold patch data and 216..247 hold writable
+ // mip descriptors. Amplified vertex and fragment stages use the same view.
+ inline constexpr uint32_t viewSlot = 205;
++inline constexpr uint32_t sampleSlot = 206;
+ inline constexpr uint32_t maxViews = 8;
+ struct View {
+     uint32_t index, count, viewport, layer;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1716,7 +1716,8 @@
+     nir_def *patch_read(uint32_t slot, nir_def *offset, unsigned lanes, unsigned bits) {
+         AirArgMeta internal{};
+         internal.location_index = UINT32_MAX;
+-        internal.arg_name = slot == x1e_stage::viewSlot ? "__nm_view" : "__nm_patch";
++        internal.arg_name = slot == x1e_stage::viewSlot ? "__nm_view" :
++                            slot == x1e_stage::sampleSlot ? "__nm_samples" : "__nm_patch";
+         internal.access = NM_AIR_ACCESS_READ;
+         internal.address_space = 1;
+         record_binding(NM_AIR_BIND_BUFFER_DEVICE, internal, slot);
+@@ -1970,15 +1971,15 @@
+
+     nir_def *sample_position(nir_def *sample) {
+         const uint32_t count = opts_.single_sample ? 1u : opts_.raster_sample_count;
+-        auto point = [&](uint32_t i) {
+-            auto p = x1e_stage::samplePosition(count, i);
+-            return nir_vec2(&b_, nir_imm_float(&b_, p.x), nir_imm_float(&b_, p.y));
+-        };
+-        nir_def *id = as_u32(sample);
+-        nir_def *pos = point(0);
+-        for (uint32_t i = 1; i < count; ++i)
+-            pos = nir_bcsel(&b_, nir_ieq_imm(&b_, id, i), point(i), pos);
+-        return pos;
++        if (count <= 1 || entry_.stage != AirStage::Fragment)
++            return nir_imm_vec2(&b_, 0.5f, 0.5f);
++        // get_sample_position and pull-model interpolation use the same
++        // per-pass packed coordinates as the rasterizer. A PSO is reusable
++        // across different patterns in the same command buffer.
++        nir_def *xy = patch_read(x1e_stage::sampleSlot, nir_imm_int(&b_, 0), 1, 32);
++        nir_def *pair = nir_ushr(&b_, xy, nir_ishl_imm(&b_, as_u32(sample), 3));
++        nir_def *coords = nir_vec2(&b_, pair, nir_ushr_imm(&b_, pair, 4));
++        return nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, coords, 15)), 1.0f / 16.0f);
+     }
+
+     nir_def *load_ij_at(nir_def *pos, unsigned interp) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -19,7 +19,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v64-x1e-layered-fetch+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v65-x1e-sample-positions+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -270,6 +270,9 @@
+ pub mod begin_pass_flags {
+     pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;
+     pub const VISIBILITY_ACCUMULATE: u64 = 1 << 1;
++    // The upper word contains up to four pairs of 4-bit sample coordinates.
++    pub const CUSTOM_SAMPLE_POSITIONS: u64 = 1 << 2;
++    pub const SAMPLE_POSITIONS_SHIFT: u32 = 32;
+ }
+
+ /// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -75,6 +75,8 @@
+ /* Inline flag bits for NM_CMD_BEGIN_PASS (`inline_args[2]`). */
+ #define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
+ #define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
++#define NM_BEGIN_PASS_FLAG_CUSTOM_SAMPLE_POSITIONS (UINT64_C(1) << 2)
++#define NM_BEGIN_PASS_SAMPLE_POSITIONS_SHIFT 32u
+
+ /* Phase 3 3D Graphics enums (ABI v1.1) */
+ enum NmLoadAction {

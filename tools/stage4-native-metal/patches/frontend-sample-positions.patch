@@ -1,0 +1,181 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -658,6 +658,12 @@
+             // Contract 7: reject unknown/unsupported store actions honestly.
+             return NO;
+     }
++}
++
++// Depth samples are stored in per-sample order regardless of their positions.
++static inline BOOL nm_v2_map_depth_store_action(MTLStoreAction action, uint32_t *out) {
++    if (action == MTLStoreActionCustomSampleDepthStore) action = MTLStoreActionStore;
++    return nm_v2_map_store_action(action, out);
+ }
+
+ static inline BOOL nm_v2_map_prim_type(MTLPrimitiveType pt, uint32_t *out) {
+@@ -10494,6 +10500,7 @@
+     NSUInteger _patchOffset, _patchInstanceStride;
+     float _patchScale;
+     uint32_t _viewCount;
++    uint32_t _samplePositions;
+     MTLVertexAmplificationViewMapping _viewMappings[x1e_stage::maxViews];
+     x1e_patch::Draw _patchDraw;
+     NMV2Buffer *_patchArguments;
+@@ -16670,7 +16677,7 @@
+         // FAST_BINDLESS slice covers it and explicitly zeroes any reflected-but-unbound slot without
+         // memsetting the full 10-16 KiB table. Framebuffer fetch (OPT-NM1) uses non-bindless SB6_FS_TEX.
+         auto noteReflectedSlot = [fn](uint32_t slot) {
+-            if (slot < NM_A740_BINDLESS_SLOT_COUNT) {
++            if (slot < NM_A740_BINDLESS_SLOT_COUNT || slot == x1e_stage::sampleSlot) {
+                 fn->_reflectedSlotMask[slot >> 6u] |= (1ULL << (slot & 63u));
+                 if (slot > fn->_maxReflectedBindlessSlot) {
+                     fn->_maxReflectedBindlessSlot = slot;
+@@ -24582,7 +24589,7 @@
+             } else {
+                 if (dWantsResolve || dDeferredResolve) {
+                     dStore = NM_STORE_ACTION_STORE;
+-                } else if (!nm_v2_map_store_action(depthAtt.storeAction, &dStore)) {
++                } else if (!nm_v2_map_depth_store_action(depthAtt.storeAction, &dStore)) {
+                     NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported depth attachment MTLStoreAction"); }
+                     return nil;
+                 }
+@@ -24598,7 +24605,7 @@
+             dStore = (dtex->_desc && dtex->_desc.storageMode == MTLStorageModeMemoryless)
+                 ? NM_STORE_ACTION_DONT_CARE
+                 : NM_STORE_ACTION_STORE;
+-        } else if (!nm_v2_map_store_action(depthAtt.storeAction, &dStore) ||
++        } else if (!nm_v2_map_depth_store_action(depthAtt.storeAction, &dStore) ||
+                    dStore == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                    dStore == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
+             NMV2_LOCK(self) {
+@@ -24995,6 +25002,31 @@
+     rp.render_width = derivedWidth;
+     rp.render_height = derivedHeight;
+     rp.sample_count = passSampleCount ? passSampleCount : 1u;
++    uint32_t samplePositions = 0;
++    bool customSamples = false;
++    if (rp.sample_count > 1) {
++        MTLSamplePosition positions[4]{};
++        const NSUInteger n = [desc getSamplePositions:nullptr count:0];
++        if (rp.sample_count > 4 || (n && n != rp.sample_count)) {
++            NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"sample pattern count does not match attachments"); }
++            return nil;
++        }
++        customSamples = n != 0;
++        if (customSamples) {
++            [desc getSamplePositions:positions count:n];
++            rp.render_mode = NM_RENDER_MODE_SYSMEM;
++        }
++        for (uint32_t i = 0; i < rp.sample_count; ++i) {
++            const auto def = x1e_stage::samplePosition(rp.sample_count, i);
++            const float x = n ? positions[i].x : def.x;
++            const float y = n ? positions[i].y : def.y;
++            if (!(x >= 0 && x < 1 && y >= 0 && y < 1)) {
++                NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"sample position outside pixel"); }
++                return nil;
++            }
++            samplePositions |= (uint32_t(x * 16) | (uint32_t(y * 16) << 4)) << (i * 8);
++        }
++    }
+
+     NMV2Buffer *visBuf = nil;
+     NmV2VisibilityPassDesc visDesc{};
+@@ -25276,6 +25308,7 @@
+         : nm_v2_batch_begin_render_pass_mrt_ex(
+               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+     if (rc == NM_V2_OK && renderArrayLen > 1) rc = nm_v2_batch_set_layer_pitches(_batch, layerPitches);
++    if (rc == NM_V2_OK && customSamples) rc = nm_v2_batch_set_sample_positions(_batch, samplePositions);
+     if (rc != NM_V2_OK) {
+         [self _endActiveEncoderKind:0u];
+         nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+@@ -25325,6 +25358,7 @@
+     for (uint32_t ri = 0u; ri < ssResolveCount; ++ri) {
+         enc->_singleSampleResolveCopies[ri] = ssResolveCopies[ri];
+     }
++    enc->_samplePositions = samplePositions;
+     enc->_renderWidth = derivedWidth;
+     enc->_renderHeight = derivedHeight;
+     enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
+@@ -29884,7 +29918,7 @@
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !_depthAttachment) return;
+     if (storeAction == MTLStoreActionUnknown) return;
+     uint32_t mapped = 0u;
+-    if (!nm_v2_map_store_action(storeAction, &mapped)) {
++    if (!nm_v2_map_depth_store_action(storeAction, &mapped)) {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred depth MTLStoreAction"];
+         return;
+     }
+@@ -30974,7 +31008,7 @@
+             const auto &mips = bindlessSlot ? _pipeline->_fsMipWrites : _pipeline->_vsMipWrites;
+             if (mips.count)
+                 poolBytes = std::max(poolBytes, (size_t)mips.end(true) * NM_A740_BINDLESS_DESC_BYTES);
+-            // The regular reflected mask only covers the first 200 slots.
++            // Mip descriptors live outside the regular reflected mask.
+             const BOOL zeroInitFull =
+                 (mips.count || !hasRefl || !hasReflSlotMask || !reflSlotMask || usesArgbuf ||
+                  nm_v2_zero_full_desc_slice());
+@@ -30991,7 +31025,7 @@
+             };
+             uint64_t writtenSlotMask[4] = {};
+             auto markWritten = [&](uint32_t slot) {
+-                if (slot < NM_A740_BINDLESS_SLOT_COUNT) {
++                if (slot < NM_A740_BINDLESS_SLOT_COUNT || slot == x1e_stage::sampleSlot) {
+                     writtenSlotMask[slot >> 6u] |= (1ULL << (slot & 63u));
+                 }
+             };
+@@ -31141,6 +31175,21 @@
+                     }
+                 }
+             }
++            constexpr uint32_t sampleSlot = x1e_stage::sampleSlot;
++            static_assert(sampleSlot < x1e_mip::slot(1, true) && sampleSlot < 256);
++            if (bindlessSlot == 1u && (reflSlotMask[sampleSlot / 64] & (1ULL << (sampleSlot % 64)))) {
++                __unsafe_unretained NMV2TransientBO *data = nil;
++                uint64_t offset = 0;
++                if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, &_samplePositions, sizeof(_samplePositions),
++                                                    64, &data, &offset) || !data ||
++                    nm_a740_pack_buffer_descriptor(data->_res.gpu_va + offset, sizeof(_samplePositions),
++                                                   slotPtr(sampleSlot)) != NM_EMIT_OK) {
++                    [self _recordError:NM_V2_ERR_BACKEND message:@"failed to bind sample positions"];
++                    return NO;
++                }
++                markWritten(sampleSlot);
++                pushRef(data->_res, 0);
++            }
+             if (amplify) {
+                 static_assert(x1e_stage::viewSlot > x1e_patch::lastSlot);
+                 static_assert(x1e_stage::viewSlot < x1e_mip::slot(1, true));
+@@ -33866,7 +33915,7 @@
+ - (NSUInteger)maxVertexAmplificationFactor { return x1e_stage::maxViews; }
+ // Tested up to 64 on both domains with all four partitioning modes.
+ - (NSUInteger)maxTessellationFactor { return 64; }
+-- (NSUInteger)maxCustomSamplePositions { return 0; }
++- (NSUInteger)maxCustomSamplePositions { return nm_v2_effective_sample_count(4) == 4 ? 4 : 0; }
+ - (float)maxLineWidth { return 1.0f; }
+ - (float)maxPointSize { return 511.0f; }
+ - (NSUInteger)commandQueueLimit { return 64; }
+@@ -34019,7 +34068,7 @@
+ - (BOOL)supportsSparseHeaps { return NO; }
+ - (BOOL)supportsPlacementSparse { return NO; }
+ - (BOOL)supportsRasterOrderGroups { return NO; }
+-- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
++- (BOOL)areProgrammableSamplePositionsSupported { return nm_v2_effective_sample_count(2) == 2; }
+ - (BOOL)supportsVariableRateRasterization { return NO; }
+ - (BOOL)areWritableHeapsEnabled { return NO; }
+ - (BOOL)areGPUAssertionsEnabled { return NO; }
+@@ -40303,10 +40352,10 @@
+ - (BOOL)supportsBinaryLibraries { return NO; }
+ - (BOOL)supportsStatefulDynamicLibraries { return NO; }
+ // Render passes refuse depth/stencil resolveTexture.
+-- (BOOL)supportsMSAADepthResolve { return !nm_v2_single_sample_enabled(); }
+-- (BOOL)supportsMSAADepthResolveFilter { return !nm_v2_single_sample_enabled(); }
+-- (BOOL)supportsMSAAStencilResolve { return !nm_v2_single_sample_enabled(); }
+-- (BOOL)supportsMSAAStencilResolveFilter { return !nm_v2_single_sample_enabled(); }
++- (BOOL)supportsMSAADepthResolve { return nm_v2_effective_sample_count(2) == 2; }
++- (BOOL)supportsMSAADepthResolveFilter { return nm_v2_effective_sample_count(2) == 2; }
++- (BOOL)supportsMSAAStencilResolve { return nm_v2_effective_sample_count(2) == 2; }
++- (BOOL)supportsMSAAStencilResolveFilter { return nm_v2_effective_sample_count(2) == 2; }
+ - (BOOL)supportsGPUStatistics { return NO; }
+ - (BOOL)supportsPerformanceStateAssertion { return NO; }
+ - (BOOL)supportsHeapAccelerationStructureAllocation { return NO; }
