@@ -4,9 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 src=tools/acer-sfa14-11/monitor
 driver=tools/stage1-kc/native-display
-out=${1:-build/acer-monitor}
-# Do not ship retired launch jobs left over in an incremental build.
-rm -f "$out"/{x1e-power,install-power.sh,org.x1e.power.plist}
+dest=${1:-build/acer-monitor}
+mkdir -p "$dest"
+out=$(mktemp -d "$dest/.build.XXXXXXXX")
+trap 'rm -rf "$out"' EXIT
 app="$out/宏碁控制台.app"
 contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Resources}
@@ -24,8 +25,14 @@ xcrun clang -arch arm64 -mmacosx-version-min=14 -O2 -Wall -Wextra -Werror -fobjc
 xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 -O \
     -I "$driver" -import-objc-header "$src/Metrics.h" "$src"/{Monitor,Panel,App}.swift "$out/Metrics.o" "$out/GPU.o" "$out/Client.o" \
     -framework IOKit -o "$contents/MacOS/AcerMonitor"
-codesign --force --sign - "$app"
-codesign --verify --strict "$app"
-# Use the same xcrun environment as a standalone Helper rebuild.
+# Sign the nested executables first. Never re-sign the approved login item.
 env -u SDKROOT bash tools/acer-sfa14-11/helper/build.sh "$out"
-echo "$app"
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
+target="$dest/宏碁控制台.app"
+if [[ -e "$target" ]]; then
+    [[ ! -L $target && $(plutil -extract CFBundleIdentifier raw -o - "$target/Contents/Info.plist") == org.x1e.acer.monitor ]]
+    mv "$target" "$out/previous.app"
+fi
+mv "$app" "$target" || { if [[ -d $out/previous.app ]]; then mv "$out/previous.app" "$target"; fi; exit 1; }
+echo "$target"

@@ -8,6 +8,9 @@
 extern void acerStartScreenMatch(void);
 
 static dispatch_queue_t controls;
+// The signed panel encloses this daemon. Its final CDHash is pinned in
+// the root-owned launchd job after signing, never supplied by an XPC peer.
+static NSString *panelRequirement;
 static BOOL consoleUser(uid_t uid) {
     struct stat st;
     return uid >= 501 && !stat("/dev/console", &st) && st.st_uid == uid;
@@ -45,8 +48,8 @@ static BOOL consoleUser(uid_t uid) {
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
     (void)listener;
     uid_t uid = connection.effectiveUserIdentifier;
-    if (!consoleUser(uid)) return NO;
-    [connection setCodeSigningRequirement:@PANEL_REQUIREMENT];
+    if (!panelRequirement || !consoleUser(uid)) return NO;
+    [connection setCodeSigningRequirement:panelRequirement];
     PanelSession *session = [PanelSession new];
     session.uid = uid;
     connection.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(AcerControls)];
@@ -61,6 +64,11 @@ void acerHelperStart(void) {
     static NSXPCListener *listener;
     controls = dispatch_queue_create("org.unixnu.acer.power", DISPATCH_QUEUE_SERIAL);
     acerPowerStart(controls);
+    NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+    if (args.count == 2 && args[1].length == 40 &&
+        [args[1] rangeOfCharacterFromSet:
+            [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet].location == NSNotFound)
+        panelRequirement = [NSString stringWithFormat:@"cdhash H\"%@\"", args[1]];
     panels = [PanelListener new];
     listener = [[NSXPCListener alloc] initWithMachServiceName:ACER_CONTROLS];
     listener.delegate = panels;

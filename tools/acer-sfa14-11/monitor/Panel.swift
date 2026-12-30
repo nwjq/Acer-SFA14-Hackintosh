@@ -569,6 +569,14 @@ struct Panel: View {
                         ForEach(BarLabel.allCases, id: \.self) { Text($0.title).tag($0) }
                     }.labelsHidden().controlSize(.small).fixedSize()
                 }
+                Button(action: model.openUnlockSettings) {
+                    HStack {
+                        icon("touchid", teal, 13)
+                        Text("指纹解锁设置").font(small)
+                        Spacer()
+                        icon("chevron.right", faint, 10)
+                    }.contentShape(Rectangle())
+                }
                 HStack {
                     Text("登录时打开控制台").font(small)
                     Spacer()

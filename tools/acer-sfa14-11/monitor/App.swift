@@ -108,15 +108,17 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add("省电", #selector(pickMode), on: monitor.reading.mode == 2, tag: 2)
         menu.addItem(.separator())
         add("打开控制台", #selector(showPanel))
+        add("指纹解锁设置…", #selector(unlockSettings))
         add("复制当前读数", #selector(copyStats))
         menu.addItem(.separator())
-        add("退出", #selector(quit))
+        add("退出控制台", #selector(quit))
         item.menu = menu
         item.button?.performClick(nil)
         item.menu = nil
     }
     @objc private func pickMode(_ sender: NSMenuItem) { monitor.choose(Int32(sender.tag)) }
     @objc private func showPanel() { show() }
+    @objc private func unlockSettings() { monitor.openUnlockSettings() }
     @objc private func copyStats() { monitor.copyStats() }
     @objc private func quit() { NSApp.terminate(nil) }
 

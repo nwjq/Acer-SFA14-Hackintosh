@@ -1,6 +1,6 @@
 # 宏碁锁屏指纹助手
 
-已安装[统一版 Acer Helper](../../helper/README.md) 时，锁屏匹配在 Helper 中运行。以下独立服务安装和卸载步骤只适用于初装或回退后的旧版。
+使用[宏碁控制台 3.1](../../helper/README.md) 时，锁屏匹配在内置 Helper 中运行。通过「录制与偏好 → 指纹解锁设置」打开内置解锁组件。以下独立服务安装和卸载步骤只适用于初装或回退后的旧版。
 
 适用于已登录的本地账户，只处理这个账户的锁屏。开机登录、FileVault、钥匙串授权和其他 App 的 Touch ID 对话框沿用原有流程。**26C62 实机已验证，亮屏锁定时轻触电源键上的读头即可解锁，无需按下。**
 
@@ -32,7 +32,9 @@ sudo bash install.sh
 在助手尚未启用时，可在宏碁桌面运行以下命令，随即用 Control＋Command＋Q 锁屏。
 
 ```sh
-open -gn /Applications/AcerUnlock.app --args --diagnose
+agent=/Applications/宏碁控制台.app/Contents/Library/LoginItems/AcerUnlock.app
+if [[ ! -d "$agent" ]]; then agent=/Applications/AcerUnlock.app; fi
+open -gn "$agent" --args --diagnose
 ```
 
 这个诊断进程不读取密码也不发送按键，45 秒后退出。日志中的传感器状态 0 表示不可用，1 表示超时，2 表示不匹配，3 表示已匹配。控制台授权、睡眠与唤醒状态会影响正常模式。

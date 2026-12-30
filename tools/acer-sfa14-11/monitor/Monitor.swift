@@ -267,6 +267,20 @@ final class Monitor: ObservableObject {
         }
     }
 
+    // Reopen the signed session agent. Its own window manages permissions
+    // and the keychain, even when launched from the control panel.
+    func openUnlockSettings() {
+        let agent = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LoginItems/AcerUnlock.app")
+        guard Bundle(url: agent)?.bundleIdentifier == "org.unixnu.acer.screen-unlock" else {
+            say("未找到内置指纹组件，请重新安装宏碁控制台")
+            return
+        }
+        close?()
+        NSWorkspace.shared.openApplication(at: agent, configuration: .init()) { _, error in
+            if let error { DispatchQueue.main.async { NSApp.presentError(error) } }
+        }
+    }
+
     func toggleLogin() {
         do {
             if openAtLogin { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }

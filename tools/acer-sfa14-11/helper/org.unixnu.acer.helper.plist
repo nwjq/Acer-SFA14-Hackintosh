@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>Label</key><string>org.unixnu.acer.helper</string>
+  <key>AssociatedBundleIdentifiers</key><array><string>org.x1e.acer.monitor</string></array>
   <key>ProgramArguments</key><array>
-    <string>/usr/local/libexec/acer-helper/AcerHelper</string>
+    <string>/Applications/宏碁控制台.app/Contents/Library/LaunchServices/AcerHelper</string>
   </array>
   <key>MachServices</key><dict>
     <key>com.apple.biometrickitd</key><true/>

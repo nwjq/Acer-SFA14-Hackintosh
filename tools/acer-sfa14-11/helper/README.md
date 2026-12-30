@@ -1,4 +1,6 @@
-# Acer Helper 和宏碁控制台
+# 宏碁控制台 3.1 和内置后台
+
+应用程序目录中只安装「宏碁控制台.app」。控制台的「录制与偏好 → 指纹解锁设置」和菜单栏右键菜单都能打开内置指纹组件的设置窗口。
 
 Acer Helper 开机运行。桌面用户登录后，系统另行启动已授权的 AcerUnlock，继续使用这个账户自己的登录钥匙串和辅助功能权限。宏碁控制台可以单独打开和退出，「登录时打开控制台」只影响界面。
 
@@ -11,6 +13,8 @@ Acer Helper 开机运行。桌面用户登录后，系统另行启动已授权�
 
 系统端的三个 XPC 接口各有自己的权限检查。控制台接口只接受配套签名的前台用户应用，GPU 设置还要求管理员组。锁屏识别沿用原有的客户端签名、用户和会话检查。两个指纹入口使用同一份 Realtek 驱动和读头互斥锁。控制台无法发起匹配或取出密码。
 
+应用包中 `Contents/Library/LaunchServices/AcerHelper` 负责系统任务，`Contents/Library/LoginItems/AcerUnlock.app` 负责登录会话。两个启动配置随应用发布。安装时将配置复制到系统的 LaunchDaemons 和 LaunchAgents 目录。先签署内层组件，再签署外层控制台，最后把控制台签名标识写入 root 所有的启动配置。启动时未拿到有效标识会拒绝控制台连接。
+
 ## 从原有服务升级
 
 本包适用于已有宏碁指纹服务、AcerUnlock 登录项和键盘背光驱动的 SFA14-11。新装时先按 [指纹安装说明](../fingerprint/TESTING.md) 和 [锁屏助手说明](../fingerprint/screen-unlock/README.md) 完成指纹组件的初次设置。升级不会重新录入指纹或替换已获授权的 AcerUnlock。
@@ -21,14 +25,18 @@ Acer Helper 开机运行。桌面用户登录后，系统另行启动已授权�
 bash tools/acer-sfa14-11/build-monitor.sh
 ```
 
-将 `build/acer-monitor` 目录复制到宏碁，退出旧控制台，在该目录执行下列命令。
+只需把生成的 `build/acer-monitor/宏碁控制台.app` 复制到宏碁的临时目录。退出旧版控制台，从临时目录运行包内的安装脚本。直接覆盖应用不会更新启动配置和签名校验值。
 
 ```sh
-sudo bash install-helper.sh
+sudo bash "宏碁控制台.app/Contents/Resources/install-helper.sh"
 open /Applications/宏碁控制台.app
 ```
 
-安装器会保留开机曲线和键灯设置，替换旧的电源、指纹管理和锁屏匹配启动项。三项旧服务的可执行文件留在原位置，用于回退。升级后不要再单独安装或卸载旧指纹后台。若要恢复上一版，退出控制台并在包目录执行 `sudo bash install-helper.sh --rollback`。恢复旧启动项后再单独管理各组件。
+安装器核对原会话组件签名，保留开机曲线、键灯和已有指纹设置。迁移时会移走独立的 AcerUnlock 和旧系统服务目录，备份存放在 `/usr/local/libexec/acer-console.previous`。安装失败会恢复原配置。要手动回退，先退出控制台，再执行以下命令。
+
+```sh
+sudo bash "/Applications/宏碁控制台.app/Contents/Resources/install-helper.sh" --rollback
+```
 
 ## 核对
 
