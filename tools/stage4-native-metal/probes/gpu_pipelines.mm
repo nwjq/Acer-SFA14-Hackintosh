@@ -242,7 +242,27 @@ int main(int argc, char **argv) {
             return 2;
         }
         fn = [lib newFunctionWithName:@"fill"];
-        cs = [dev newComputePipelineStateWithFunction:fn error:&err];
+        auto desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = fn;
+        MTLComputePipelineReflection *reflection = nil;
+        cs = [dev
+            newComputePipelineStateWithDescriptor:desc
+                                          options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo
+                                       reflection:&reflection
+                                            error:&err];
+        unsigned types = 0;
+        for (id<MTLBinding> arg in reflection.bindings) {
+            if (arg.type != MTLBindingTypeBuffer || arg.index != 0)
+                continue;
+            for (MTLStructMember *m in ((id<MTLBufferBinding>)arg).bufferStructType.members)
+                if (m.argumentIndex < 3 && m.offset == 8 * m.argumentIndex &&
+                    m.dataType == (m.argumentIndex ? MTLDataTypeRenderPipeline : MTLDataTypeIndirectCommandBuffer))
+                    types |= 1u << m.argumentIndex;
+        }
+        if (types != 7) {
+            fprintf(stderr, "invalid render pipeline reflection mask %u\n", types);
+            return 2;
+        }
         if (!cs) {
             NSLog(@"fill %@", err);
             return 2;

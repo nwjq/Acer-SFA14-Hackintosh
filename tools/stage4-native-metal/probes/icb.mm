@@ -82,7 +82,8 @@ static bool setup() {
     return paint != nil;
 }
 static constexpr unsigned page = 256;
-static bool run(bool graphics, bool indexed, bool inheritPSO, bool inheritBuffers, bool copy, bool gpu) {
+static bool run(bool graphics, bool indexed, bool inheritPSO, bool inheritBuffers, bool copy, bool gpu,
+                bool publish = false) {
     auto d = [MTLIndirectCommandBufferDescriptor new];
     d.commandTypes = graphics ? (indexed ? MTLIndirectCommandTypeDrawIndexed : MTLIndirectCommandTypeDraw)
                               : (indexed ? MTLIndirectCommandTypeConcurrentDispatchThreads
@@ -102,7 +103,7 @@ static bool run(bool graphics, bool indexed, bool inheritPSO, bool inheritBuffer
     };
     auto list = make();
     auto dest = copy ? make() : list;
-    if (!list || !dest || list.size != 7)
+    if (!list || !dest || list.size != 7 || (publish && !list.gpuResourceID._impl))
         return false;
     auto data = [dev newBufferWithLength:6 * page options:MTLResourceStorageModeShared];
     auto bias = [dev newBufferWithLength:6 * page options:MTLResourceStorageModeShared];
@@ -353,7 +354,15 @@ int main() {
                 printf("colors %u %s\n", mask, ok ? "ok" : "FAIL");
                 fail += !ok;
             }
-        printf("Passed %u failed %u\n", 68 - fail, fail);
+        // Expose a GPU handle before recording on the CPU. The list must
+        // remain usable through both host updates and GPU copies.
+        for (unsigned mask = 0; mask < 32; mask++)
+            @autoreleasepool {
+                bool ok = run(false, mask & 1, mask & 2, mask & 4, mask & 8, mask & 16, true);
+                printf("shared compute %u %s\n", mask, ok ? "ok" : "FAIL");
+                fail += !ok;
+            }
+        printf("Passed %u failed %u\n", 100 - fail, fail);
         return fail != 0;
     }
 }

@@ -1,0 +1,136 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -2412,6 +2412,7 @@
+     NSObject *_ioSurfaceTimerLock;
+     NSMutableDictionary<NSString *, id> *_pipelineCache;
+     NSHashTable<id> *_icbPipelineHandles;
++    NSHashTable<id> *_icbComputeHandles;
+     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
+     NMV2TransientBO *_wavePvtMemBOs[8];
+     NMV2TransientBO *_fiberPvtMemBOs[8];
+@@ -9082,8 +9083,8 @@
+         case MTLDataTypePointer:
+         case MTLDataTypeTexture:
+         case MTLDataTypeSampler:
+-        case 78:  // MTLDataTypeComputePipeline
+-        case 79:  // MTLDataTypeRenderPipeline
++        case MTLDataTypeRenderPipeline:
++        case MTLDataTypeComputePipeline:
+         case 80:  // MTLDataTypeIndirectCommandBuffer
+         case 115: // MTLDataTypeVisibleFunctionTable
+         case 116: // MTLDataTypeIntersectionFunctionTable
+@@ -9600,6 +9601,7 @@
+     BOOL _isUboDivSpecialized;
+     BOOL _needsWgsSpec;
+     BOOL _setsICBBarrier;
++    NSMutableDictionary<NSNumber *, id> *_icbVariants;
+     uint32_t _globalAddrBufMask;
+     uint32_t _idivUboCount;
+     uint32_t _idivUboSlots[8];
+@@ -10440,6 +10442,7 @@
+     BOOL _ended;
+     BOOL _patchPrepass;
+     BOOL _icbGrid;
++    BOOL _icbKernelBindings;
+     MTLDispatchType _dispatchType;
+     NMV2ComputePipelineState *_pipeline;
+     MTLStageInRegionIndirectArguments _stageRegion;
+@@ -17709,8 +17712,8 @@
+         case MTLDataTypePointer: return setHandle(kNMV2ArgBufBuffer);
+         case MTLDataTypeTexture: return setHandle(kNMV2ArgBufTexture);
+         case MTLDataTypeSampler: return setHandle(kNMV2ArgBufSampler);
+-        case 78:  // MTLDataTypeComputePipeline
+-        case 79:  // MTLDataTypeRenderPipeline
++        case MTLDataTypeRenderPipeline:
++        case MTLDataTypeComputePipeline:
+         case 80:  // MTLDataTypeIndirectCommandBuffer
+         case 115: // MTLDataTypeVisibleFunctionTable
+         case 116: // MTLDataTypeIntersectionFunctionTable
+@@ -18489,8 +18492,8 @@
+     }
+ }
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index {
+-    (void)pipeline;
+-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
++    uint64_t handle = pipeline ? pipeline.gpuResourceID._impl : 0;
++    [self _writeHandle:handle expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setComputePipelineStates:(const id<MTLComputePipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range {
+     for (NSUInteger i = 0; i < range.length; ++i) {
+@@ -19213,9 +19216,18 @@
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+ - (NSUInteger)allocatedSize { return (NSUInteger)_shaderRes.size_bytes; }
+ - (uint64_t)uniqueIdentifier { return _shaderRes.token_id ? _shaderRes.token_id : _globalTraceObjectID; }
+-- (uint64_t)gpuHandle { return _shaderRes.gpu_va; }
++- (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
+ - (uint64_t)gpuAddress { return _shaderRes.gpu_va; }
+-- (MTLResourceID)gpuResourceID { return MTLResourceID{_shaderRes.gpu_va}; }
++- (MTLResourceID)gpuResourceID {
++    if (!_allowsIndirect) return MTLResourceID{_shaderRes.gpu_va};
++    auto st = nm_v2_state(_device);
++    if (!st) return MTLResourceID{0};
++    @synchronized(st) {
++        if (!st->_icbComputeHandles) st->_icbComputeHandles = [NSHashTable weakObjectsHashTable];
++        [st->_icbComputeHandles addObject:self];
++    }
++    return MTLResourceID{_globalTraceObjectID};
++}
+ - (NSUInteger)resourceIndex { return 0; }
+ - (id)reflection {
+     NMV2ComputePipelineReflection *refl = [[NMV2ComputePipelineReflection alloc] init];
+@@ -28409,7 +28421,10 @@
+             dynamicShared += _threadgroupMemLengths[i];
+         }
+     }
+-    const uint64_t totalShared = (uint64_t)_pipeline->_sharedSizeBytes + dynamicShared;
++    // Dynamic ICB lengths arrive after pipeline encoding. Reserve one
++    // full shared allocation for these kernels and validate before submit.
++    const uint64_t totalShared = _icbGrid && _pipeline->_dynTgSlotCount ? x1e_tg::limit :
++        (uint64_t)_pipeline->_sharedSizeBytes + dynamicShared;
+     if (multiDynSlotOverflow || totalShared > 32768ULL) {
+         nm_v2_diag_logf("CS-SHARED-OVERFLOW fn=%s static=%u dynamic=%llu total=%llu dynSlots=%u slotOvf=%d",
+                         (_pipeline->_function && _pipeline->_function->_name)
+@@ -29176,7 +29191,7 @@
+     // Several dynamic [[threadgroup(N)]] slots sit 4 KiB apart. Lengths that do not fit that
+     // (a non-last slot above 4 KiB, or the stride pushing the total past 32 KiB) get a variant
+     // compiled with exact offsets.
+-    if (targetPipe && targetPipe->_hasBindingReflection && targetPipe->_dynTgSlotCount > 1u) {
++    if (!_icbGrid && targetPipe && targetPipe->_hasBindingReflection && targetPipe->_dynTgSlotCount > 1u) {
+         static_assert(kNMV2MaxComputeBufferSlots == x1e_tg::slots);
+         x1e_tg::Key key{};
+         uint32_t sum = 0;
+@@ -29653,14 +29668,22 @@
+                 }
+             }
+             if (!va || csPoolBytes < (gridSlot + 1u) * NM_A740_BINDLESS_DESC_BYTES ||
+-                nm_a740_pack_buffer_descriptor(va, sizeof(_stageRegion), slotPtr(gridSlot)) != NM_EMIT_OK) {
++                nm_a740_pack_buffer_descriptor(va, _icbGrid ? x1e_icb::computeStride - x1e_icb::region :
++                                                  sizeof(_stageRegion), slotPtr(gridSlot)) != NM_EMIT_OK) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot bind stage input region");
+                 }
+                 return;
+             }
+         }
+-        if (_pipeline->_usesBufferVaTable) {
++        if (_pipeline->_usesBufferVaTable && _icbKernelBindings) {
++            const uint64_t va = _stageIndirect->_res.gpu_va + _stageIndirectOffset +
++                                x1e_icb::kernel - x1e_icb::region;
++            if (nm_a740_pack_ubo_descriptor(va, tableBytes, slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK)
++                return nm_icb::fail(_cmdBuf, @"cannot bind indirect kernel arguments");
++            nm_v2_cb_retain_fast(_cmdBuf, _stageIndirect);
++            pushRef(_stageIndirect->_res, 0u);
++        } else if (_pipeline->_usesBufferVaTable) {
+             NMV2TransientBO *vaBo = nm_v2_alloc_pooled_staging_bo(
+                 _cmdBuf->_device, &addresses, tableBytes, tableBytes, YES);
+             if (!vaBo || vaBo->_res.token_id == 0 || vaBo->_res.gpu_va == 0ULL) {
+@@ -41047,7 +41070,7 @@
+ - (BOOL)supportsIndirectTessellation { return YES; }
+ - (BOOL)supportsIndirectStageInRegion { return YES; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return NO; }
+-- (BOOL)supportsCMPIndirectCommandBuffers { return NO; }
++- (BOOL)supportsCMPIndirectCommandBuffers { return YES; }
+ - (BOOL)supports3DBCTextures { return YES; }
+ - (BOOL)supportsBinaryLibraries { return NO; }
+ - (BOOL)supportsStatefulDynamicLibraries { return NO; }
