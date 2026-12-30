@@ -1,0 +1,140 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -26101,6 +26101,119 @@
+     return out;
+ }
+
++// Large buffer copies can use shader cores in parallel. Keep the CP path
++// for small ranges and while the compute pipeline is compiling.
++static constexpr uint64_t kNMV2BulkCopyMinBytes = 256ULL << 10;
++// A dispatch covers less than two chunks, which stays below the 128 MiB buffer descriptor limit.
++static constexpr uint64_t kNMV2BulkCopyChunkBytes = 64ULL << 20;
++
++static id<MTLComputePipelineState> nm_v2_bulk_copy_pipeline(id<MTLDevice> dev) {
++    NMV2DeviceState *st = nm_v2_state(dev);
++    if (!st) return nil;
++    NSString *key = @"nm-bulk-copy";
++    NMV2_LOCK(st) {
++        id cached = st->_pipelineCache[key];
++        if (cached) return [cached isKindOfClass:[NMV2ComputePipelineState class]] ? cached : nil;
++        // The placeholder coalesces simultaneous first uses. Leave it in
++        // place on failure, so an unavailable compiler cannot stall blits.
++        st->_pipelineCache[key] = [NSNull null];
++    }
++    nm_v2_dispatch_async_compile(^{
++        @autoreleasepool {
++            NSString *source = @R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++kernel void nmBulkCopy(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],
++                       constant uint &count [[buffer(2)]], uint i [[thread_position_in_grid]]) {
++    uint at = i * 4u;
++    if (at + 4u <= count) {
++        // packed_uint4 only needs word alignment, including nonzero offsets.
++        *(device packed_uint4 *)(dst + at) = *(device const packed_uint4 *)(src + at);
++    } else {
++        // At most one invocation writes the final 1..3 words.
++        for (uint j = at; j < count; ++j) dst[j] = src[j];
++    }
++}
++)MSL";
++            NSError *error = nil;
++            id<MTLLibrary> library = [dev newLibraryWithSource:source options:nil error:&error];
++            id<MTLFunction> fn = [library newFunctionWithName:@"nmBulkCopy"];
++            id<MTLComputePipelineState> pipe = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
++            if (pipe) {
++                NMV2_LOCK(st) { st->_pipelineCache[key] = pipe; }
++            } else {
++                nm_v2_diag_logf("bulk copy pipeline failed: %s", error.localizedDescription.UTF8String ?: "unknown");
++            }
++        }
++    });
++    return nil;
++}
++
++// The parallel copy has no defined order, so the ranges must be provably disjoint.
++static BOOL nm_v2_bulk_copy_disjoint(NMV2Buffer *s, uint64_t srcOff, NMV2Buffer *d, uint64_t dstOff, uint64_t size) {
++    const uint64_t sva = s->_res.gpu_va + srcOff, dva = d->_res.gpu_va + dstOff;
++    if (!s->_res.gpu_va || !d->_res.gpu_va || ((sva | dva) & 3u) || nm_v2_u64_ranges_overlap(sva, size, dva, size)) {
++        return NO;
++    }
++    if (s->_res.cpu_ptr && d->_res.cpu_ptr &&
++        nm_v2_u64_ranges_overlap((uint64_t)(uintptr_t)s->_res.cpu_ptr + srcOff, size,
++                                 (uint64_t)(uintptr_t)d->_res.cpu_ptr + dstOff, size)) {
++        return NO;
++    }
++    NMV2PhysRange sr{}, dr{};
++    return !(nm_v2_buffer_sub_phys_range(s, srcOff, size, &sr) && nm_v2_buffer_sub_phys_range(d, dstOff, size, &dr) &&
++             nm_v2_phys_ranges_may_overlap(sr, dr));
++}
++
++// Returns how many leading bytes were encoded; the caller copies the rest with the command processor.
++// The caller has validated and recorded both ranges and retains both buffers.
++static uint64_t nm_v2_bulk_copy(NMV2CommandBuffer *cb, NMV2Buffer *s, uint64_t srcOff,
++                                NMV2Buffer *d, uint64_t dstOff, uint64_t size) {
++    static const bool sDisabled = []() {
++        const char *e = getenv("NM_V2_DISABLE_BULK_COPY");
++        return e && e[0] && e[0] != '0';
++    }();
++    if (sDisabled || size < kNMV2BulkCopyMinBytes || cb->_inRenderPass ||
++        !nm_v2_bulk_copy_disjoint(s, srcOff, d, dstOff, size)) {
++        return 0ULL;
++    }
++    id<MTLComputePipelineState> pipe = nm_v2_bulk_copy_pipeline(cb->_device);
++    // Full barriers on both sides keep the order the CP copy gives, also for buffers that alias other tokens.
++    if (!pipe || nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK) return 0ULL;
++    NMV2ComputeCommandEncoder *cs = [[NMV2ComputeCommandEncoder alloc] init];
++    cs->_cmdBuf = cb;
++    cs->_dispatchType = MTLDispatchTypeSerial;
++    cs->_csBindlessDirty = YES;
++    cs->_patchPrepass = YES; // internal dispatch: no encoder accounting and no batch split
++    [cs setComputePipelineState:pipe];
++    constexpr uint64_t threadBytes = 16u, groupThreads = 256u, groupBytes = threadBytes * groupThreads;
++    uint64_t done = 0ULL;
++    while (done < size) {
++        const uint64_t rest = size - done;
++        const uint64_t n = rest < 2u * kNMV2BulkCopyChunkBytes ? rest : kNMV2BulkCopyChunkBytes;
++        const uint32_t count = (uint32_t)(n / 4u);
++        [cs setBuffer:s offset:(NSUInteger)(srcOff + done) atIndex:0];
++        [cs setBuffer:d offset:(NSUInteger)(dstOff + done) atIndex:1];
++        // Bind exactly the copied range, not the rest of the buffer.
++        cs->_boundSizes[0] = n;
++        cs->_boundSizes[1] = n;
++        [cs setBytes:&count length:sizeof(count) atIndex:2];
++        const uint32_t dispatches = cb->_diagDispatchCount;
++        [cs dispatchThreadgroups:MTLSizeMake((NSUInteger)((n + groupBytes - 1u) / groupBytes), 1, 1)
++           threadsPerThreadgroup:MTLSizeMake((NSUInteger)groupThreads, 1, 1)];
++        if (cb->_diagDispatchCount == dispatches) break; // not encoded
++        done += n;
++    }
++    [cs endEncoding];
++    const int32_t rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
++    if (rc != NM_V2_OK) {
++        NMV2_LOCK(cb) {
++            if (!cb->_error) cb->_error = nm_make_error(rc, @"bulk copy barrier failed");
++        }
++    }
++    return done;
++}
++
+ @implementation NMV2BlitCommandEncoder
+ - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+     if (_ended) return;
+@@ -26617,11 +26730,14 @@
+     if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+     [_cmdBuf->_retainedObjects addObject:s];
+     [_cmdBuf->_retainedObjects addObject:d];
++    const uint64_t done = nm_v2_bulk_copy(_cmdBuf, s, (uint64_t)sourceOffset, d, (uint64_t)destinationOffset,
++                                          (uint64_t)size);
++    if (done == (uint64_t)size) return;
+     const int32_t crc = nm_v2_batch_blit_copy_buffer(
+         _cmdBuf->_batch, s->_res.token_id, s->_res.token_generation,
+-        s->_res.token_kind, s->_res.token_flags, (uint64_t)sourceOffset,
++        s->_res.token_kind, s->_res.token_flags, (uint64_t)sourceOffset + done,
+         d->_res.token_id, d->_res.token_generation, d->_res.token_kind,
+-        d->_res.token_flags, (uint64_t)destinationOffset, (uint64_t)size);
++        d->_res.token_flags, (uint64_t)destinationOffset + done, (uint64_t)size - done);
+     if (crc != NM_V2_OK) {
+         NMV2_LOCK(_cmdBuf) {
+             if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_buffer failed");

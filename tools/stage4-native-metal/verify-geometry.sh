@@ -20,7 +20,7 @@ probes=(geometry stage_input strides tessellation mesh counters icb copybuf gpui
         argument_buffers mutable_arguments large_arguments shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
-    probes+=(astc_textures srgb packed video420 video422 bc3d edges lod query gather avatars)
+    probes+=(bulk_copy astc_textures srgb packed video420 video422 bc3d edges lod query gather avatars)
     references+=(astc.bin hdr.bin etc.bin video420.bin edges.bin lod.bin query.bin gather.bin avatars.bin)
 fi
 for probe in "${probes[@]}"; do
@@ -189,6 +189,7 @@ if [ "$1" = check ]; then
     run_cases command_buffers argbuf-texture-array argbuf-handle-from-memory argbuf-gpuHandle
 fi
 if [ -x ./astc_textures ]; then
+    NM_GPU_TIMESTAMPS=1 run bulk_copy 4
     run astc_textures 112 "$1" astc.bin
     run astc_textures 56 "$1" hdr.bin hdr
     run astc_textures 40 "$1" etc.bin etc2
