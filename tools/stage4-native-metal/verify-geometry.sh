@@ -20,11 +20,15 @@ probes=(geometry stage_input tessellation depth_bounds barycentric interpolants 
         argument_buffers shader_results command_buffers)
 references=(geometry.bin tessellation.bin)
 if [ "$extended" = 1 ]; then
-    probes+=(astc_textures)
-    references+=(astc.bin hdr.bin)
+    probes+=(astc_textures srgb avatars)
+    references+=(astc.bin hdr.bin avatars.bin)
 fi
 for probe in "${probes[@]}"; do
-    xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal -framework IOSurface \
+    flags=(-framework Foundation -framework Metal -framework IOSurface)
+    if [ "$probe" = avatars ]; then
+        flags+=(-framework AppKit -framework SceneKit -Wno-deprecated-declarations)
+    fi
+    xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc "${flags[@]}" \
         "$here/probes/$probe.mm" -o "$probe"
 done
 cat > run <<'SCRIPT'
@@ -117,6 +121,15 @@ fi
 if [ -x ./astc_textures ]; then
     run astc_textures 112 "$1" astc.bin
     run astc_textures 56 "$1" hdr.bin hdr
+    if [ "$1" = check ]; then
+        run srgb 31 --x1e
+    else
+        run srgb 27
+    fi
+    run avatars 28 "$1" avatars.bin
+    if [ "$1" = check ]; then
+        grep '^PASS _neutral ' avatars.log
+    fi
 fi
 printf 'Passed %d cases (%s)\n' "$total" "$1"
 SCRIPT
