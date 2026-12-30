@@ -3,14 +3,48 @@
 #include "AcerKeyLightState.h"
 #include "AcerKeyLightProbe.h"
 
-// Opt-in test image only. The on-screen value represents the OS request,
-// never a measured EC level. No registers are written by this device.
+// The HID handler only publishes a request. Perform I2EC traffic on a
+// worker, serialized with the existing cooling and standby operations.
 class AcerKeyLight : public IOHIDDevice {
     OSDeclareDefaultStructors(AcerKeyLight);
     IOLock *lock = nullptr;
     acer_keys::State state;
+    thread_call_t worker = nullptr;
+    bool pending = false, stopping = false;
+    bool requested = false;
+
+    static void apply(thread_call_param_t arg, thread_call_param_t) {
+        auto *dev = static_cast<AcerKeyLight *>(arg);
+        IOLockLock(dev->lock);
+        unsigned retry = 0;
+        while (!dev->stopping) {
+            const bool on = dev->requested;
+            IOLockUnlock(dev->lock);
+            const int rc = acer_keys::applyLight(on);
+            if (rc && retry < 2) IOSleep(45);
+            IOLockLock(dev->lock);
+            if (on != dev->requested) {
+                retry = 0;
+                continue;
+            }
+            if (rc && ++retry < 3) continue;
+            if (!rc) dev->setProperty("LightApplied", on ? kOSBooleanTrue : kOSBooleanFalse);
+            dev->setProperty("LightError", static_cast<uint32_t>(rc), 32);
+            break;
+        }
+        dev->pending = false;
+        IOLockUnlock(dev->lock);
+    }
+
 public:
+    void cancelLight() {
+        IOLockLock(lock);
+        stopping = true;
+        IOLockUnlock(lock);
+        thread_call_cancel_wait(worker);
+    }
     void free() override {
+        if (worker) thread_call_free(worker);
         if (lock) IOLockFree(lock);
         IOHIDDevice::free();
     }
@@ -18,6 +52,8 @@ public:
         if (!IOHIDDevice::init()) return false;
         lock = IOLockAlloc();
         if (!lock) return false;
+        worker = thread_call_allocate(apply, this);
+        if (!worker) return false;
         setProperty("Built-In", kOSBooleanTrue);
         setProperty("HIDDefaultBehavior", kOSBooleanTrue);
         setProperty("KeyboardUniqueID", 0x048d8987ULL, 32);
@@ -70,6 +106,14 @@ public:
             setProperty("LightRequest", state.brightness, 32);
             setProperty("LightEnabled", state.enabled ? kOSBooleanTrue : kOSBooleanFalse);
             setProperty("LightTarget", state.output(), 32);
+            requested = state.lit();
+            if (!pending && !stopping) {
+                pending = true;
+                uint64_t deadline;
+                // CoreBrightness can send level and power separately.
+                clock_interval_to_deadline(12, kMillisecondScale, &deadline);
+                thread_call_enter_delayed(worker, deadline);
+            }
         }
         IOLockUnlock(lock);
         return valid ? kIOReturnSuccess : kIOReturnBadArgument;
@@ -98,6 +142,7 @@ static void startKeyLight(IOService *provider) {
 static void stopKeyLight() {
     if (!gAcerKeyLight) return;
     sysctl_unregister_oid(&sysctl__debug_acer_keys);
+    gAcerKeyLight->cancelLight();
     gAcerKeyLight->terminate();
     OSSafeReleaseNULL(gAcerKeyLight);
 }

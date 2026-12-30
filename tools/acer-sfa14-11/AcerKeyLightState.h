@@ -14,6 +14,13 @@ struct State {
 
     uint32_t output() const { return enabled ? brightness : 0; }
 
+    // The EC implements the same two states as Fn+Space. Keep the full
+    // slider request for readback, even while the display is asleep.
+    bool lit() const { return output() != 0; }
+    static uint8_t lampFlag(uint8_t previous, bool on) {
+        return static_cast<uint8_t>((previous & ~1u) | (on ? 1u : 0u));
+    }
+
     static unsigned size(uint8_t id) { return id == 1 ? 9 : id == 3 ? 6 : 0; }
 
     bool read(uint8_t id, uint8_t *bytes, size_t n) const {

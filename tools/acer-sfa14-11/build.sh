@@ -119,12 +119,10 @@ clang++ -std=c++17 tools/acer-sfa14-11/test-nvme.cpp -o "$out/test-nvme"
 cp tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp "$out/NVMeAcer.cpp"
 cp tools/stage1-kc/build-kc-x1e.sh "$out/build.sh"
 git apply --directory="$out" tools/acer-sfa14-11/board.patch
-if [[ ${ACER_KEYLIGHT_LAB:-0} == 1 ]]; then
-  cp tools/acer-sfa14-11/AcerKeyLight{,Probe,State}.h "$out/"
-  git apply --directory="$out" tools/acer-sfa14-11/keylight.patch
-  clang++ -std=c++17 tools/acer-sfa14-11/test-keylight.cpp -o "$out/test-keylight"
-  "$out/test-keylight"
-fi
+cp tools/acer-sfa14-11/AcerKeyLight{,Probe,State}.h "$out/"
+git apply --directory="$out" tools/acer-sfa14-11/keylight.patch
+clang++ -std=c++17 tools/acer-sfa14-11/test-keylight.cpp -o "$out/test-keylight"
+"$out/test-keylight"
 python3 tools/acer-sfa14-11/test-display.py "$out/AcerDisplay.cpp"
 clang -std=c11 tools/acer-sfa14-11/test-ptp.c tools/stage1-kc/native-input/hid-ptp.c -o "$out/test-ptp"
 "$out/test-ptp"

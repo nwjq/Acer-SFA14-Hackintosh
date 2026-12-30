@@ -21,5 +21,22 @@ int main() {
     first[4] = 1;
     off[1] = 2;
     assert(!s.update(first, 9) && !s.update(off, 6) && s.output() == 4398);
+    assert(s.lit());
+    s.brightness = 0;
+    assert(!s.lit());
+    s.brightness = 1;
+    assert(s.lit());
+    s.brightness = s.full;
+    off[1] = 0;
+    assert(s.update(off, 6) && !s.lit());
+    assert(s.update(on, 6) && s.lit());
+    for (unsigned i = 0; i <= 255; ++i) {
+        assert(s.lampFlag(i, false) == (i & 0xfe));
+        assert(s.lampFlag(i, true) == (i | 1));
+    }
+    uint8_t invalid[] = {4, 0, 0, 0, 0, 0};
+    assert(!s.update(invalid, 6) && !s.update(on, 0));
+    on[4] = 1;
+    assert(!s.update(on, 6) && s.powerFade == 350);
     return 0;
 }
