@@ -1,0 +1,66 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10439,6 +10439,7 @@
+     NMV2CommandBuffer *_cmdBuf;
+     BOOL _ended;
+     BOOL _patchPrepass;
++    BOOL _icbGrid;
+     MTLDispatchType _dispatchType;
+     NMV2ComputePipelineState *_pipeline;
+     MTLStageInRegionIndirectArguments _stageRegion;
+@@ -10490,6 +10491,7 @@
+ }
+ @property(copy, nullable) NSString *label;
+ - (void)_resetComputeBatchStateOnSplit;
++- (void)_replayDeclaredResourcesToCurrentBatch;
+ @end
+
+ struct NMV2SingleSampleResolveCopy {
+@@ -29067,14 +29069,16 @@
+         if (allOk) rawUboCnt = cnt;
+     }
+     const uint32_t wantGaMask = origPipe->_globalAddrBufMask | largeBufMask;
+-    const BOOL needTpgCheck = (!origPipe->_isTpgSpecialized &&
++    const BOOL needTpgCheck = (!_icbGrid && !origPipe->_isTpgSpecialized &&
+         (origPipe->_pvtmemSizePerItem != 0u || wantSmallTpgDisp || wantWgsSpecDisp));
+     NMV2ComputePipelineState *activePipe = nil;
+     if (origPipe->_hasAirCompiled && origPipe->_function &&
+         (wantGaMask != origPipe->_globalAddrBufMask || rawUboCnt > 0u || needTpgCheck)) {
+-        const uint32_t reqW = (uint32_t)threadsPerThreadgroup.width;
+-        const uint32_t reqH = (uint32_t)threadsPerThreadgroup.height;
+-        const uint32_t reqD = (uint32_t)threadsPerThreadgroup.depth;
++        // Never specialize against the placeholder dimensions of a GPU-authored list.
++        const MTLSize specGroup = _icbGrid ? MTLSizeMake(0, 0, 0) : threadsPerThreadgroup;
++        const uint32_t reqW = (uint32_t)specGroup.width;
++        const uint32_t reqH = (uint32_t)specGroup.height;
++        const uint32_t reqD = (uint32_t)specGroup.depth;
+         const BOOL useFastLut = nm_v2_fast_spec_lut_enabled();
+         BOOL hitFastLut = NO;
+         if (useFastLut) {
+@@ -29128,7 +29132,7 @@
+                 }
+             }
+             if (wantGaMask != origPipe->_globalAddrBufMask || uboSpecCount > 0u || needTpgCheck) {
+-                activePipe = [origPipe _specializedPipelineForThreadsPerThreadgroup:threadsPerThreadgroup
++                activePipe = [origPipe _specializedPipelineForThreadsPerThreadgroup:specGroup
+                                                                    largeBufferMask:largeBufMask
+                                                                       uboSpecCount:uboSpecCount
+                                                                       uboSpecSlots:(uboSpecCount ? origPipe->_idivUboSlots : nullptr)
+@@ -29832,7 +29836,7 @@
+             !indirectBuf && _hasLastDpWords && !needConstsUpload &&
+             _lastDpVec4 == dpVec4 &&
+             memcmp(_lastDpWords, dpWords, sizeof(_lastDpWords)) == 0;
+-        needDpUpload = (dpSendVec4 > 0u && !dpUnchanged);
++        needDpUpload = (dpSendVec4 > 0u && (_icbGrid || !dpUnchanged));
+     }
+
+     if (indirectBuf) {
+@@ -30032,6 +30036,7 @@
+         // in ONE single-lock FFI call (`nm_v2_batch_commit_compute_bundle`).
+         NmV2ComputeBundle bundle{};
+         bundle.flags = NM_V2_COMPUTE_BUNDLE_DISPATCH;
++        if (_icbGrid) bundle.flags |= NM_V2_COMPUTE_BUNDLE_ICB_GRID;
+         if (needCsBindless && descPool) {
+             bundle.flags |= NM_V2_COMPUTE_BUNDLE_BINDLESS;
+             bundle.bl_slot = 0u;

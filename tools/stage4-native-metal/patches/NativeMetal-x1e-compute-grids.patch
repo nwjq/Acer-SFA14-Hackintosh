@@ -1,0 +1,784 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp b/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EIndirectABI.hpp
+@@ -15,6 +15,9 @@
+ // {topology,index element size (zero for direct),gpuAddress.lo,.hi}.
+ // A prepass matches the address against explicitly bound MTLBuffers.
+ constexpr uint32_t indexedStride = 2 * packet;
++// Grid.xyz, mode (1 = groups, 2 = threads) followed by local.xyz, reserved.
++constexpr uint32_t computeStride = 2 * packet;
++static_assert(computeStride == indexedStride);
+ // Non-inherited records follow the same draw prefix with two separate
+ // stage address tables. The vertex table also carries dynamic strides.
+ // Keep opaque pipeline IDs separate from virtual addresses.
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -249,7 +249,8 @@
+             arg.kind = AirArgKind::ThreadPosInThreadgroup;
+         } else if (key == "air.threadgroup_position_in_grid") {
+             arg.kind = AirArgKind::ThreadgroupPosInGrid;
+-        } else if (key == "air.threads_per_threadgroup") {
++        } else if (key == "air.threads_per_threadgroup" || key == "air.dispatch_threads_per_threadgroup") {
++            arg.stage_io_tag = key;
+             arg.kind = AirArgKind::ThreadsPerThreadgroup;
+         } else if (key == "air.threadgroups_per_grid") {
+             arg.kind = AirArgKind::ThreadgroupsPerGrid;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1288,7 +1288,7 @@
+     // row = b4 b2 b1 = ((sg_lane >> 4) << 2) | ((sg_lane >> 1) & 3)
+     // col_pair q = b3 b0 = (((sg_lane >> 3) & 1) << 1) | (sg_lane & 1), cols c0=2*q, c1=2*q+1.
+     void sgm_coords(nir_def *&sg_lane, nir_def *&r, nir_def *&c0, nir_def *&c1) {
+-        sg_lane = nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31);
++        sg_lane = nir_iand_imm(&b_, subgroup_lane(), 31);
+         r = nir_ior(&b_, nir_ishl_imm(&b_, nir_ushr_imm(&b_, sg_lane, 4), 2),
+                          nir_iand_imm(&b_, nir_ushr_imm(&b_, sg_lane, 1), 3));
+         nir_def *q = nir_ior(&b_, nir_ishl_imm(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, sg_lane, 3), 1), 1),
+@@ -1536,6 +1536,38 @@
+             else lanes[i] = nir_imm_zero(&b_, 1, v->bit_size);
+         }
+         return nir_vec(&b_, lanes, target_comps);
++    }
++
++    // dispatch_threads_per_threadgroup is the nominal size. The final
++    // threadgroup on each axis may have fewer active lanes under dispatchThreads.
++    // The existing base-workgroup parameter holds exact thread counts, or zero
++    // for uniform grids (including ordinary indirect dispatches).
++    nir_def *active_workgroup_size() {
++        auto *local = nir_load_workgroup_size(&b_);
++        auto *grid = nir_load_base_workgroup_id(&b_, 32);
++        auto *origin = nir_imul(&b_, nir_load_workgroup_id(&b_), local);
++        auto *remaining = nir_isub(&b_, grid, origin);
++        return nir_bcsel(&b_, nir_ieq_imm(&b_, grid, 0), local, nir_umin(&b_, local, remaining));
++    }
++
++    nir_def *active_thread_index() {
++        auto *id = nir_load_local_invocation_id(&b_);
++        auto *size = active_workgroup_size();
++        auto *row = nir_iadd(&b_, nir_channel(&b_, id, 1),
++                             nir_imul(&b_, nir_channel(&b_, id, 2), nir_channel(&b_, size, 1)));
++        return nir_iadd(&b_, nir_channel(&b_, id, 0), nir_imul(&b_, row, nir_channel(&b_, size, 0)));
++    }
++
++    // IR3 normally derives lane numbers from the nominal workgroup
++    // pitch. Adreno packs partial groups before running SIMD operations.
++    nir_def *subgroup_lane() {
++        if (entry_.stage != AirStage::Compute) return nir_load_subgroup_invocation(&b_);
++        return nir_iand(&b_, active_thread_index(), nir_iadd_imm(&b_, nir_load_subgroup_size(&b_), -1));
++    }
++
++    nir_def *subgroup_index() {
++        if (entry_.stage != AirStage::Compute) return nir_load_subgroup_id(&b_);
++        return nir_ushr(&b_, active_thread_index(), nir_find_lsb(&b_, nir_load_subgroup_size(&b_)));
+     }
+
+     nir_def *cast_sysval_to_type(nir_def *v, uint32_t dst_tid) {
+@@ -2588,27 +2620,30 @@
+             case AirArgKind::ThreadgroupPosInGrid:
+                 av.ssa = cast_sysval_to_type(nir_load_workgroup_id(&b_), tid);
+                 break;
+-            case AirArgKind::ThreadsPerThreadgroup:
+-                av.ssa = cast_sysval_to_type(nir_load_workgroup_size(&b_), tid);
++            case AirArgKind::ThreadsPerThreadgroup: {
++                auto *size = arg.stage_io_tag == "air.dispatch_threads_per_threadgroup"
++                    ? nir_load_workgroup_size(&b_) : active_workgroup_size();
++                av.ssa = cast_sysval_to_type(size, tid);
+                 break;
++            }
+             case AirArgKind::ThreadgroupsPerGrid:
+                 av.ssa = cast_sysval_to_type(nir_load_num_workgroups(&b_), tid);
+                 break;
+             case AirArgKind::ThreadIndexInThreadgroup:
+-                av.ssa = cast_sysval_to_type(nir_load_local_invocation_index(&b_), tid);
++                av.ssa = cast_sysval_to_type(active_thread_index(), tid);
+                 break;
+             case AirArgKind::ThreadIndexInSimdgroup:
+                 meta_.uses_subgroups = true;
+                 av.ssa = cast_sysval_to_type(
+-                    func_uses_sgm_ ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
+-                                   : nir_load_subgroup_invocation(&b_),
++                    func_uses_sgm_ ? nir_iand_imm(&b_, subgroup_lane(), 31)
++                                   : subgroup_lane(),
+                     tid);
+                 break;
+             case AirArgKind::SimdgroupIndexInThreadgroup:
+                 meta_.uses_subgroups = true;
+                 av.ssa = cast_sysval_to_type(
+-                    func_uses_sgm_ ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
+-                                   : nir_load_subgroup_id(&b_),
++                    func_uses_sgm_ ? nir_ushr_imm(&b_, active_thread_index(), 5)
++                                   : subgroup_index(),
+                     tid);
+                 break;
+             case AirArgKind::ThreadsPerSimdgroup:
+@@ -2618,20 +2653,20 @@
+                                    : nir_load_subgroup_size(&b_),
+                     tid);
+                 break;
+-            case AirArgKind::SimdgroupsPerThreadgroup:
++            case AirArgKind::SimdgroupsPerThreadgroup: {
+                 meta_.uses_subgroups = true;
+-                if (func_uses_sgm_) {
+-                    nir_def *wgs = nir_load_workgroup_size(&b_);
+-                    nir_def *tot = nir_imul(&b_, nir_channel(&b_, wgs, 0),
+-                                            nir_imul(&b_, nir_channel(&b_, wgs, 1), nir_channel(&b_, wgs, 2)));
+-                    av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, tot, 31), 5), tid);
+-                } else {
+-                    av.ssa = cast_sysval_to_type(nir_load_num_subgroups(&b_), tid);
+-                }
++                auto *wgs = active_workgroup_size();
++                auto *tot = nir_imul(&b_, nir_channel(&b_, wgs, 0),
++                                      nir_imul(&b_, nir_channel(&b_, wgs, 1), nir_channel(&b_, wgs, 2)));
++                auto *width = func_uses_sgm_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_);
++                auto *count = nir_iadd_imm(&b_, nir_ushr(&b_, nir_iadd_imm(&b_, tot, -1),
++                                                       nir_find_lsb(&b_, width)), 1);
++                av.ssa = cast_sysval_to_type(count, tid);
+                 break;
++            }
+             case AirArgKind::ThreadIndexInQuadgroup:
+                 meta_.uses_subgroups = true;
+-                av.ssa = cast_sysval_to_type(nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3), tid);
++                av.ssa = cast_sysval_to_type(nir_iand_imm(&b_, subgroup_lane(), 3), tid);
+                 break;
+             case AirArgKind::QuadgroupIndexInThreadgroup:
+                 if (entry_.stage != AirStage::Compute) {
+@@ -2639,7 +2674,7 @@
+                                 "air.quadgroup_index_in_threadgroup is only valid in compute shaders");
+                 }
+                 meta_.uses_subgroups = true;
+-                av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 2), tid);
++                av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, active_thread_index(), 2), tid);
+                 break;
+             case AirArgKind::ThreadsPerQuadgroup:
+                 meta_.uses_subgroups = true;
+@@ -2651,7 +2686,7 @@
+                                 "air.quadgroups_per_threadgroup is only valid in compute shaders");
+                 }
+                 meta_.uses_subgroups = true;
+-                nir_def *wgs = nir_load_workgroup_size(&b_);
++                nir_def *wgs = active_workgroup_size();
+                 nir_def *n = nir_imul(&b_, nir_imul(&b_, nir_channel(&b_, wgs, 0), nir_channel(&b_, wgs, 1)),
+                                       nir_channel(&b_, wgs, 2));
+                 av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 3), 2), tid);
+@@ -5896,12 +5931,17 @@
+
+         // A possible barrier makes the encoder order all slots of this
+         // list, even when the application conditionally clears a barrier.
+-        if (name == "air.set_barrier_render_command" || name == "air.clear_barrier_render_command") {
++        if (name == "air.set_barrier_render_command" || name == "air.clear_barrier_render_command" ||
++            name == "air.set_barrier_compute_command" || name == "air.clear_barrier_compute_command") {
+             if (entry_.stage != AirStage::Compute || args.size() != 2)
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported indirect command barrier");
+-            meta_.sets_icb_barrier |= name == "air.set_barrier_render_command";
+-            return true;
+-        }
++            meta_.sets_icb_barrier |= name == "air.set_barrier_render_command" ||
++                                      name == "air.set_barrier_compute_command";
++            return true;
++        }
++        const bool groups = name == "air.concurrent_dispatch_threadgroups_compute_command";
++        const bool dispatch = groups || name == "air.concurrent_dispatch_threads_compute_command";
++        const bool compute = dispatch || name == "air.reset_compute_command";
+         const bool pipeline = name == "air.set_pipeline_state_render_command";
+         const bool vertex = name == "air.set_vertex_buffer_render_command.p1i8" ||
+                             name == "air.set_vertex_buffer_render_command.p2i8";
+@@ -5910,18 +5950,20 @@
+         const bool index16 = name == "air.draw_indexed_primitives_render_command.p1i16";
+         const bool indexed = index16 || name == "air.draw_indexed_primitives_render_command.p1i32";
+         const bool draw = name == "air.draw_primitives_render_command";
+-        const bool reset = name == "air.reset_render_command";
+-        if (indexed || draw || reset || vertex || fragment || pipeline) {
++        const bool reset = name == "air.reset_render_command" || name == "air.reset_compute_command";
++        if (indexed || draw || reset || vertex || fragment || pipeline || dispatch) {
+             using namespace x1e_icb;
+             const bool bind = vertex || fragment;
+-            if (args.size() != (indexed ? 8 : draw ? 7 : reset ? 2 : pipeline ? 3 : vertex ? 5 : 4) ||
++            if (entry_.stage != AirStage::Compute ||
++                args.size() != (indexed ? 8 : draw ? 7 : reset ? 2 : pipeline ? 3 : vertex ? 5 : 4) ||
+                 !args[0].is_ptr || args[0].ptr.kind != PtrKind::GlobalAddr)
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid render command handle");
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid indirect command handle");
+             for (size_t i = 1; i < args.size(); ++i) {
+                 if ((indexed && i == 4) || ((bind || pipeline) && i == 2)) continue;
+-                if (!args[i].ssa || args[i].ssa->num_components != 1 ||
++                const unsigned lanes = dispatch && i >= 2 ? 3 : 1;
++                if (!args[i].ssa || args[i].ssa->num_components != lanes ||
+                     args[i].ssa->bit_size != (vertex && i == 3 ? 64 : 32))
+-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid render command argument");
++                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid indirect command argument");
+             }
+             nir_def *address = nullptr;
+             if (indexed || bind || pipeline) {
+@@ -5944,6 +5986,7 @@
+             if (bind)
+                 ok = nir_iand(&b_, ok, nir_iand(&b_, tables, nir_ult_imm(&b_, args.back().ssa, 31)));
+             if (pipeline) ok = nir_iand(&b_, ok, program);
++            if (compute) ok = nir_iand(&b_, ok, nir_ieq_imm(&b_, bytes, computeStride));
+             auto *valid = nir_push_if(&b_, ok);
+             auto *compact = nir_ior(&b_, program, nir_ieq_imm(&b_, bytes, indexedStride));
+             auto *size = nir_bcsel(&b_, compact, bytes, nir_imm_int(&b_, stride));
+@@ -5957,7 +6000,14 @@
+                 st.align_mul = 4 * data->num_components;
+                 _nir_build_store_global(&b_, data, addr, st);
+             };
+-            if (pipeline) {
++            if (dispatch) {
++                auto vector = [&](nir_def *v, unsigned w) {
++                    return nir_vec4(&b_, nir_channel(&b_, v, 0), nir_channel(&b_, v, 1),
++                                    nir_channel(&b_, v, 2), nir_imm_int(&b_, w));
++                };
++                store(nir_imm_int(&b_, 0), vector(args[2].ssa, groups ? 1 : 2));
++                store(nir_imm_int(&b_, packet), vector(args[3].ssa, 0));
++            } else if (pipeline) {
+                 store(nir_imm_int(&b_, pipelineOffset), nir_unpack_64_2x32(&b_, address));
+             } else if (bind) {
+                 auto *index = args.back().ssa;
+@@ -7333,7 +7383,7 @@
+         }
+         // 3. Subgroup shuffles & broadcasts
+         auto sgm_mask_lane = [&](nir_def *idx) -> nir_def * {
+-            nir_def *hw = nir_load_subgroup_invocation(&b_);
++            nir_def *hw = subgroup_lane();
+             return nir_ior(&b_, nir_iand_imm(&b_, hw, ~31), nir_iand_imm(&b_, idx, 31));
+         };
+         if (starts_with(op, "air.simd_shuffle.") && a0() && a1()) {
+@@ -7347,7 +7397,7 @@
+             meta_.uses_subgroups = true;
+             nir_def *delta = as_u32(a1());
+             if (func_uses_sgm_) {
+-                nir_def *hw = nir_load_subgroup_invocation(&b_);
++                nir_def *hw = subgroup_lane();
+                 nir_def *tgt = sgm_mask_lane(nir_iadd(&b_, nir_iand_imm(&b_, hw, 31), delta));
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
+             } else {
+@@ -7359,7 +7409,7 @@
+             meta_.uses_subgroups = true;
+             nir_def *delta = as_u32(a1());
+             if (func_uses_sgm_) {
+-                nir_def *hw = nir_load_subgroup_invocation(&b_);
++                nir_def *hw = subgroup_lane();
+                 nir_def *tgt = sgm_mask_lane(nir_isub(&b_, nir_iand_imm(&b_, hw, 31), delta));
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
+             } else {
+@@ -7378,7 +7428,7 @@
+             a0() && a1()) {
+             meta_.uses_subgroups = true;
+             const bool is_down = starts_with(op, "air.simd_shuffle_rotate_down.");
+-            nir_def *inv = nir_load_subgroup_invocation(&b_);
++            nir_def *inv = subgroup_lane();
+             nir_def *d = as_u32(a1());
+             nir_def *target = nullptr;
+             if (func_uses_sgm_) {
+@@ -7516,7 +7566,7 @@
+             if (eval_const_u64(a1(), kl)) {
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_quad_broadcast(&b_, c, qlane); });
+             } else {
+-                nir_def *inv = nir_load_subgroup_invocation(&b_);
++                nir_def *inv = subgroup_lane();
+                 nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), qlane);
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
+             }
+@@ -7543,7 +7593,7 @@
+                     return true;
+                 }
+             }
+-            nir_def *inv = nir_load_subgroup_invocation(&b_);
++            nir_def *inv = subgroup_lane();
+             nir_def *sg_lane = nir_ixor(&b_, inv, nir_iand_imm(&b_, as_u32(a1()), 3));
+             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
+             return true;
+@@ -7551,7 +7601,7 @@
+         if ((starts_with(op, "air.quad_shuffle_down.") || starts_with(op, "air.quad_shuffle_up.")) && a0() && a1()) {
+             meta_.uses_subgroups = true;
+             const bool is_down = starts_with(op, "air.quad_shuffle_down.");
+-            nir_def *inv = nir_load_subgroup_invocation(&b_);
++            nir_def *inv = subgroup_lane();
+             nir_def *ql = nir_iand_imm(&b_, inv, 3);
+             nir_def *d = as_u32(a1());
+             nir_def *target = nir_iand_imm(&b_, is_down ? nir_iadd(&b_, ql, d) : nir_isub(&b_, ql, d), 3);
+@@ -7671,7 +7721,7 @@
+             const uint32_t nchunks = elem_bytes / chunk_bytes;
+             const uint32_t copy_bits = chunk_bytes * 8u;
+
+-            nir_def *sg_lane = nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31);
++            nir_def *sg_lane = nir_iand_imm(&b_, subgroup_lane(), 31);
+             nir_def *dst_row_s = as_u32(args[3].ssa);
+             nir_def *dst_elm_s = as_u32(args[4].ssa);
+             nir_def *dst_w = as_u32(nir_channel(&b_, args[5].ssa, 0));
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v73-x1e-icb-pipeline+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v74-x1e-partial-groups+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+--- a/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
++++ b/objc/NativeAdrenoMetalV2/X1EIndirect.hpp
+@@ -57,7 +57,7 @@
+     nm_icb::Record _r;
+     NMV2Buffer *_gpu;
+     NSUInteger _offset;
+-    bool _indexed, _bindings, _selectPipeline;
++    bool _indexed, _bindings, _selectPipeline, _compute;
+     std::shared_ptr<std::atomic_bool> _barriers;
+ }
+ - (void)_publish;
+@@ -68,6 +68,17 @@
+     if (!_gpu)
+         return;
+     auto *p = (MTLDrawPrimitivesIndirectArguments *)((uint8_t *)_gpu.contents + _offset);
++    if (_compute) {
++        const uint32_t mode = _r.type == MTLIndirectCommandTypeConcurrentDispatch          ? 1
++                              : _r.type == MTLIndirectCommandTypeConcurrentDispatchThreads ? 2
++                                                                                           : 0;
++        const uint32_t words[] = {
++            uint32_t(_r.grid.width),  uint32_t(_r.grid.height),  uint32_t(_r.grid.depth),  mode,
++            uint32_t(_r.group.width), uint32_t(_r.group.height), uint32_t(_r.group.depth), 0};
++        static_assert(sizeof(words) == x1e_icb::computeStride);
++        memcpy(p, words, sizeof(words));
++        return;
++    }
+     if (_bindings) {
+         auto *base = reinterpret_cast<uint8_t *>(p);
+         memset(base, 0, x1e_icb::bindingStride);
+@@ -167,11 +178,13 @@
+     _r.type = MTLIndirectCommandTypeConcurrentDispatch;
+     _r.grid = grid;
+     _r.group = group;
++    [self _publish];
+ }
+ - (void)concurrentDispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
+     _r.type = MTLIndirectCommandTypeConcurrentDispatchThreads;
+     _r.grid = grid;
+     _r.group = group;
++    [self _publish];
+ }
+ - (void)setDepthStencilState:(id<MTLDepthStencilState>)s {
+     _r.depth = s;
+@@ -316,10 +329,14 @@
+ using x1e_icb::primitives;
+ static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == x1e_icb::packet);
+ static_assert(MTLPrimitiveTypePoint == 0 && MTLPrimitiveTypeTriangleStrip + 1 == primitives);
++constexpr NSUInteger compute =
++    MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+ static bool indexed(NMV2IndirectList *list) {
+     return (list->_descriptor.commandTypes & MTLIndirectCommandTypeDrawIndexed) != 0;
+ }
+ static NSUInteger stride(NMV2IndirectList *list) {
++    if (list->_descriptor.commandTypes & compute)
++        return x1e_icb::computeStride;
+     if (!list->_descriptor.inheritBuffers)
+         return x1e_icb::bindingStride;
+     if (!list->_descriptor.inheritPipelineState)
+@@ -331,6 +348,8 @@
+ }
+ static bool canEncode(NMV2IndirectList *list) {
+     auto d = list->_descriptor;
++    if (d.commandTypes & compute)
++        return d.inheritPipelineState && d.inheritBuffers && list->_count <= x1e_icb::capacity;
+     constexpr NSUInteger supported = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+     return !(d.commandTypes & ~supported) && d.inheritDepthStencilState && d.inheritDepthBias &&
+            d.inheritDepthClipMode && d.inheritCullMode && d.inheritFrontFacingWinding &&
+@@ -338,6 +357,8 @@
+            list->_count <= (d.inheritBuffers ? x1e_icb::capacity : x1e_icb::bindingCapacity);
+ }
+ static bool blitOnGPU(NMV2IndirectList *list) {
++    if (list->_descriptor.commandTypes & compute)
++        return list->_gpu != nil;
+     // Keep CPU-only per-slot bindings sparse, including blit-only copies.
+     return canEncode(list) &&
+            ((list->_descriptor.inheritBuffers && list->_descriptor.inheritPipelineState) || list->_gpu);
+@@ -369,8 +390,6 @@
+ }
+ constexpr NSUInteger graphics = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed |
+                                 MTLIndirectCommandTypeDrawPatches | MTLIndirectCommandTypeDrawIndexedPatches;
+-constexpr NSUInteger compute =
+-    MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+ static NMV2IndirectList *create(id dev, MTLIndirectCommandBufferDescriptor *d, NSUInteger n,
+                                 MTLResourceOptions options) {
+     const auto types = d.commandTypes;
+@@ -406,6 +425,7 @@
+             s->_barriers = list->_barriers;
+             s->_offset = header + stride(list) * i;
+             s->_indexed = indexed(list);
++            s->_compute = (list->_descriptor.commandTypes & compute) != 0;
+             s->_selectPipeline = !list->_descriptor.inheritPipelineState;
+             s->_bindings = !list->_descriptor.inheritBuffers;
+         }
+@@ -557,12 +577,13 @@
+ namespace nm_icb {
+ // Each active host slot has one 32-byte packet. Its first word is either
+ // a compute predicate or the count of a Metal indirect draw.
+-enum class RangeMode { Host, Draw, Indexed };
++enum class RangeMode { Host, Draw, Indexed, Dispatch };
+ static id<MTLComputePipelineState> rangePipeline(id<MTLDevice> dev, RangeMode mode) {
+     auto st = nm_v2_state(dev);
+-    NSString *function = mode == RangeMode::Indexed ? @"nmIndexICB"
+-                         : mode == RangeMode::Draw  ? @"nmMaskICB"
+-                                                    : @"nmSelectICB";
++    NSString *function = mode == RangeMode::Dispatch  ? @"nmMaskGrid"
++                         : mode == RangeMode::Indexed ? @"nmIndexICB"
++                         : mode == RangeMode::Draw    ? @"nmMaskICB"
++                                                      : @"nmSelectICB";
+     NSString *key = [@"nm-icb-" stringByAppendingString:function];
+     NMV2_LOCK(st) {
+         if (id<MTLComputePipelineState> p = st->_pipelineCache[key])
+@@ -583,6 +604,13 @@
+                       uint i [[thread_position_in_grid]]) {
+     if (i >= count) return;
+     uint slot = i / 5;
++    out[i] = slot >= range[0] && slot - range[0] < range[1] ? in[i] : uint4(0);
++}
++kernel void nmMaskGrid(device const uint *range [[buffer(0)]], device uint4 *out [[buffer(1)]],
++                       constant uint &count [[buffer(2)]], device const uint4 *in [[buffer(3)]],
++                       uint i [[thread_position_in_grid]]) {
++    if (i >= count) return;
++    uint slot = i / 2;
+     out[i] = slot >= range[0] && slot - range[0] < range[1] ? in[i] : uint4(0);
+ }
+ // For each slot pick one (buffer, index size, topology) packet. Zero counts
+@@ -647,7 +675,9 @@
+                                           &mark) != NM_V2_OK ||
+                    !mark))
+         return nil;
+-    auto pso = rangePipeline(cb->_device, recorded ? RangeMode::Draw : RangeMode::Host);
++    auto pso = rangePipeline(cb->_device, !recorded ? RangeMode::Host
++                                          : render  ? RangeMode::Draw
++                                                    : RangeMode::Dispatch);
+     const NSUInteger length = recorded ? recorded.length - header : records.size() * 32;
+     auto out = nm_v2_as_buffer([cb->_device newBufferWithLength:length options:MTLResourceStorageModeShared]);
+     if (!pso || !out)
+@@ -690,6 +720,66 @@
+     int32_t rc = render ? nm_v2_batch_finish_patch(cb->_batch, mark) : nm_v2_batch_barrier(cb->_batch, 1u, 1u);
+     return rc == NM_V2_OK ? out : nil;
+ }
++// CP_EXEC_CS_INDIRECT takes local sizes from the command stream, but
++// compute_command supplies them in GPU memory, independently for each slot.
++// Record normal dispatches and retain all resource references now. Resolve
++// only their dimensions after the producer fence, before Rust emits the batch.
++static void executeGrids(NMV2ComputeCommandEncoder *parent, NMV2IndirectList *list, NSRange range,
++                         id<MTLBuffer> ranges, NSUInteger rangeOffset) {
++    if (!range.length)
++        return;
++    auto cb = parent->_cmdBuf;
++    auto p = parent->_pipeline;
++    if (!p || !p->_allowsIndirect)
++        return fail(cb, @"missing indirect compute pipeline");
++    auto packets = ranges ? selectRange(cb, {}, ranges, rangeOffset, false, list->_gpu) : list->_gpu;
++    if (!packets || !packets->_res.cpu_ptr)
++        return fail(cb, @"invalid compute packet range");
++    const NSUInteger offset = ranges ? 0 : bytes(list, range).location;
++    const uint32_t count = uint32_t(range.length);
++    if (offset > packets.length || count > (packets.length - offset) / x1e_icb::computeStride)
++        return fail(cb, @"compute packet range exceeds storage");
++    auto types = list->_descriptor.commandTypes;
++    const uint32_t allowed = ((types & MTLIndirectCommandTypeConcurrentDispatch) ? 1 : 0) |
++                             ((types & MTLIndirectCommandTypeConcurrentDispatchThreads) ? 2 : 0);
++    const uint32_t limit = uint32_t(p.maxTotalThreadsPerThreadgroup);
++    [parent memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++    // The command buffer owns the fresh batch until the callback completes,
++    // including when another encoder later seals it into a separate segment.
++    __block NmV2CommandBatch *consumer = nullptr;
++    if (![cb _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *st, uint64_t, NSError **err) {
++            const auto &r = packets->_res;
++            int32_t rc = nm_v2_resource_prepare_cpu_read(st->_dev, r.token_id, r.token_generation, r.token_kind,
++                                                         r.token_flags);
++            if (rc == NM_V2_OK) {
++                auto src = reinterpret_cast<const uint32_t *>((const uint8_t *)r.cpu_ptr + offset);
++                rc = nm_v2_batch_resolve_compute_grids(consumer, src, count, allowed, limit);
++            }
++            if (rc != NM_V2_OK && err)
++                *err = nm_make_error(rc, @"invalid GPU compute grid");
++            return rc == NM_V2_OK;
++        }])
++        return fail(cb, @"cannot schedule compute grid resolution");
++    consumer = cb->_batch;
++    [parent _resetComputeBatchStateOnSplit];
++    [parent _replayDeclaredResourcesToCurrentBatch];
++    const bool ordered =
++        list->_barriers->load(std::memory_order_relaxed) || parent->_dispatchType == MTLDispatchTypeSerial;
++    const auto unit = MTLSizeMake(1, 1, 1);
++    parent->_icbGrid = YES;
++    for (uint32_t i = 0; i < count; ++i) {
++        [parent dispatchThreadgroups:unit threadsPerThreadgroup:unit];
++        if (cb->_batch != consumer || cb->_error) {
++            fail(cb, @"split while recording a compute list");
++            break;
++        }
++        if (ordered && i + 1 < count)
++            [parent memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++    }
++    parent->_icbGrid = NO;
++    [parent memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++    [parent _resetComputeBatchStateOnSplit];
++}
+ static void execute(NMV2ComputeCommandEncoder *parent, id<MTLIndirectCommandBuffer> object, NSRange range,
+                     id<MTLBuffer> ranges = nil, NSUInteger rangeOffset = 0) {
+     auto cb = parent->_cmdBuf;
+@@ -700,6 +790,8 @@
+         fail(cb, @"invalid indirect compute range");
+         return;
+     }
++    if (list->_gpu)
++        return executeGrids(parent, list, range, ranges, rangeOffset);
+     auto desc = list->_descriptor;
+     const bool inherit = desc.inheritBuffers;
+     const auto records = snapshot(cb, list, range);
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -583,6 +583,8 @@
+ int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format,
+                                         uint32_t mip_levels, uint32_t array_layers,
+                                         NmV2LinearMipLayout *out_layout);
++int32_t nm_v2_batch_resolve_compute_grids(NmV2CommandBatch *batch, const uint32_t *words,
++                                          uint32_t count, uint32_t allowed, uint32_t limit);
+ int32_t nm_v2_batch_predicate_last_dispatch(NmV2CommandBatch *batch, uint64_t buffer, uint32_t generation,
+                                             uint16_t kind, uint16_t flags, uint64_t offset);
+ int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
+@@ -891,6 +893,7 @@
+     NM_V2_COMPUTE_BUNDLE_IMM_CONSTS = 1u << 2,
+     NM_V2_COMPUTE_BUNDLE_DP_CONSTS  = 1u << 3,
+     NM_V2_COMPUTE_BUNDLE_DISPATCH   = 1u << 4,
++    NM_V2_COMPUTE_BUNDLE_ICB_GRID   = 1u << 5,
+ };
+
+ typedef struct NmV2ComputeBundle {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5667,6 +5667,26 @@
+     })
+ }
+
++/// # Safety
++/// The submitter owns the uncommitted batch. The shared mapping must
++/// contain count complete packets, with all preceding writes retired.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_v2_batch_resolve_compute_grids(
++    batch: *mut NmV2CommandBatch, words: *const u32, count: u32, allowed: u32, limit: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || words.is_null() || !words.is_aligned() || count == 0 || limit > 1024 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let packets = unsafe { core::slice::from_raw_parts(words.cast::<[u32; 8]>(), count as usize) };
++        if p.resolve_compute_grids(packets, allowed, limit) { NM_V2_OK } else { NM_V2_ERR_INVALID_ARG }
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_predicate_last_dispatch(
+     batch: *mut NmV2CommandBatch,
+@@ -6818,6 +6838,7 @@
+ pub const NM_V2_COMPUTE_BUNDLE_IMM_CONSTS: u32 = 1 << 2;
+ pub const NM_V2_COMPUTE_BUNDLE_DP_CONSTS: u32 = 1 << 3;
+ pub const NM_V2_COMPUTE_BUNDLE_DISPATCH: u32 = 1 << 4;
++pub const NM_V2_COMPUTE_BUNDLE_ICB_GRID: u32 = 1 << 5;
+
+ #[repr(C)]
+ pub struct NmV2ComputeBundle {
+@@ -7061,6 +7082,9 @@
+                         &bound,
+                         pc,
+                     );
++                }
++                if f & NM_V2_COMPUTE_BUNDLE_ICB_GRID != 0 {
++                    p.defer_compute_grid(f & NM_V2_COMPUTE_BUNDLE_DP_CONSTS != 0)?;
+                 }
+             }
+             Ok(())
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -285,6 +285,15 @@
+         clear_and_cap(&mut self.spare_ops);
+         clear_and_cap(&mut self.spare_pass_ids);
+     }
++}
++
++// A compute ICB supplies dimensions after the producer completes. The
++// associated driver constants are private to this dispatch in the arena.
++#[derive(Debug, Clone, Copy)]
++enum DispatchGrid {
++    Direct,
++    Pending(Option<ArenaRange>),
++    Inactive,
+ }
+
+ /// One recorded encoder command. `Copy` and small: variable-length or large payloads live in the
+@@ -409,6 +418,7 @@
+         pipeline: u32,
+     },
+     DispatchCompute {
++        grid: DispatchGrid,
+         predicate: Option<(NmResourceToken, u64)>,
+         groups: [u32; 3],
+         local_size: [u32; 3],
+@@ -1985,6 +1995,75 @@
+         self.ops.push(PlannedOp::BindComputePipeline { pipeline });
+     }
+
++    /// Called inside the compute bundle transaction. Driver parameters, if
++    /// present, were appended immediately before the direct dispatch.
++    pub fn defer_compute_grid(&mut self, has_params: bool) -> Result<(), PlanError> {
++        let Some((PlannedOp::DispatchCompute { grid, .. }, prev)) = self.ops.split_last_mut() else {
++            return Err(EmitStatus::InvalidArgument.into());
++        };
++        let params = if has_params {
++            let Some(PlannedOp::SetGraphicsConstants { stage: 5, bytes, .. }) = prev.last() else {
++                return Err(EmitStatus::InvalidArgument.into());
++            };
++            Some(*bytes)
++        } else {
++            None
++        };
++        *grid = DispatchGrid::Pending(params);
++        Ok(())
++    }
++
++    /// Each list starts a new batch. Resolve only reserved dimensions, never
++    /// opcodes, resource tokens or addresses. Errors abort the entire submit.
++    pub fn resolve_compute_grids(&mut self, packets: &[[u32; 8]], allowed: u32, limit: u32) -> bool {
++        let mut packets = packets.iter();
++        for op in &mut self.ops {
++            let PlannedOp::DispatchCompute { grid, groups, local_size, last_local_size, .. } = op else {
++                continue;
++            };
++            let DispatchGrid::Pending(params) = *grid else {
++                continue;
++            };
++            let Some(&[x, y, z, mode, a, b, c, _]) = packets.next() else {
++                return false;
++            };
++            if mode == 0 || x == 0 || y == 0 || z == 0 {
++                *grid = DispatchGrid::Inactive;
++                continue;
++            }
++            if !matches!(mode, 1 | 2) || mode & allowed == 0 || a == 0 || b == 0 || c == 0
++                || a > 1024 || b > 1024 || c > 64 || a * b * c > limit
++            {
++                return false;
++            }
++            let mut threads = [0; 3];
++            *groups = [x, y, z];
++            *local_size = [a, b, c];
++            *last_local_size = [0; 3];
++            for i in 0..3 {
++                if mode == 2 {
++                    threads[i] = groups[i];
++                    groups[i] = threads[i].div_ceil(local_size[i]);
++                    last_local_size[i] = (threads[i] - 1) % local_size[i] + 1;
++                } else if groups[i].checked_mul(local_size[i]).is_none() {
++                    return false;
++                }
++            }
++            if let Some(bytes) = params {
++                let start = bytes.start as usize;
++                let dp = &mut self.arenas.bytes[start..start + bytes.len()];
++                // The fourth word in each vec4 describes the pipeline.
++                for (row, xyz) in dp.chunks_exact_mut(16).zip([*groups, threads, *local_size]) {
++                    for (dst, value) in row.chunks_exact_mut(4).zip(xyz) {
++                        dst.copy_from_slice(&value.to_le_bytes());
++                    }
++                }
++            }
++            *grid = DispatchGrid::Direct;
++        }
++        packets.next().is_none()
++    }
++
+     /// Attach one GPU visibility word to the immediately preceding dispatch.
+     /// This leaves all of its state setup unconditional, including partial groups.
+     pub fn predicate_last_dispatch(&mut self, buffer: NmResourceToken, offset: u64) -> bool {
+@@ -2049,6 +2128,7 @@
+         let bound_resources = push_range(&mut self.arenas.resource_refs, bound_resources);
+         let push_constants = push_range(&mut self.arenas.bytes, push_constants);
+         self.ops.push(PlannedOp::DispatchCompute {
++            grid: DispatchGrid::Direct,
+             predicate: None,
+             groups,
+             local_size,
+@@ -5089,6 +5169,7 @@
+                     }
+                 }
+                 PlannedOp::DispatchCompute {
++                    grid,
+                     predicate,
+                     groups,
+                     local_size,
+@@ -5097,6 +5178,11 @@
+                     bound_resources,
+                     push_constants,
+                 } => {
++                    match grid {
++                        DispatchGrid::Direct => {}
++                        DispatchGrid::Inactive => continue,
++                        DispatchGrid::Pending(_) => return Err(EmitStatus::InvalidArgument.into()),
++                    }
+                     let bound_resources = bound_resources.of(&arenas.resource_refs);
+                     let push_constants = push_constants.of(&arenas.bytes);
+                     let mut cs_need_bar = false;
+@@ -7930,5 +8016,50 @@
+ }
+
+ #[cfg(test)]
++mod compute_grid_tests {
++    use super::*;
++
++    #[test]
++    fn icb_grid_keeps_shader_dimensions_and_skips_empty_packets() {
++        let mut p = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        p.set_graphics_constants_slice(5, 3, &[0xaa; 64]).unwrap();
++        p.dispatch_compute_slice([1; 3], [1; 3], None, &[], &[]);
++        p.defer_compute_grid(true).unwrap();
++        p.dispatch_compute_slice([1; 3], [1; 3], None, &[], &[]);
++        p.defer_compute_grid(false).unwrap();
++        p.dispatch_compute_slice([7; 3], [4; 3], None, &[], &[]);
++        assert!(p.resolve_compute_grids(&[[19, 3, 1, 2, 8, 2, 1, 0], [0; 8]], 2, 32));
++        let PlannedOp::SetGraphicsConstants { bytes, .. } = p.ops[0] else { panic!() };
++        let actual: Vec<_> = bytes.of(&p.arenas.bytes).chunks_exact(4)
++            .map(|s| u32::from_le_bytes(s.try_into().unwrap())).collect();
++        let k = 0xaaaaaaaa;
++        assert_eq!(actual, [3, 2, 1, k, 19, 3, 1, k, 8, 2, 1, k, k, k, k, k]);
++        assert!(matches!(p.ops[1], PlannedOp::DispatchCompute {
++            grid: DispatchGrid::Direct, groups: [3, 2, 1], local_size: [8, 2, 1],
++            last_local_size: [3, 1, 1], ..
++        }));
++        assert!(matches!(p.ops[2], PlannedOp::DispatchCompute { grid: DispatchGrid::Inactive, .. }));
++        assert!(matches!(p.ops[3], PlannedOp::DispatchCompute { groups: [7, 7, 7], .. }));
++    }
++
++    #[test]
++    fn icb_grid_rejects_malformed_dimensions_before_emission() {
++        for packet in [
++            [2, 1, 1, 1, 0, 1, 1, 0],       // zero local width
++            [2, 1, 1, 1, 1, 1, 65, 0],      // invalid Z
++            [2, 1, 1, 1, 32, 4, 1, 0],      // exceeds pipeline occupancy
++            [u32::MAX, 1, 1, 1, 2, 1, 1, 0], // global size overflow
++            [2, 1, 1, 2, 1, 1, 1, 0],       // descriptor only allows groups
++            [2, 1, 1, 3, 1, 1, 1, 0],       // unknown mode
++        ] {
++            let mut p = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++            p.dispatch_compute_slice([1; 3], [1; 3], None, &[], &[]);
++            p.defer_compute_grid(false).unwrap();
++            assert!(!p.resolve_compute_grids(&[packet], 1, 64));
++        }
++    }
++}
++
++#[cfg(test)]
+ mod patch_prepass_tests {
+     use super::*;
