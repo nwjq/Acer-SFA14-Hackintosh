@@ -1,0 +1,71 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -14029,25 +14029,11 @@ - (void)getBytes:(void *)pixelBytes
+     if (_d32s8RootTex != nil) {
+         // Keep split views inside their own plane when re-basing a nested subrange.
+         if (!_hasD32S8MipPlanes && pixelFormat != _desc.pixelFormat) return nil;
+-        uint8_t childSwiz[4]{};
+-        nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
+-        uint8_t compSwiz[4]{};
+-        for (int c = 0; c < 4; ++c) {
+-            compSwiz[c] = nm_v2_compose_tex_swizzle(childSwiz[c], _swizzle);
+-        }
+-        // compSwiz holds NM_A740_SWIZ_* values with this view's parent already applied. The root would apply its
+-        // own swizzle again, so make the view without one and store the result. (sqlsec/Snapdragon-Hackintosh#239)
+-        id<MTLTexture> rebased = [_d32s8RootTex newTextureViewWithPixelFormat:pixelFormat
+-                                                                  textureType:textureType
+-                                                                       levels:NSMakeRange(_baseMipLevel + levelRange.location, levelRange.length)
+-                                                                       slices:NSMakeRange(_baseArrayLayer + sliceRange.location, sliceRange.length)
+-                                                                      swizzle:MTLTextureSwizzleChannelsDefault];
+-        if (rebased) {
+-            NMV2Texture *view = (NMV2Texture *)rebased;
+-            memcpy(view->_swizzle, compSwiz, sizeof(view->_swizzle));
+-            view->_desc.swizzle = view.swizzle;
+-        }
+-        return rebased;
++        return [_d32s8RootTex newTextureViewWithPixelFormat:pixelFormat
++                                                textureType:textureType
++                                                     levels:NSMakeRange(_baseMipLevel + levelRange.location, levelRange.length)
++                                                     slices:NSMakeRange(_baseArrayLayer + sliceRange.location, sliceRange.length)
++                                                    swizzle:swizzle];
+     }
+     uint64_t viewOffset = 0;
+     uint32_t overrideViewLayerSize = 0;
+@@ -14240,11 +14226,7 @@ - (void)getBytes:(void *)pixelBytes
+     view->_gpuReadOnly = _gpuReadOnly;
+     view->_isImmutableGpuRo = _isImmutableGpuRo;
+ 
+-    uint8_t childSwiz[4]{};
+-    nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
+-    for (int c = 0; c < 4; ++c) {
+-        view->_swizzle[c] = nm_v2_compose_tex_swizzle(childSwiz[c], _swizzle);
+-    }
++    nm_v2_init_swizzle_from_channels(swizzle, view->_swizzle);
+     view->_storageFormat = nm_v2_storage_format(self);
+     view->_viewRelation = nm_v2_view_relation(_layout, view->_storageFormat, viewFmt);
+     if (_layout != NM_LAYOUT_LINEAR && !nm_v2_is_depth_stencil_format(view->_storageFormat)) {
+@@ -14404,11 +14386,13 @@ - (NMV2Texture *)_imageForPass {
+                                     textureType:(MTLTextureType)textureType
+                                          levels:(NSRange)levelRange
+                                          slices:(NSRange)sliceRange {
++    // A view made without a swizzle keeps the parent's. One that names a swizzle, the default one too, takes it
++    // instead of the parent's, as on an Apple GPU. The format's own channel order is not part of either.
+     return [self newTextureViewWithPixelFormat:pixelFormat
+                                    textureType:textureType
+                                         levels:levelRange
+                                         slices:sliceRange
+-                                       swizzle:MTLTextureSwizzleChannelsDefault];
++                                       swizzle:self.swizzle];
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat {
+     const NSUInteger mips = _desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1;
+@@ -14417,7 +14401,7 @@ - (NMV2Texture *)_imageForPass {
+                                    textureType:_desc.textureType
+                                         levels:NSMakeRange(0, mips)
+                                         slices:NSMakeRange(0, slices)
+-                                       swizzle:MTLTextureSwizzleChannelsDefault];
++                                       swizzle:self.swizzle];
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                   resourceIndex:(NSUInteger)resourceIndex {

@@ -1,0 +1,1136 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -2404,6 +2404,9 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
++    // Free buffers for the contents of tiles, see nm_v2_tile_storage.
++    NSMutableArray<id<MTLBuffer>> *_tileStorage;
++    uint64_t _tileStorageUse;
+     // One block of memory behind every memoryless color target of WindowServer (see _scratchTextureForState:).
+     NMV2Lock _scratchLock;
+     NMV2Heap *_scratchHeap;
+@@ -2879,6 +2882,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     _ioSurfaceTimerLock = [[NSObject alloc] init];
+     _pipelineCache = [[NSMutableDictionary alloc] init];
+     _volatileResources = [NSHashTable weakObjectsHashTable];
++    _tileStorage = [NSMutableArray array];
+     _lastMallocReliefNs.store(0ULL, std::memory_order_relaxed);
+     _mallocReliefFirstRequestNs.store(0ULL, std::memory_order_relaxed);
+     _mallocReliefDeadlineNs.store(0ULL, std::memory_order_relaxed);
+@@ -9550,6 +9554,8 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     uint32_t _fbFetchMask;
+     uint8_t _tileSlots[8];
+     uint32_t _explicitBytes, _explicitSlot, _tileMask;
++    uint32_t _sampleBytes; // of a pixel with several samples in an implicit imageblock, bound at _explicitSlot
++    uint32_t _sampleTargets; // attachments that it needs in the low byte, those that it changes in the next
+     uint32_t _subgroupSize;
+     // Highest bindless descriptor slot (< NM_A740_BINDLESS_SLOT_COUNT) the shader can read according to its
+     // binding reflection; graphics FAST_BINDLESS slices are sized to cover it even when nothing is bound there.
+@@ -9833,6 +9839,8 @@ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+     BOOL _tileMatches;
+     MTLSize _tileRequired;
+     NSUInteger _tileMax, _tileSampleBytes;
++    x1e_stage::Layout _tileLayout;
++    MTLTileRenderPipelineDescriptor *_extendableTile;
+     MTLPixelFormat _tileFormats[8];
+     id<MTLComputePipelineState> _meshPSO, _objectPSO;
+     NMV2Function *_meshFunction, *_objectFunction;
+@@ -10705,6 +10713,8 @@ @interface NMV2TileMemory : NSObject {
+     NMV2Buffer *_storage;
+     x1e_stage::TileMemory _params;
+     uint32_t _bound;
++    uint32_t _layer;      // of the current kernel dispatch
++    uint64_t _layerBytes;
+ }
+ @end
+ @implementation NMV2TileMemory
+@@ -10814,7 +10824,14 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     NMV2TileMemory *_tileMemory;
+     NMV2RenderPipelineState *_tileState;
+     NSUInteger _tileWidth, _tileHeight, _imageblockStride;
++    uint32_t _renderLayers;
+     NMV2Buffer *_explicitStorage;
++    uint64_t _explicitLayerBytes;
++    // Copy of multisample color attachments for tile kernels, see _dispatchTileKernel:.
++    NMV2Buffer *_sampleStorage;
++    uint64_t _sampleLayerBytes;
++    uint32_t _samplesLoaded; // bits of the attachments copied since the last split, and 256
++    uint32_t _samplesStored; // bits of those that draws at the start of the open part copy back
+     // The command buffer retains useResource/useHeap objects.
+     std::vector<__unsafe_unretained id> _icbInputs;
+     NMV2Buffer *_icbTables;
+@@ -17393,7 +17410,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         fn->_rwTexSlotMaskHi = 0;
+         fn->_fbFetchMask = r.fb_fetch_mask;
+         fn->_tileMask = 0;
+-        fn->_explicitBytes = 0;
++        fn->_explicitBytes = fn->_sampleBytes = 0;
+         fn->_subgroupSize = r.subgroup_size;
+         fn->_maxReflectedBindlessSlot = 0u;
+         memset(fn->_reflectedSlotMask, 0, sizeof(fn->_reflectedSlotMask));
+@@ -17421,12 +17438,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             if (b.desc_set == 1u) {
+                 fn->_usesDescSet1 = YES;
+             }
+-            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE &&
++            if ((b.kind == NM_AIR_BIND_BUFFER_DEVICE || b.kind == NM_AIR_BIND_BUFFER_THREADGROUP) &&
+                 (b.metal_index < 31 || b.desc_slot == x1e_stage::imageblockSlot) &&
+                 strcmp(b.name, "$imageblock") == 0) {
+                 fn->_explicitBytes = b.type_size;
+                 fn->_explicitSlot = b.metal_index;
+             }
++            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index < 31 && strcmp(b.name, "$samples") == 0) {
++                fn->_sampleBytes = b.type_size;
++                fn->_explicitSlot = b.metal_index;
++                fn->_sampleTargets = b.buffer_size | (b.buffer_size >> 8);
++            }
+             if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH && b.metal_index < 8 &&
+                 b.desc_slot >= 32 && b.desc_slot < 32 + kNMV2MaxTextureSlots) {
+                 fn->_tileSlots[b.metal_index] = b.desc_slot - 32;
+@@ -19275,6 +19297,8 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
+     fn->_tileMask = src->_tileMask;
+     fn->_explicitBytes = src->_explicitBytes;
+     fn->_explicitSlot = src->_explicitSlot;
++    fn->_sampleBytes = src->_sampleBytes;
++    fn->_sampleTargets = src->_sampleTargets;
+     memcpy(fn->_tileSlots, src->_tileSlots, sizeof(fn->_tileSlots));
+     fn->_subgroupSize = src->_subgroupSize;
+     fn->_maxReflectedBindlessSlot = src->_maxReflectedBindlessSlot;
+@@ -20126,6 +20150,9 @@ - (id)fragmentDebugInstrumentationData { return nil; }
+ }
+ - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+                                               stage:(MTLRenderStages)stage {
++    if (stage == MTLRenderStageTile)
++        return _tileDraw ? [_tileDraw functionHandleWithFunction:function stage:MTLRenderStageFragment]
++                         : [_tilePSO functionHandleWithFunction:function];
+     if (![function isKindOfClass:[NMV2Function class]]) return nil;
+     if (stage == MTLRenderStageTile && _tilePSO) return [_tilePSO functionHandleWithFunction:function];
+     NMV2Function *fn = (NMV2Function *)function;
+@@ -20176,7 +20203,6 @@ - (void)dealloc {
+     _vsShaderSlab = nil;
+     _fsShaderSlab = nil;
+ }
+-// No tile, object or mesh shaders.
+ - (MTLSize)requiredThreadsPerTileThreadgroup { return _tileRequired; }
+ - (MTLSize)requiredThreadsPerObjectThreadgroup { return _objectRequired; }
+ - (MTLSize)requiredThreadsPerMeshThreadgroup { return _meshRequired; }
+@@ -20192,6 +20218,16 @@ - (MTLRenderPipelineDescriptor *)newRenderPipelineDescriptorForSpecialization {
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(MTLRenderPipelineFunctionsDescriptor *)functions
+                                                                             error:(NSError **)error {
++    if (_tilePSO || _tileDraw) {
++        MTLTileRenderPipelineDescriptor *t = [_extendableTile copy];
++        if (!functions || !t || functions.vertexAdditionalBinaryFunctions.count || functions.fragmentAdditionalBinaryFunctions.count) {
++            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"incremental linking not enabled for this stage");
++            return nil;
++        }
++        if (functions.tileAdditionalBinaryFunctions.count)
++            t.linkedFunctions = nm_v2_append_binary(t.linkedFunctions, functions.tileAdditionalBinaryFunctions);
++        return [_device newRenderPipelineStateWithTileDescriptor:t options:MTLPipelineOptionNone reflection:nil error:error];
++    }
+     MTLRenderPipelineDescriptor *d = [_extendableDescriptor copy];
+     NSArray *vs = functions.vertexAdditionalBinaryFunctions;
+     NSArray *fs = functions.fragmentAdditionalBinaryFunctions;
+@@ -26456,9 +26492,10 @@ - (void)waitUntilCompleted {
+     enc->_icbSamples = passSampleCount;
+     if (desc.threadgroupMemoryLength && desc.threadgroupMemoryLength <= _device.maxThreadgroupMemoryLength) {
+         enc->_tileMemory = [NMV2TileMemory new];
+-        enc->_tileMemory->_params.stride = (uint32_t)desc.threadgroupMemoryLength;
++        enc->_tileMemory->_params.stride = ((uint32_t)desc.threadgroupMemoryLength + 15u) & ~15u;
+     }
+-    enc->_imageblockStride = desc.imageblockSampleLength;
++    enc->_imageblockStride = (desc.imageblockSampleLength + 7) & ~NSUInteger(7);
++    enc->_renderLayers = std::max(1u, renderArrayLen);
+     enc->_tileWidth = desc.tileWidth ?: 32;
+     enc->_tileHeight = desc.tileHeight ?: 32;
+     enc->_renderWidth = derivedWidth;
+@@ -29006,6 +29043,238 @@ - (void)dealloc {
+ static_assert(x1e_stage::tileParams(true) < x1e_mip::slot(1, true));
+ static_assert((x1e_stage::tileParams(true) + 1) * NM_A740_BINDLESS_DESC_BYTES <= NM_A740_BINDLESS_TABLE_BYTES);
+ 
++static void nm_v2_trim_tile_storage(NMV2DeviceState *st, uint64_t idleNs) {
++    @synchronized (st->_tileStorage) {
++        if (!st->_tileStorage.count) return;
++        if (nm_v2_uptime_ns() - st->_tileStorageUse >= idleNs) {
++            [st->_tileStorage removeAllObjects];
++            return;
++        }
++    }
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, idleNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        nm_v2_trim_tile_storage(st, idleNs);
++    });
++}
++
++// Tile storage is large and every pass needs it anew, while its contents end with the pass. A new allocation
++// costs more CPU time than the rest of the pass, so completed command buffers leave theirs to later ones.
++static NMV2Buffer *nm_v2_tile_storage(NMV2CommandBuffer *cb, uint64_t bytes) {
++    NMV2DeviceState *st = nm_v2_state(cb->_device);
++    if (!st || !bytes) return nil;
++    constexpr uint64_t kIdleNs = 2000000000ull;
++    id<MTLBuffer> buffer = nil;
++    @synchronized (st->_tileStorage) {
++        st->_tileStorageUse = nm_v2_uptime_ns();
++        NSUInteger best = NSNotFound;
++        for (NSUInteger i = 0; i < st->_tileStorage.count; ++i) {
++            const uint64_t length = st->_tileStorage[i].length;
++            if (length >= bytes && length / 2 <= bytes && (best == NSNotFound || length < st->_tileStorage[best].length)) best = i;
++        }
++        if (best != NSNotFound) {
++            buffer = st->_tileStorage[best];
++            [st->_tileStorage removeObjectAtIndex:best];
++        }
++    }
++    if (!buffer) buffer = [cb->_device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
++    if (!buffer) return nil;
++    nm_v2_cb_retain_fast(cb, buffer);
++    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
++        @synchronized (st->_tileStorage) {
++            [st->_tileStorage addObject:buffer];
++            // Three passes in flight with three kinds of storage each.
++            if (st->_tileStorage.count > 9) [st->_tileStorage removeObjectAtIndex:0];
++            if (st->_tileStorage.count > 1) return;
++        }
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kIdleNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++            nm_v2_trim_tile_storage(st, kIdleNs);
++        });
++    }];
++    return nm_v2_as_buffer(buffer);
++}
++
++// How tile kernels keep a multisample color attachment, see x1e_stage::target, and the MSL type to access it.
++static const char *nm_v2_sample_type(MTLPixelFormat format, uint32_t &target) {
++    using x1e_stage::StoredAs;
++    StoredAs kind = StoredAs::Word;
++    uint32_t lanes = 4;
++    const char *type = "float";
++    switch (format) {
++        case MTLPixelFormatR8Unorm: kind = StoredAs::UNorm8; lanes = 1; break;
++        case MTLPixelFormatRG8Unorm: kind = StoredAs::UNorm8; lanes = 2; break;
++        case MTLPixelFormatA8Unorm:
++        case MTLPixelFormatRGBA8Unorm:
++        case MTLPixelFormatBGRA8Unorm: kind = StoredAs::UNorm8; break;
++        case MTLPixelFormatR8Unorm_sRGB:
++        case MTLPixelFormatR8Snorm:
++        case MTLPixelFormatR16Float: kind = StoredAs::Half; lanes = 1; break;
++        case MTLPixelFormatRG8Unorm_sRGB:
++        case MTLPixelFormatRG8Snorm:
++        case MTLPixelFormatRG16Float: kind = StoredAs::Half; lanes = 2; break;
++        case MTLPixelFormatB5G6R5Unorm:
++        case MTLPixelFormatRG11B10Float:
++        case MTLPixelFormatRGB9E5Float: kind = StoredAs::Half; lanes = 3; break;
++        case MTLPixelFormatA1BGR5Unorm:
++        case MTLPixelFormatABGR4Unorm:
++        case MTLPixelFormatBGR5A1Unorm:
++        case MTLPixelFormatRGBA8Unorm_sRGB:
++        case MTLPixelFormatRGBA8Snorm:
++        case MTLPixelFormatBGRA8Unorm_sRGB:
++        case MTLPixelFormatRGB10A2Unorm:
++        case MTLPixelFormatBGR10A2Unorm:
++        case MTLPixelFormatRGBA16Float: kind = StoredAs::Half; break;
++        case MTLPixelFormatR16Unorm:
++        case MTLPixelFormatR16Snorm:
++        case MTLPixelFormatR32Float: lanes = 1; break;
++        case MTLPixelFormatRG16Unorm:
++        case MTLPixelFormatRG16Snorm:
++        case MTLPixelFormatRG32Float: lanes = 2; break;
++        case MTLPixelFormatRGBA16Unorm:
++        case MTLPixelFormatRGBA16Snorm:
++        case MTLPixelFormatRGBA32Float: break;
++        case MTLPixelFormatR8Uint:
++        case MTLPixelFormatR16Uint:
++        case MTLPixelFormatR32Uint: type = "uint"; lanes = 1; break;
++        case MTLPixelFormatRG8Uint:
++        case MTLPixelFormatRG16Uint:
++        case MTLPixelFormatRG32Uint: type = "uint"; lanes = 2; break;
++        case MTLPixelFormatRGBA8Uint:
++        case MTLPixelFormatRGB10A2Uint:
++        case MTLPixelFormatRGBA16Uint:
++        case MTLPixelFormatRGBA32Uint: type = "uint"; break;
++        case MTLPixelFormatR8Sint:
++        case MTLPixelFormatR16Sint:
++        case MTLPixelFormatR32Sint: type = "int"; lanes = 1; break;
++        case MTLPixelFormatRG8Sint:
++        case MTLPixelFormatRG16Sint:
++        case MTLPixelFormatRG32Sint: type = "int"; lanes = 2; break;
++        case MTLPixelFormatRGBA8Sint:
++        case MTLPixelFormatRGBA16Sint:
++        case MTLPixelFormatRGBA32Sint: type = "int"; break;
++        default: target = 0; return nullptr;
++    }
++    target = x1e_stage::target(kind, lanes);
++    return type;
++}
++
++// Compute pipeline that sorts the samples of the color attachments into colors for tile kernels, and copies
++// the attachments in `targets`. The layout of the storage is described in X1ETileSamples.inc.
++static id nm_v2_sample_loader(id<MTLDevice> device, NMV2RenderPipelineState *pso, bool layered, uint32_t targets,
++                              NSError **error) {
++    const auto &layout = pso->_tileLayout;
++    const uint32_t words = x1e_stage::sampleWords(layout), samples = layout.samples;
++    // Word w of sample s is the variable ws_w. The code has no loops, so that all of it stays in registers.
++    std::string args, read, keep[4];
++    std::vector<uint32_t> compared;
++    auto name = [](uint32_t s, uint32_t w) { return "w" + std::to_string(s) + "_" + std::to_string(w); };
++    for (uint32_t i = 0, at = 0; i < 8; ++i) {
++        uint32_t target = 0;
++        const char *type = nm_v2_sample_type(pso->_tileFormats[i], target);
++        if (!type) continue;
++        // Reading all samples is most of the cost. Attachments that the kernel does not use cannot tell
++        // colors apart for it, unless it uses none and only asks for the colors.
++        if (targets && !(targets >> i & 1)) {
++            at += x1e_stage::storedWords(target);
++            continue;
++        }
++        const std::string n = std::to_string(i);
++        const auto kind = x1e_stage::storedAs(target);
++        for (uint32_t w = 0; w < x1e_stage::storedWords(target); ++w) compared.push_back(at + w);
++        args += std::string("texture2d_ms") + (layered ? "_array<" : "<") + type + "> t" + n + " [[texture(" + n + ")]],";
++        for (uint32_t s = 0; s < samples; ++s) {
++            const std::string v = "v" + n + "_" + std::to_string(s);
++            read += std::string(type) + "4 " + v + "=t" + n + ".read(at.xy," + (layered ? "at.z," : "") + std::to_string(s) + ");";
++            for (uint32_t w = 0; w < x1e_stage::storedWords(target); ++w) {
++                read += "uint " + name(s, at + w) + "=" +
++                        (kind == x1e_stage::StoredAs::UNorm8 ? "pack_float_to_unorm4x8(" + v + ")"
++                         : kind == x1e_stage::StoredAs::Half ? "as_type<uint>(half2(" + v + (w ? ".zw" : ".xy") + "))"
++                                                             : "as_type<uint>(" + v + "[" + std::to_string(w) + "])") + ";";
++                if (targets >> i & 1) keep[s] += "o[" + std::to_string(at + w) + "]=" + name(s, at + w) + ";";
++            }
++        }
++        at += x1e_stage::storedWords(target);
++    }
++    std::string sort = "uint colors=0", store;
++    for (uint32_t s = 0; s < samples; ++s) sort += "|" + std::to_string(1u << (5 * s)) + "u";
++    sort += ";";
++    for (uint32_t s = 0; s < samples; ++s) {
++        for (uint32_t t = 0; t < s; ++t) {
++            sort += "if(true";
++            for (uint32_t w : compared) sort += "&(" + name(s, w) + "==" + name(t, w) + ")";
++            sort += ")colors|=" + std::to_string(1u << (4 * s + t) | 1u << (4 * t + s)) + "u;";
++        }
++        const std::string to = s ? "rest+" + std::to_string((s - 1) * words) : "p+1";
++        store += (s ? "if(!(colors&" + std::to_string(((1u << s) - 1) << (4 * s)) + "u))" : "") + "{device uint *o=" + to + ";" + keep[s] + "}";
++    }
++    const std::string source =
++        "#include <metal_stdlib>\nusing namespace metal;\nkernel void nm_samples_load(" + args +
++        "device uint *out [[buffer(0)]],constant uint4 &size [[buffer(1)]],uint3 at [[thread_position_in_grid]]){"
++        "if(any(at.xy>=size.xy))return;const uint i=at.y*size.x+at.x;device uint *p=out+at.z*size.z+i*" +
++        std::to_string(1 + words) + ";device uint *rest=out+at.z*size.z+size.x*size.y*" + std::to_string(1 + words) + "+i*" +
++        std::to_string((samples - 1) * words) + ";" + read + sort + "p[0]=colors;" + store + "}";
++    id<MTLLibrary> lib = [device newLibraryWithSource:@(source.c_str()) options:nil error:error];
++    id<MTLFunction> fn = [lib newFunctionWithName:@"nm_samples_load"];
++    return fn ? [device newComputePipelineStateWithFunction:fn error:error] : nil;
++}
++
++// Render pipeline that draws them back. Instance k draws color k of every pixel that has so many colors.
++static id nm_v2_sample_writer(id<MTLDevice> device, NMV2RenderPipelineState *pso, bool layered, uint32_t targets,
++                              NSError **error) {
++    const auto &layout = pso->_tileLayout;
++    const uint32_t words = x1e_stage::sampleWords(layout);
++    std::string members, write;
++    for (uint32_t i = 0, at = 0; i < 8; ++i) {
++        uint32_t target = 0;
++        const char *type = nm_v2_sample_type(pso->_tileFormats[i], target);
++        if (!type) continue;
++        if (!(targets >> i & 1)) {
++            at += x1e_stage::storedWords(target);
++            continue;
++        }
++        const std::string n = std::to_string(i);
++        members += std::string(type) + "4 c" + n + " [[color(" + n + ")]];";
++        write += "o.c" + n + "=";
++        const uint32_t count = x1e_stage::storedWords(target);
++        auto word = [&](uint32_t w) { return "p[" + std::to_string(at + w) + "]"; };
++        if (x1e_stage::storedAs(target) == x1e_stage::StoredAs::UNorm8) {
++            write += "unpack_unorm4x8_to_float(" + word(0) + ");";
++        } else if (x1e_stage::storedAs(target) == x1e_stage::StoredAs::Half) {
++            write += "float4(half4(as_type<half2>(" + word(0) + ")," +
++                     (count > 1 ? "as_type<half2>(" + word(1) + ")" : std::string("half2(0,1)")) + "));";
++        } else {
++            write += std::string(type) + "4(";
++            for (uint32_t w = 0; w < 4; ++w)
++                write += (w ? "," : "") + (w < count ? std::string("as_type<") + type + ">(" + word(w) + ")" : w == 3 ? "1" : "0");
++            write += ");";
++        }
++        at += count;
++    }
++    const std::string source =
++        "#include <metal_stdlib>\nusing namespace metal;\nconstant uint S=" + std::to_string(layout.samples) + ",W=" +
++        std::to_string(words) + ";struct V{float4 p [[position]];uint k [[flat]];" +
++        (layered ? "uint l [[render_target_array_index]];" : "") +
++        "};struct Out{" + members + "uint mask [[sample_mask]];};"
++        "vertex V nm_samples_cover(uint i [[vertex_id]],uint k [[instance_id]]" + (layered ? ",constant uint &l [[buffer(0)]]" : "") +
++        "){V o;o.p=float4(i==1?3:-1,i==2?3:-1,0,1);o.k=k;" + (layered ? "o.l=l;" : "") + "return o;}"
++        "fragment Out nm_samples_store(V v [[stage_in]],device const uint *in [[buffer(0)]],"
++        "constant uint2 &size [[buffer(1)]],device const uint *rest [[buffer(2)]]){uint2 at=uint2(v.p.xy);"
++        "const uint i=(at.y-size.y)*size.x+at.x,colors=in[i*(1+W)];uint left=v.k,mask=0,s=0;"
++        "for(uint t=0;t<S;++t){const uint m=colors>>(4*t)&15;if(m&((1<<t)-1))continue;if(left==0){mask=m;s=t;break;}--left;}"
++        "if(!mask)discard_fragment();"
++        "device const uint *p=s?rest+(i*(S-1)+s-1)*W:in+i*(1+W)+1;Out o;o.mask=mask;" + write + "return o;}";
++    id<MTLLibrary> lib = [device newLibraryWithSource:@(source.c_str()) options:nil error:error];
++    if (!lib) return nil;
++    MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
++    rd.vertexFunction = [lib newFunctionWithName:@"nm_samples_cover"];
++    rd.fragmentFunction = [lib newFunctionWithName:@"nm_samples_store"];
++    rd.rasterSampleCount = layout.samples;
++    if (layered) rd.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
++    for (unsigned i = 0; i < 8; ++i) {
++        rd.colorAttachments[i].pixelFormat = pso->_tileFormats[i];
++        if (!(targets >> i & 1)) rd.colorAttachments[i].writeMask = MTLColorWriteMaskNone;
++    }
++    return [device newRenderPipelineStateWithDescriptor:rd error:error];
++}
++
+ // The allocation is shared across tile kernels and fragments, but each
+ // dispatch or draw snapshots its own binding offsets in the command buffer.
+ template<class Slot, class Ref>
+@@ -29015,12 +29284,15 @@ static bool nm_v2_bind_tile_memory(NMV2CommandBuffer *cb, NMV2TileMemory *memory
+     if (!memory || !memory->_storage || !mask || (memory->_bound & mask) != mask ||
+         (params + 1) * NM_A740_BINDLESS_DESC_BYTES > size) return false;
+     auto *bo = memory->_storage;
++    const uint64_t skip = fs ? 0 : memory->_layer * memory->_layerBytes; // fragments add their layer themselves
+     __unsafe_unretained NMV2TransientBO *slice = nil;
+     uint64_t offset = 0;
+     constexpr size_t bytes = sizeof(x1e_stage::TileMemory);
+-    if (!nm_v2_cb_data_arena_slice_fast(cb, &memory->_params, bytes, bytes, &slice, &offset) || !slice ||
+-        nm_a740_pack_buffer_descriptor(bo->_res.gpu_va, bo->_length, slot(data)) != NM_EMIT_OK ||
+-        nm_a740_pack_buffer_descriptor(slice->_res.gpu_va + offset, bytes, slot(params)) != NM_EMIT_OK)
++    const bool sliced = nm_v2_cb_data_arena_slice_fast(cb, &memory->_params, bytes, bytes, &slice, &offset);
++    memory->_params.load = 1;
++    if (!sliced || !slice ||
++        nm_a740_pack_buffer_descriptor(bo->_res.gpu_va + skip, bo->_length - skip, slot(data)) != NM_EMIT_OK ||
++        nm_a740_pack_ubo_descriptor(slice->_res.gpu_va + offset, bytes, slot(params)) != NM_EMIT_OK)
+         return false;
+     ref(bo->_res, 1);
+     ref(slice->_res, 0);
+@@ -29509,6 +29781,8 @@ - (BOOL)_flushComputePipeline {
+             dynamicShared += _threadgroupMemLengths[i];
+         }
+     }
++    if (_tileDispatch && _tileMemory && _pipeline->_function && _pipeline->_function->_tileMask)
++        dynamicShared += _tileMemory->_params.stride;
+     // Dynamic ICB lengths arrive after pipeline encoding. Reserve one
+     // full shared allocation for these kernels and validate before submit.
+     const uint64_t totalShared = _icbGrid && _pipeline->_dynTgSlotCount ? x1e_tg::limit :
+@@ -30083,37 +30357,30 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         }
+         return;
+     }
+-    // Standalone compute kernels have no enclosing render pass. Each
+-    // dispatch owns its imageblock data, with a separate slice per group.
+-    std::optional<NMV2InternalBufferSlot> imageblock;
++    // Standalone compute kernels have no enclosing render pass. Their imageblock is shared memory of
++    // the group, which the compiler treats as another threadgroup argument.
+     auto *imageFn = _pipeline->_function;
+-    if (imageFn && !_tileDispatch && (imageFn->_explicitBytes || imageFn->_fbFetchMask)) {
+-        uint64_t total = imageFn->_explicitBytes;
+-        bool valid = total && !imageFn->_fbFetchMask && !indirectBuf && !_stageIndirect &&
+-                     !_pipeline->_stageLayout && _imageblockWidth <= UINT32_MAX && _imageblockHeight <= UINT32_MAX;
+-        for (uint64_t n : {_imageblockWidth, _imageblockHeight, threadgroupsPerGrid.width,
+-                           threadgroupsPerGrid.height, threadgroupsPerGrid.depth}) {
+-            if (!n || total > UINT32_MAX / n) {
+-                valid = false;
+-                break;
+-            }
+-            total *= n;
+-        }
+-        if (!valid) {
+-            NMV2_LOCK(_cmdBuf) {
+-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"invalid compute imageblock grid");
+-            }
+-            return;
+-        }
+-        id<MTLBuffer> data = [_cmdBuf->_device newBufferWithLength:total options:MTLResourceStorageModePrivate];
+-        if (!data) {
++    const bool imageblock = imageFn && !_tileDispatch && (imageFn->_explicitBytes || imageFn->_fbFetchMask);
++    struct Length {
++        __unsafe_unretained NMV2ComputeCommandEncoder *cs = nil;
++        uint32_t slot = 0;
++        uint64_t saved = 0;
++        ~Length() { if (cs) [cs setThreadgroupMemoryLength:saved atIndex:slot]; }
++    } blockLength;
++    if (imageblock) {
++        const uint64_t bytes = imageFn->_explicitBytes, limit = 32768;
++        if (!bytes || imageFn->_fbFetchMask || indirectBuf || _stageIndirect || _pipeline->_stageLayout ||
++            !_imageblockWidth || !_imageblockHeight || _imageblockWidth > limit || _imageblockHeight > limit ||
++            _imageblockWidth * _imageblockHeight * bytes > limit) {
+             NMV2_LOCK(_cmdBuf) {
+-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot allocate compute imageblock");
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"invalid compute imageblock size");
+             }
+             return;
+         }
+-        imageblock.emplace(self, imageFn->_explicitSlot);
+-        [self setBuffer:data offset:0 atIndex:imageFn->_explicitSlot];
++        blockLength.cs = self;
++        blockLength.slot = imageFn->_explicitSlot;
++        blockLength.saved = _threadgroupMemLengths[blockLength.slot];
++        [self setThreadgroupMemoryLength:_imageblockWidth * _imageblockHeight * bytes atIndex:blockLength.slot];
+     }
+     if (_pipeline->_setsICBBarrier) {
+         for (NMV2IndirectList *list in _writableICBs)
+@@ -30837,8 +31104,9 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 }
+             }
+             if (!va || csPoolBytes < (gridSlot + 1u) * NM_A740_BINDLESS_DESC_BYTES ||
++                (_tileDispatch ? nm_a740_pack_ubo_descriptor(va, sizeof(_stageRegion), slotPtr(gridSlot)) :
+                 nm_a740_pack_buffer_descriptor(va, _icbGrid ? x1e_icb::computeStride - x1e_icb::region :
+-                                                  sizeof(_stageRegion), slotPtr(gridSlot)) != NM_EMIT_OK) {
++                                                  sizeof(_stageRegion), slotPtr(gridSlot))) != NM_EMIT_OK) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot bind stage input region");
+                 }
+@@ -31841,7 +32109,7 @@ - (BOOL)_ensureImageblock:(uint32_t)bytes {
+     if (!bytes) return YES;
+     if (![self _allowTiles]) return NO;
+     if (!_tileWidth || !_tileHeight || _tileWidth > 32 || _tileHeight > 32 ||
+-        !_renderWidth || !_renderHeight || _icbSamples > 1 || bytes > _imageblockStride) {
++        !_renderWidth || !_renderHeight || bytes > _imageblockStride) {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid explicit imageblock configuration"];
+         return NO;
+     }
+@@ -31849,17 +32117,18 @@ - (BOOL)_ensureImageblock:(uint32_t)bytes {
+     uint64_t cols = 1 + (_renderWidth - 1) / _tileWidth;
+     uint64_t rows = 1 + (_renderHeight - 1) / _tileHeight;
+     uint64_t pixels = cols * _tileWidth * rows * _tileHeight;
+-    if (!pixels || _imageblockStride > UINT32_MAX / pixels) {
++    // With several samples, a word per pixel sorts them into colors. See X1ETileSamples.inc.
++    const uint64_t samples = std::max(1u, _icbSamples), each = samples * _imageblockStride + (samples > 1 ? 4 : 0);
++    _explicitLayerBytes = (pixels * each + 255) & ~255ull;
++    if (!pixels || (samples > 1 && _explicitLayerBytes > INT32_MAX) || _explicitLayerBytes > UINT32_MAX / _renderLayers) {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"explicit imageblock exceeds address range"];
+         return NO;
+     }
+-    _explicitStorage = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:pixels * _imageblockStride
+-                                                                    options:MTLResourceStorageModePrivate]);
++    _explicitStorage = nm_v2_tile_storage(_cmdBuf, _explicitLayerBytes * _renderLayers);
+     if (!_explicitStorage) {
+         [self _recordError:NM_V2_ERR_BACKEND message:@"cannot allocate explicit imageblock storage"];
+         return NO;
+     }
+-    nm_v2_cb_retain_fast(_cmdBuf, _explicitStorage);
+     return YES;
+ }
+ 
+@@ -32995,10 +33264,13 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+             if (bindlessSlot == 1u && (reflSlotMask[sampleSlot / 64] & (1ULL << (sampleSlot % 64)))) {
+                 __unsafe_unretained NMV2TransientBO *data = nil;
+                 uint64_t offset = 0;
++                if (_pipeline->_fragmentFunction && ![self _ensureImageblock:_pipeline->_fragmentFunction->_explicitBytes])
++                    return NO;
+                 // The first word retains the existing packed MSAA sample ABI.
+                 uint32_t tw = (uint32_t)_tileWidth ?: 32, th = (uint32_t)_tileHeight ?: 32;
+-                uint32_t params[] = {_samplePositions, tw, th, (_renderWidth + tw - 1) / tw,
+-                                     (uint32_t)_imageblockStride};
++                const uint32_t columns = (_renderWidth + tw - 1) / tw;
++                uint32_t params[] = {_samplePositions, tw, th, columns, (uint32_t)_imageblockStride,
++                                     (uint32_t)_explicitLayerBytes, columns * ((_renderHeight + th - 1) / th)};
+                 if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, params, sizeof(params),
+                                                     64, &data, &offset) || !data ||
+                     nm_a740_pack_buffer_descriptor(data->_res.gpu_va + offset, sizeof(params),
+@@ -33012,6 +33284,10 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+                 if (reflSlotMask[image / 64] & (1ULL << (image % 64))) {
+                     auto *fn = _pipeline->_fragmentFunction;
+                     if (!fn || !fn->_explicitBytes || ![self _ensureImageblock:fn->_explicitBytes]) return NO;
++                    if (_explicitStorage->_length > 256ull << 20) {
++                        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"explicit imageblocks of fragments exceed 256 MiB"];
++                        return NO;
++                    }
+                     if (nm_a740_pack_buffer_descriptor(_explicitStorage->_res.gpu_va, _explicitStorage->_length,
+                                                        slotPtr(image)) != NM_EMIT_OK) {
+                         [self _recordError:NM_V2_ERR_BACKEND message:@"cannot bind fragment imageblock"];
+@@ -35313,72 +35589,107 @@ - (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])s
+                    withRange:(NSRange)r {
+     [[self _tileEncoder] setSamplerStates:s lodMinClamps:a lodMaxClamps:b withRange:r];
+ }
++- (void)setTileVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)i {
++    [[self _tileEncoder] setVisibleFunctionTable:table atBufferIndex:i];
++}
++- (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable[__nonnull])tables withBufferRange:(NSRange)r {
++    for (NSUInteger j = 0; j < r.length; ++j)
++        [self setTileVisibleFunctionTable:tables ? tables[j] : nil atBufferIndex:r.location + j];
++}
+ - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+     if (_ended || ![self _flushPendingIndexedDraws]) return;
+     if (!length && !_tileMemory) return;
+     if (![self _allowTiles]) return;
+     if (!_tileMemory || index >= 31 || offset > _tileMemory->_params.stride ||
+         length > _tileMemory->_params.stride - offset || !_tileWidth || !_tileHeight ||
+-        !_renderWidth || !_renderHeight || _icbSamples > 1) {
++        !_renderWidth || !_renderHeight) {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid tile memory binding"];
+         return;
+     }
+     if (length && !_tileMemory->_storage) {
+         uint64_t count = uint64_t(1 + (_renderWidth - 1) / _tileWidth) * (1 + (_renderHeight - 1) / _tileHeight);
++        _tileMemory->_layerBytes = count * _tileMemory->_params.stride;
++        count *= _renderLayers;
+         if (!count || _tileMemory->_params.stride > UINT32_MAX / count) {
+             [self _recordError:NM_V2_ERR_INVALID_ARG message:@"tile memory exceeds address range"];
+             return;
+         }
+-        _tileMemory->_storage = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:count * _tileMemory->_params.stride
+-                                                                            options:MTLResourceStorageModePrivate]);
++        _tileMemory->_storage = nm_v2_tile_storage(_cmdBuf, count * _tileMemory->_params.stride);
+         if (!_tileMemory->_storage) {
+             [self _recordError:NM_V2_ERR_BACKEND message:@"cannot allocate tile memory"];
+             return;
+         }
+-        nm_v2_cb_retain_fast(_cmdBuf, _tileMemory->_storage);
+     }
+     _tileMemory->_params.offsets[index] = (uint32_t)offset;
++    _tileMemory->_params.lengths[index] = (uint32_t)length;
+     if (length) _tileMemory->_bound |= 1u << index;
+     else _tileMemory->_bound &= ~(1u << index);
+     _fsBindlessDirty = YES;
+ }
+-// A fragment tile function covers every pixel independently of the
+-// application's draw state. Share the batch but isolate all slot tables.
+-- (void)_dispatchTileFragment:(NMV2RenderPipelineState *)draw {
+-    if (_visibilityMode != MTLVisibilityResultModeDisabled) {
+-        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"active query across a fragment tile"];
+-        return;
+-    }
++// Draws that cover every pixel independently of the application's draw state. They share the batch and
++// have their own slot tables. `ordered` waits for what was drawn before and makes the result visible.
++- (NMV2RenderCommandEncoder *)_beginTileDraws:(BOOL)ordered {
+     auto *batch = _cmdBuf->_batch;
+-    int32_t rc = nm_v2_batch_barrier(batch, 1, 1);
++    int32_t rc = ordered ? nm_v2_batch_barrier(batch, 1, 1) : NM_V2_OK;
++    // Tile work does not count for a visibility query.
++    if (rc == NM_V2_OK && _visibilityMode != MTLVisibilityResultModeDisabled)
++        rc = nm_v2_batch_set_visibility_result(batch, NM_VISIBILITY_RESULT_DISABLED, 0);
+     if (rc != NM_V2_OK) {
+         [self _recordError:rc message:@"cannot order fragment tile inputs"];
+-        return;
++        return nil;
+     }
+-    auto *cs = [self _tileEncoder];
+-    if (![self _ensureImageblock:draw->_fragmentFunction->_explicitBytes]) return;
+     auto *tile = [NMV2RenderCommandEncoder new];
+-    tile->_tileMemory = _tileMemory;
+-    tile->_explicitStorage = _explicitStorage;
+-    tile->_imageblockStride = _imageblockStride;
+     tile->_cmdBuf = _cmdBuf;
+     tile->_renderWidth = tile->_screenWidth = _renderWidth;
+     tile->_renderHeight = tile->_screenHeight = _renderHeight;
+     tile->_tileWidth = _tileWidth;
+     tile->_tileHeight = _tileHeight;
+     tile->_icbSamples = _icbSamples;
++    tile->_samplePositions = _samplePositions;
++    tile->_renderLayers = _renderLayers;
+     tile->_convertedVideo = _convertedVideo;
+     tile->_ownsSlots = YES;
+-    auto *slots = tile->_slots = new NMV2RenderSlotTable{};
++    tile->_slots = new NMV2RenderSlotTable{};
+     tile->_viewportScissorDirty = YES;
+     [tile _resetSubEncoderState];
+     for (unsigned i = 0; i < 8; ++i) tile->_colorAttachments[i] = _colorAttachments[i];
++    return tile;
++}
++- (void)_endTileDraws:(NMV2RenderCommandEncoder *)tile ordered:(BOOL)ordered {
++    tile->_ended = YES; // the owning encoder ends the pass
++    auto *batch = _cmdBuf->_batch;
++    int32_t rc = ordered ? nm_v2_batch_barrier(batch, 1, 1) : NM_V2_OK;
++    if (rc == NM_V2_OK && _visibilityMode != MTLVisibilityResultModeDisabled)
++        rc = nm_v2_batch_set_visibility_result(batch, _visibilityMode == MTLVisibilityResultModeBoolean
++            ? NM_VISIBILITY_RESULT_BOOLEAN : NM_VISIBILITY_RESULT_COUNTING, _visibilityOffset);
++    if (rc != NM_V2_OK) [self _recordError:rc message:@"cannot order fragment tile outputs"];
++    _hasDrawnInPass = YES;
++    _pipelineStateDirty = _viewportScissorDirty = _depthStencilDirty = YES;
++    _blendColorDirty = _depthBiasDirty = _vertexBuffersDirty = YES;
++    _vsBindlessDirty = _fsBindlessDirty = YES;
++    _hasEmittedVsBindless = _hasEmittedFsBindless = NO;
++    _lastVsBindlessPso = _lastFsBindlessPso = nil;
++    _vsDirtyBufMask |= _vsBufMask;
++    _fsDirtyBufMask |= _fsBufMask;
++}
++- (void)_dispatchTileFragment:(NMV2RenderPipelineState *)draw {
++    auto *cs = [self _tileEncoder];
++    if (![self _ensureImageblock:draw->_fragmentFunction->_explicitBytes]) return;
++    auto *tile = [self _beginTileDraws:YES];
++    if (!tile) return;
++    tile->_tileMemory = _tileMemory;
++    tile->_explicitStorage = _explicitStorage;
++    tile->_explicitLayerBytes = _explicitLayerBytes;
++    tile->_imageblockStride = _imageblockStride;
++    auto *slots = tile->_slots;
+     for (unsigned i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+         slots->fragmentBuffers[i] = cs->_boundBuffers[i];
+         slots->fragmentTransientBuffers[i] = cs->_boundTransientBuffers[i];
+         slots->fragmentOffsets[i] = cs->_boundOffsets[i];
+         slots->fragmentSizes[i] = cs->_boundSizes[i];
++        slots->fragmentVFTs[i] = cs->_boundVFTs[i];
+     }
++    tile->_fsVftMask = cs->_csVftMask;
+     for (unsigned i = 0; i < kNMV2MaxTextureSlots; ++i) slots->fragmentTextures[i] = cs->_boundTextures[i];
+     for (unsigned i = 0; i < kNMV2MaxSamplerSlots; ++i) slots->fragmentSamplers[i] = cs->_boundSamplers[i];
+     tile->_fsDirtyBufMask = tile->_fsBufMask = cs->_csBufMask;
+@@ -35386,25 +35697,149 @@ - (void)_dispatchTileFragment:(NMV2RenderPipelineState *)draw {
+     tile->_fsTexMaskHi = cs->_csTexMaskHi;
+     tile->_fsSampMask = cs->_csSampMask;
+     [tile setRenderPipelineState:draw];
+-    [tile drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+-    tile->_ended = YES; // the owning encoder ends the pass
+-    rc = nm_v2_batch_barrier(batch, 1, 1);
+-    if (rc != NM_V2_OK) [self _recordError:rc message:@"cannot order fragment tile outputs"];
+-    _hasDrawnInPass = YES;
+-    _pipelineStateDirty = _viewportScissorDirty = _depthStencilDirty = YES;
+-    _blendColorDirty = _depthBiasDirty = _vertexBuffersDirty = YES;
+-    _vsBindlessDirty = _fsBindlessDirty = YES;
+-    _hasEmittedVsBindless = _hasEmittedFsBindless = NO;
+-    _lastVsBindlessPso = _lastFsBindlessPso = nil;
+-    _vsDirtyBufMask |= _vsBufMask;
+-    _fsDirtyBufMask |= _fsBufMask;
++    [tile drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:_renderLayers];
++    [self _endTileDraws:tile ordered:YES];
++}
++// The attachment as a kernel sees it, which works on one layer at a time.
++- (NMV2Texture *)_tileImage:(NMV2Texture *)t layer:(uint32_t)layer {
++    if (t.textureType == MTLTextureType2D) return t;
++    if (t.textureType != MTLTextureType2DArray && t.textureType != MTLTextureTypeCube &&
++        t.textureType != MTLTextureTypeCubeArray)
++        return nil;
++    id<MTLTexture> view = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D
++                                                    levels:NSMakeRange(0, 1) slices:NSMakeRange(layer, 1)];
++    if (![view isKindOfClass:[NMV2Texture class]]) return nil;
++    nm_v2_cb_retain_fast(_cmdBuf, view);
++    return (NMV2Texture *)view;
++}
++- (NMV2ComputeCommandEncoder *)_tileHelper:(id<MTLComputePipelineState>)pipe {
++    auto *cs = [NMV2ComputeCommandEncoder new];
++    cs->_cmdBuf = _cmdBuf;
++    cs->_dispatchType = MTLDispatchTypeSerial;
++    cs->_patchPrepass = YES;
++    [cs _resetComputeBatchStateOnSplit];
++    [cs setComputePipelineState:pipe];
++    return cs;
++}
++// Bind one layer of internal storage. Its size decides how the kernel is compiled.
++static void nm_v2_bind_layer(NMV2ComputeCommandEncoder *cs, NMV2Buffer *storage, uint64_t layerBytes, uint32_t layer,
++                             uint32_t slot) {
++    [cs setBuffer:storage offset:layer * layerBytes atIndex:slot];
++    cs->_boundSizes[slot] = layerBytes;
++}
++// Tile kernels read what was drawn before and later draws see their result, so the render pass is split
++// around them. Kernels in a row share a split. Compute cannot write multisample images. For these, the
++// attachments are copied to a buffer first, and draws at the start of the next part copy them back.
++- (void)_dispatchTileKernel:(NMV2RenderPipelineState *)pso threads:(MTLSize)threads {
++    auto *kernel = pso->_tilePSO;
++    auto *fn = kernel->_function;
++    auto *batch = _cmdBuf->_batch;
++    const uint32_t samples = std::max(1u, _icbSamples), mask = fn->_fbFetchMask;
++    if (std::max(1u, pso->_tileLayout.samples) != samples) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"sample count of tile pipeline does not match the render pass"];
++        return;
++    }
++    for (unsigned i = 0; i < 8; ++i) {
++        if (!fn->_sampleBytes && !(mask & (1u << i))) continue;
++        NMV2Texture *t = _colorAttachments[i];
++        if ((t ? t.pixelFormat : MTLPixelFormatInvalid) != pso->_tileFormats[i]) {
++            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"color formats of tile pipeline do not match the render pass"];
++            return;
++        }
++    }
++    size_t mark = 0;
++    NMV2DeviceState *st = nm_v2_state(_cmdBuf->_device);
++    if (!st || nm_v2_batch_patch_mark(batch, 0, 0, &mark) != NM_V2_OK || !mark) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"tile dispatch outside render pass"];
++        return;
++    }
++    if (![self _ensureImageblock:fn->_explicitBytes]) return;
++    if (!nm_v2_batch_tile_follows_split(batch)) _samplesLoaded = 0;
++    const uint32_t needed = 256 | (fn->_sampleTargets & 255), changed = fn->_sampleTargets >> 8 & 255;
++    uint32_t again = 0;
++    if (fn->_sampleBytes && (needed & ~_samplesLoaded)) {
++        // What earlier kernels changed is not in the attachments before the draws.
++        again = _samplesLoaded && _samplesStored;
++        if (![self _loadSamples:pso targets:needed & 255]) return;
++        _samplesLoaded = needed;
++    }
++    NMV2ComputeCommandEncoder *helper = nil;
++    const uint64_t pixels = samples > 1 && fn->_explicitBytes
++        ? (uint64_t)_explicitLayerBytes / (samples * _imageblockStride + 4) : 0;
++    // Pixels at the padding of a layer do not matter, but the color words follow the real ones.
++    const uint64_t cols = 1 + (_renderWidth - 1) / _tileWidth, rows = 1 + (_renderHeight - 1) / _tileHeight;
++    const uint32_t info[] = {(uint32_t)(cols * rows * _tileWidth * _tileHeight), (uint32_t)_imageblockStride / 4, samples, fn->_explicitBytes / 4};
++    auto explicitColors = [&](NSString *name) {
++        id<MTLComputePipelineState> pipe = [self _explicitSamplesPipeline:name];
++        if (!pipe) return false;
++        helper = [self _tileHelper:pipe];
++        [helper setBytes:info length:sizeof(info) atIndex:1];
++        for (uint32_t layer = 0; layer < _renderLayers; ++layer) {
++            nm_v2_bind_layer(helper, _explicitStorage, _explicitLayerBytes, layer, 0);
++            [helper dispatchThreadgroups:MTLSizeMake((info[0] + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++        }
++        return true;
++    };
++    if (pixels && (!explicitColors(@"nm_explicit_sort") || nm_v2_batch_barrier(batch, 1, 1) != NM_V2_OK)) return;
++    auto *cs = [self _tileEncoder];
++    cs->_tileMemory = _tileMemory;
++    [cs _resetComputeBatchStateOnSplit];
++    [cs setComputePipelineState:kernel];
++    {
++        // Explicit imageblocks survive across tile kernels in this encoder.
++        // Reserve complete padded tiles; use a common stride for all layouts.
++        std::optional<NMV2InternalBufferSlot> savedStorage;
++        if (fn->_explicitBytes || fn->_sampleBytes) savedStorage.emplace(cs, fn->_explicitSlot);
++        __strong NMV2Texture *saved[8] = {};
++        for (unsigned i = 0; i < 8; ++i)
++            if (mask & (1u << i)) saved[i] = cs->_boundTextures[fn->_tileSlots[i]];
++        bool bound = true;
++        uint32_t tileLoaded = 0;
++        for (uint32_t layer = 0; bound && layer < _renderLayers; ++layer) {
++            if (fn->_explicitBytes) nm_v2_bind_layer(cs, _explicitStorage, _explicitLayerBytes, layer, fn->_explicitSlot);
++            if (fn->_sampleBytes) nm_v2_bind_layer(cs, _sampleStorage, _sampleLayerBytes, layer, fn->_explicitSlot);
++            if (_tileMemory) {
++                // Each layer has memory of its own, so all of them start in the same state.
++                _tileMemory->_layer = layer;
++                if (layer) _tileMemory->_params.load = tileLoaded;
++                else tileLoaded = _tileMemory->_params.load;
++            }
++            for (unsigned i = 0; i < 8; ++i) {
++                if (!(mask & (1u << i))) continue;
++                NMV2Texture *image = [self _tileImage:_colorAttachments[i] layer:layer];
++                bound &= image != nil;
++                [cs setTexture:image atIndex:fn->_tileSlots[i]];
++            }
++            if (!bound) break;
++            cs->_csBindlessDirty = YES;
++            [cs setStageInRegion:MTLRegionMake3D(_tileWidth, _tileHeight, _imageblockStride, _renderWidth, _renderHeight, layer)];
++            [cs dispatchThreadgroups:MTLSizeMake(cols, rows, 1) threadsPerThreadgroup:threads];
++        }
++        for (unsigned i = 0; i < 8; ++i)
++            if (mask & (1u << i)) [cs setTexture:saved[i] atIndex:fn->_tileSlots[i]];
++        if (!bound) {
++            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"incompatible tile attachment"];
++            return;
++        }
++    }
++    if (pixels && (nm_v2_batch_barrier(batch, 1, 1) != NM_V2_OK || !explicitColors(@"nm_explicit_spread"))) return;
++    uint32_t split = 0;
++    const uint32_t planes = (_depthAttachment ? 1u : 0u) | (_stencilAttachment ? 2u : 0u);
++    int32_t rc = nm_v2_batch_finish_tile(st->_dev, batch, mark, planes, changed, again, &split);
++    if (rc != NM_V2_OK) {
++        [self _recordError:rc message:rc == NM_V2_ERR_UNSUPPORTED
++            ? @"tile kernel in a pass whose depth or stencil attachment cannot be stored"
++            : @"cannot split render pass around tile kernel"];
++        return;
++    }
++    if (split) _samplesStored = 0;
++    if (changed & ~_samplesStored) [self _storeSamples:pso targets:changed & ~_samplesStored];
+ }
+ - (void)dispatchThreadsPerTile:(MTLSize)threads {
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch || ![self _allowTiles]) return;
+     NMV2RenderPipelineState *pso = _tileState;
+-    if (!pso || !_renderWidth || !_renderHeight || _icbSamples > 1 ||
+-        !_tileWidth || !_tileHeight || _tileWidth > 32 || _tileHeight > 32) {
+-        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"expected single-sample tile pipeline and render pass"];
++    if (!pso || !_renderWidth || !_renderHeight || !_tileWidth || !_tileHeight || _tileWidth > 32 || _tileHeight > 32) {
++        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"expected a tile pipeline and a render pass with tiles"];
+         return;
+     }
+     MTLSize req = pso->_tileRequired;
+@@ -35415,56 +35850,140 @@ - (void)dispatchThreadsPerTile:(MTLSize)threads {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid tile threadgroup size"];
+         return;
+     }
+-    auto *cs = [self _tileEncoder];
+     // A fast indexed draw can still be waiting in the encoder here.
+     if (![self _flushPendingIndexedDraws]) return;
+-    if (pso->_tileDraw) {
+-        [self _dispatchTileFragment:pso->_tileDraw];
+-        return;
++    if (pso->_tileDraw) [self _dispatchTileFragment:pso->_tileDraw];
++    else [self _dispatchTileKernel:pso threads:threads];
++}
++
++// Internal pipelines for the storage described in X1ETileSamples.inc.
++static id nm_v2_tile_helper(NMV2DeviceState *st, NSString *key, id (^make)(NSError **)) {
++    NMV2_LOCK(st) {
++        if (id cached = st->_pipelineCache[key]) return cached;
+     }
+-    auto *kernel = pso->_tilePSO;
+-    unsigned mask = kernel->_function->_fbFetchMask;
+-    __strong NMV2Texture *saved[8] = {};
+-    for (unsigned i = 0; i < 8; ++i) {
+-        if (!(mask & (1u << i))) continue;
+-        NMV2Texture *t = _colorAttachments[i];
+-        if (!t || t.textureType != MTLTextureType2D || t.pixelFormat != pso->_tileFormats[i] ||
+-            t.storageMode == MTLStorageModeMemoryless) {
+-            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"incompatible tile attachment"];
+-            return;
+-        }
++    // Not part of the application's archive.
++    auto *archive = nm_archive::current;
++    nm_archive::current = nullptr;
++    NSError *error = nil;
++    id made = make(&error);
++    nm_archive::current = archive;
++    if (made) {
++        NMV2_LOCK(st) { st->_pipelineCache[key] = made; }
++    } else {
++        nm_v2_diag_logf("%s failed: %s", key.UTF8String, error.localizedDescription.UTF8String ?: "unknown");
+     }
+-    size_t mark = 0;
+-    if (nm_v2_batch_patch_mark(_cmdBuf->_batch, 0, 0, &mark) != NM_V2_OK || !mark) {
+-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"tile dispatch outside render pass"];
+-        return;
++    return made;
++}
++- (id<MTLComputePipelineState>)_explicitSamplesPipeline:(NSString *)name {
++    id<MTLDevice> device = _cmdBuf->_device;
++    id pipe = nm_v2_tile_helper(nm_v2_state(device), name, ^id(NSError **error) {
++        id<MTLLibrary> lib = [device newLibraryWithSource:@R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++struct Info { uint pixels, words, samples, used; }; // the end of a pixel can be unused
++kernel void nm_explicit_sort(device uint *data [[buffer(0)]], constant Info &p [[buffer(1)]],
++                             uint i [[thread_position_in_grid]]) {
++    if (i >= p.pixels) return;
++    const uint each = p.samples * p.words;
++    device const uint *v = data + i * each;
++    uint colors = 0;
++    for (uint s = 0; s < p.samples; ++s) {
++        for (uint t = 0; t < p.samples; ++t) {
++            bool same = true;
++            for (uint w = 0; same && s != t && w < p.used; ++w) same = v[s * p.words + w] == v[t * p.words + w];
++            colors |= uint(same) << (4 * s + t);
++        }
++    }
++    data[p.pixels * each + i] = colors;
++}
++kernel void nm_explicit_spread(device uint *data [[buffer(0)]], constant Info &p [[buffer(1)]],
++                               uint i [[thread_position_in_grid]]) {
++    if (i >= p.pixels) return;
++    const uint each = p.samples * p.words;
++    device uint *v = data + i * each;
++    const uint colors = data[p.pixels * each + i];
++    for (uint s = 1; s < p.samples; ++s) {
++        const uint from = ctz((colors >> (4 * s)) & 15);
++        for (uint w = 0; from != s && w < p.words; ++w) v[s * p.words + w] = v[from * p.words + w];
++    }
++}
++)MSL" options:nil error:error];
++        id<MTLFunction> fn = [lib newFunctionWithName:name];
++        return fn ? [device newComputePipelineStateWithFunction:fn error:error] : nil;
++    });
++    if (!pipe) [self _recordError:NM_V2_ERR_BACKEND message:@"cannot create explicit sample pipeline"];
++    return pipe;
++}
++static NSString *nm_v2_sample_key(const NMV2RenderPipelineState *pso, const char *name, bool layered, uint32_t targets) {
++    NSMutableString *key = [NSMutableString stringWithFormat:@"%s-%u-%d-%x", name, pso->_tileLayout.samples, layered, targets];
++    for (auto f : pso->_tileFormats) [key appendFormat:@"-%lu", (unsigned long)f];
++    return key;
++}
++- (BOOL)_loadSamples:(NMV2RenderPipelineState *)pso targets:(uint32_t)targets {
++    const auto &layout = pso->_tileLayout;
++    const uint32_t each = x1e_stage::samplePixelBytes(layout);
++    if (!_sampleStorage) {
++        const uint64_t bytes = (uint64_t(_renderWidth) * _renderHeight * each + 255) & ~255ull;
++        if (bytes > UINT32_MAX) {
++            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"multisample attachments are too large for tile kernels"];
++            return NO;
++        }
++        _sampleLayerBytes = bytes;
++        _sampleStorage = nm_v2_tile_storage(_cmdBuf, bytes * _renderLayers);
++        if (!_sampleStorage) {
++            [self _recordError:NM_V2_ERR_BACKEND message:@"cannot allocate storage for multisample tile kernels"];
++            return NO;
++        }
+     }
+-    cs->_tileMemory = _tileMemory;
+-    [cs _resetComputeBatchStateOnSplit];
+-    [cs setComputePipelineState:kernel];
+-    // Explicit imageblocks survive across tile kernels in this encoder.
+-    // Reserve complete padded tiles; use a common stride for all layouts.
+-    std::optional<NMV2InternalBufferSlot> savedStorage;
+-    uint32_t bytes = kernel->_function->_explicitBytes;
+-    if (bytes) {
+-        if (![self _ensureImageblock:bytes]) return;
+-        auto slot = kernel->_function->_explicitSlot;
+-        savedStorage.emplace(cs, slot);
+-        [cs setBuffer:_explicitStorage offset:0 atIndex:slot];
+-    }
+-    [cs setStageInRegion:MTLRegionMake3D(_tileWidth, _tileHeight, _imageblockStride, _renderWidth, _renderHeight, 1)];
+-    for (unsigned i = 0; i < 8; ++i) {
+-        if (!(mask & (1u << i))) continue;
+-        saved[i] = cs->_boundTextures[kernel->_function->_tileSlots[i]];
+-        [cs setTexture:_colorAttachments[i] atIndex:kernel->_function->_tileSlots[i]];
++    bool layered = false;
++    for (NMV2Texture *t : _colorAttachments) layered |= t && t.textureType == MTLTextureType2DMultisampleArray;
++    id<MTLDevice> device = _cmdBuf->_device;
++    id<MTLComputePipelineState> pipe = nm_v2_tile_helper(nm_v2_state(device), nm_v2_sample_key(pso, "tile-load", layered, targets),
++        ^id(NSError **error) { return nm_v2_sample_loader(device, pso, layered, targets, error); });
++    if (!pipe) {
++        [self _recordError:NM_V2_ERR_BACKEND message:@"cannot create multisample tile pipeline"];
++        return NO;
+     }
+-    [cs dispatchThreadgroups:MTLSizeMake(1 + (_renderWidth - 1) / _tileWidth,
+-                                         1 + (_renderHeight - 1) / _tileHeight, 1)
+-        threadsPerThreadgroup:threads];
++    auto *cs = [self _tileHelper:pipe];
+     for (unsigned i = 0; i < 8; ++i)
+-        if (mask & (1u << i)) [cs setTexture:saved[i] atIndex:kernel->_function->_tileSlots[i]];
+-    int32_t rc = nm_v2_batch_finish_tile(_cmdBuf->_batch, mark);
+-    if (rc != NM_V2_OK) [self _recordError:rc message:@"cannot split render pass around tile kernel"];
++        if (_colorAttachments[i]) [cs setTexture:_colorAttachments[i] atIndex:i];
++    const uint32_t size[] = {_renderWidth, _renderHeight, (uint32_t)(_sampleLayerBytes / 4), 0};
++    [cs setBuffer:_sampleStorage offset:0 atIndex:0];
++    [cs setBytes:size length:sizeof(size) atIndex:1];
++    [cs dispatchThreadgroups:MTLSizeMake((_renderWidth + 7) / 8, (_renderHeight + 7) / 8, _renderLayers)
++        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++    return nm_v2_batch_barrier(_cmdBuf->_batch, 1, 1) == NM_V2_OK;
++}
++- (void)_storeSamples:(NMV2RenderPipelineState *)pso targets:(uint32_t)targets {
++    id<MTLDevice> device = _cmdBuf->_device;
++    const bool layered = _renderLayers > 1;
++    id<MTLRenderPipelineState> pipe = nm_v2_tile_helper(nm_v2_state(device), nm_v2_sample_key(pso, "tile-store", layered, targets),
++        ^id(NSError **error) { return nm_v2_sample_writer(device, pso, layered, targets, error); });
++    auto *tile = pipe ? [self _beginTileDraws:NO] : nil;
++    if (!tile) {
++        [self _recordError:NM_V2_ERR_BACKEND message:@"cannot create multisample tile pipeline"];
++        return;
++    }
++    [tile setRenderPipelineState:pipe];
++    // A buffer binding of a fragment function covers 256 MiB, so large images take several draws.
++    const uint32_t samples = pso->_tileLayout.samples;
++    const uint64_t each = 4 * x1e_stage::sampleWords(pso->_tileLayout);
++    const uint64_t row = _renderWidth * (4 + each), restRow = _renderWidth * (samples - 1) * each;
++    const uint32_t rows = (uint32_t)std::max<uint64_t>(1, (128ull << 20) / std::max(row, restRow));
++    for (uint32_t layer = 0; layer < _renderLayers; ++layer)
++        for (uint32_t y = 0; y < _renderHeight; y += rows) {
++            const uint32_t size[] = {_renderWidth, y};
++            const uint64_t base = layer * _sampleLayerBytes;
++            [tile setScissorRect:MTLScissorRect{0, y, _renderWidth, std::min(rows, _renderHeight - y)}];
++            if (layered) [tile setVertexBytes:&layer length:sizeof(layer) atIndex:0];
++            [tile setFragmentBuffer:_sampleStorage offset:base + y * row atIndex:0];
++            [tile setFragmentBytes:size length:sizeof(size) atIndex:1];
++            [tile setFragmentBuffer:_sampleStorage offset:base + _renderHeight * row + y * restRow atIndex:2];
++            [tile drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:samples];
++            nm_v2_batch_own_tile_draws(_cmdBuf->_batch, 1);
++        }
++    _samplesStored |= targets;
++    [self _endTileDraws:tile ordered:NO];
+ }
+ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+ - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
+@@ -35594,6 +36113,13 @@ - (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBuf
+                       threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:mesh];
+     }];
+ }
++- (void)setTileVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e setTileVisibleFunctionTable:table atBufferIndex:index]; }];
++}
++- (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])tables withBufferRange:(NSRange)range {
++    for (NSUInteger i = 0; tables && i < range.length; ++i)
++        [self setTileVisibleFunctionTable:tables[i] atBufferIndex:range.location + i];
++}
+ - (void)dispatchThreadsPerTile:(MTLSize)threads {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e dispatchThreadsPerTile:threads]; }];
+ }
+@@ -36611,6 +37137,12 @@ - (NSUInteger)maxComputeSamplers { return kNMV2MaxSamplerSlots; }
+ - (NSUInteger)maxVertexInlineDataSize { return 4096; }
+ - (NSUInteger)maxFragmentInlineDataSize { return 4096; }
+ - (NSUInteger)maxComputeInlineDataSize { return 4096; }
++// The tile stage runs as compute and has its limits, the same as on an Apple M1.
++- (NSUInteger)maxTileBuffers { return [self maxComputeBuffers]; }
++- (NSUInteger)maxTileTextures { return [self maxComputeTextures]; }
++- (NSUInteger)maxTileSamplers { return [self maxComputeSamplers]; }
++- (NSUInteger)maxTileInlineDataSize { return [self maxComputeInlineDataSize]; }
++- (NSUInteger)minTilePixels { return 256; }
+ - (NSUInteger)maxVertexAttributes { return kNMV2MaxVertexAttrs; }
+ - (NSUInteger)maxInterpolants { return 32; }
+ - (NSUInteger)maxInterpolatedComponents { return 128; }
+@@ -36669,8 +37201,10 @@ - (BOOL)supportsASTCTextureCompression { return YES; }
+ - (BOOL)supportsASTCHDRTextureCompression { return [self supportsASTCTextureCompression]; }
+ - (BOOL)isASTCPixelFormatsSupported { return YES; }
+ - (BOOL)supportsMeshShaders { return YES; }
+-- (BOOL)supportsTileShaders { return NO; }
+-- (BOOL)supportsImageBlocks { return NO; }
++- (BOOL)supportsTileShaders { return YES; }
++- (BOOL)supportsImageBlocks { return YES; }
++- (BOOL)supportsImageBlockSampleCoverageControl { return YES; }
++- (BOOL)supportsNonSquareTileShaders { return YES; }
+ // Framebuffer fetch ([[color(0..7)]] -> bindless slots 192..199 + pass_has_self_feedback SYSMEM
+ // demotion + FLUSH_PER_OVERLAP_AND_OVERWRITE + CCU/UCHE coherency barrier) is wired in NativeAdrenoMetalV2.
+ // macOS 27.3 QuartzCore and RenderBox rely on both supportsProgrammableBlending and isFramebufferReadSupported
+@@ -42039,7 +42573,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     NMV2Function *fn = (NMV2Function *)desc.tileFunction;
+     if (![fn isKindOfClass:[NMV2Function class]] ||
+         (fn.functionType != MTLFunctionTypeKernel && fn.functionType != MTLFunctionTypeFragment) ||
+-        desc.rasterSampleCount != 1 || desc.supportAddingBinaryFunctions) {
++        (desc.rasterSampleCount != 1 && desc.rasterSampleCount != 2 && desc.rasterSampleCount != 4)) {
+         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported tile pipeline configuration");
+         return nil;
+     }
+@@ -42047,8 +42581,9 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     pso->_device = (id<MTLDevice>)self;
+     if (fn.functionType == MTLFunctionTypeFragment) {
+         NSString *vs = @"#include <metal_stdlib>\nusing namespace metal;\n"
+-                        "vertex float4 tile_cover(uint i [[vertex_id]]) {"
+-                        "return float4(i==1?3:-1,i==2?3:-1,0,1);}";
++                        "struct V { float4 p [[position]]; uint layer [[render_target_array_index]]; };\n"
++                        "vertex V tile_cover(uint i [[vertex_id]], uint layer [[instance_id]]) {"
++                        "return {float4(i==1?3:-1,i==2?3:-1,0,1),layer};}";
+         id<MTLFunction> cover = [self _nmV2GeneratedVertex:vs name:@"tile_cover" error:error];
+         if (!cover) return nil;
+         MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+@@ -42056,6 +42591,8 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         rd.fragmentFunction = fn;
+         rd.fragmentLinkedFunctions = desc.linkedFunctions;
+         rd.fragmentPreloadedLibraries = desc.preloadedLibraries;
++        rd.rasterSampleCount = desc.rasterSampleCount;
++        rd.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+         for (unsigned i = 0; i < 8; ++i)
+             rd.colorAttachments[i].pixelFormat = desc.colorAttachments[i].pixelFormat;
+         NMV2ArchiveStage stage(rd);
+@@ -42066,8 +42603,20 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     } else {
+         // A kernel may also be used as an ordinary compute function. Keep
+         // the two translations and their dynamic memory ABIs distinct.
+-        x1e_stage::Layout layout{};
++        x1e_stage::Layout &layout = pso->_tileLayout;
++        layout = {};
+         layout.tile = 1;
++        const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.rasterSampleCount);
++        if (samples > 1) {
++            layout.samples = samples;
++            for (unsigned i = 0; i < 8; ++i) {
++                const MTLPixelFormat format = desc.colorAttachments[i].pixelFormat;
++                if (format == MTLPixelFormatInvalid || nm_v2_sample_type(format, layout.targets[i])) continue;
++                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                    [NSString stringWithFormat:@"multisample tile kernel with pixel format %lu", (unsigned long)format]);
++                return nil;
++            }
++        }
+         x1e_stage::Scope scope(&layout);
+         auto *kernel = (NMV2ComputePipelineState *)[self _newComputePipelineStateWithFunction:fn
+             linkedFunctions:desc.linkedFunctions preloadedLibraries:desc.preloadedLibraries
+@@ -42079,6 +42628,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         pso->_tilePSO = kernel;
+         pso->_tileMax = kernel.maxTotalThreadsPerThreadgroup;
+     }
++    if (desc.supportAddingBinaryFunctions) pso->_extendableTile = [desc copy];
+     pso->_tileMatches = desc.threadgroupSizeMatchesTileSize;
+     if (desc.maxTotalThreadsPerThreadgroup)
+         pso->_tileMax = MIN(pso->_tileMax, desc.maxTotalThreadsPerThreadgroup);
+@@ -42429,6 +42979,17 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescripto
+         }
+     }
+     vsAhead.join();
++    // Imageblock data and tile memory of a layered pass are addressed by the layer as well.
++    if (descriptor.inputPrimitiveTopology != MTLPrimitiveTopologyClassUnspecified && fsFn->_hasAirCompiled &&
++        (fsFn->_explicitBytes || fsFn->_tileMask)) {
++        patchLayout.layered = 1;
++        x1e_stage::Scope layerScope(&patchLayout);
++        NMV2Function *layeredFs = nm_v2_clone_function_for_compile(fsFn);
++        if (!nm_v2_compile_air_function_ex(st, layeredFs, nil, descriptor.fragmentLinkedFunctions, NO, YES, nullptr, error,
++                                           (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount), fsPreloaded))
++            return nil;
++        fsFn = layeredFs;
++    }
+     // The two extra outputs are only needed by pipelines using
+     // [[barycentric_coord]]. Keep the application's shared function intact.
+     if (fsFn->_hasAirCompiled) {
