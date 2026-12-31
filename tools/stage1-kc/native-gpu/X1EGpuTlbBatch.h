@@ -60,8 +60,10 @@ struct TlbBatchQueue {
     struct Entry {
         uint64_t     iova = 0ULL;
         uint64_t     bytes = 0ULL;
-        TDescriptor *md = nullptr;
+        TDescriptor *md = nullptr;       // pins the pages
         bool         readOnly = false;
+        TDescriptor *hold = nullptr;     // imports: keep the memory itself, see releasePinned()
+        void        *surface = nullptr;
     };
 
     Entry    entries[kMaxEntries]{};
@@ -102,7 +104,7 @@ struct TlbBatchQueue {
         return (totalBytes + addBytes) >= kMaxBytes;
     }
 
-    bool push(uint64_t iova, uint64_t bytes, TDescriptor *md, bool readOnly)
+    bool push(uint64_t iova, uint64_t bytes, TDescriptor *md, bool readOnly, TDescriptor *hold = nullptr, void *surface = nullptr)
     {
         if (count >= kMaxEntries || !bytes)
             return false;
@@ -110,6 +112,8 @@ struct TlbBatchQueue {
         entries[count].bytes    = bytes;
         entries[count].md       = md;
         entries[count].readOnly = readOnly;
+        entries[count].hold     = hold;
+        entries[count].surface  = surface;
         ++count;
         totalBytes += bytes;
         totalPages += pagesFor(bytes);
@@ -151,5 +155,27 @@ struct TlbBatchQueue {
         return n;
     }
 };
+
+// Pinning the pages of an app does not keep its memory alive. When the last owner lets go of memory that is still pinned, XNU leaves
+// it to a single thread, which waits for the pin of one piece after the other. Whatever is behind a pin that does not end is never
+// freed, not even when the app exits. So the pin goes first, and only then what keeps the memory: a reference on it and the IOSurface.
+template <typename TEntry, typename TOps>
+static inline void releasePinned(const TEntry &entry, TOps &&ops)
+{
+    if (entry.md)
+        ops.unpin(entry.md, entry.readOnly);
+    if (entry.hold)
+        ops.letGo(entry.hold);
+    if (entry.surface)
+        ops.letGoSurface(entry.surface);
+}
+
+// How long the pin of a buffer that the client has given back may last. mode 0: not at all. 1: until its TLB entries are flushed
+// together with others. 2: the same, but not for memory with nothing but `hold` to keep it. Memory that nothing keeps belongs to the
+// app, which may free it as soon as it is told that the buffer is gone.
+static inline bool unpinCanWait(uint32_t mode, bool imported, bool hold, bool surface)
+{
+    return mode != 0u && (!imported || surface || (hold && mode == 1u));
+}
 
 } // namespace x1e_gpu

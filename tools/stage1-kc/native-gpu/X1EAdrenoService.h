@@ -10,6 +10,7 @@
 
 void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool complete,
                                   uint64_t fence, uint32_t ring);
+void x1eAdrenoReleaseSurface(void *writes); // of a buffer that is no longer pinned. Not under any lock: it may free the IOSurface
 void x1eAdrenoServicePublish();
 void x1eAdrenoServiceRefreshTelemetry();
 void x1eAdrenoServicePeriodicTelemetry();

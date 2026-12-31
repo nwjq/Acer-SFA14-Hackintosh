@@ -22,8 +22,15 @@ IOReturn x1eGpuMapClientPages(uint64_t iova, IOMemoryDescriptor *md, uint64_t by
                               bool writeback, uint32_t shareability, bool readOnly = false);
 IOReturn x1eGpuRemapClientPagesNonCoherent(uint64_t iova, IOMemoryDescriptor *md, uint64_t bytes);
 void     x1eGpuUnmapClientPages(uint64_t iova, uint64_t bytes);
-void     x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
-                                        IOMemoryDescriptor *md, bool readOnly);
+// What the driver has of a buffer. `hold` and `surface` keep the memory of an import, see x1e_gpu::releasePinned().
+struct X1EGpuPinned {
+    IOMemoryDescriptor *md;
+    bool                readOnly;
+    IOMemoryDescriptor *hold;
+    void               *surface;
+};
+void     x1eGpuUnpin(const X1EGpuPinned &pinned);
+void     x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes, const X1EGpuPinned &pinned); // and unpins them some time later
 // now: come back when the memory is free, before a sleep and when a client goes. Otherwise a thread call may do that part.
 void     x1eGpuFlushPendingTlb(bool now = true);
 // cancelled: set by a client that goes away, see x1eGpuWakeSubmitters(). Such a submission returns kIOReturnAborted.
@@ -118,8 +125,8 @@ struct X1EGpuTlbStats {
 void     x1eGpuGetTlbStats(X1EGpuTlbStats *out);
 bool     x1eGpuGetTlbVa();
 void     x1eGpuSetTlbVa(bool enable);
-bool     x1eGpuGetTlbBatch();
-void     x1eGpuSetTlbBatch(bool enable);
+uint32_t x1eGpuGetTlbBatch(); // see x1e_gpu::unpinCanWait()
+void     x1eGpuSetTlbBatch(uint32_t mode);
 bool     x1eGpuGetLlcc();
 void     x1eGpuSetLlcc(bool enable);
 void     x1eGpuReadScacheRegs(uint32_t *outCntl0, uint32_t *outCntl1);

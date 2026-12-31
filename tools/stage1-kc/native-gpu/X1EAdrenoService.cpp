@@ -14,6 +14,7 @@
 #include "NativeAdrenoABI.h"
 #include "X1EClientDrain.h"
 #include "X1EFrameHold.h"
+#include "X1EGpuTlbBatch.h"
 #include "X1EHandleIndex.h"
 #include "X1EPlatformShared.h"
 #include "X1EScanoutUbwc.h"
@@ -97,6 +98,7 @@ static IOLock *gScanoutUbwcLock = nullptr;
 static x1e_gpu::FrameHoldTable gFrameHold{};
 static IOLock *gFrameHoldLock = nullptr;
 static uint64_t gFrameHoldOpened, gFrameHoldWaits, gFrameHoldWaitNs, gFrameHoldWaitMaxNs, gFrameHoldLate;
+static uint64_t gImportsNotHeld;    // see holdMemory()
 static uint64_t gCloses, gCloseWaits, gCloseWaitMaxNs, gCloseGaveUp;   // clients that went away, and with work in flight
 
 static void closeFrameHolds(uint64_t clientId)
@@ -327,6 +329,7 @@ struct ClientBo {
     uint32_t metaLen = 0;
     char meta[NativeAdrenoAbiMetadataBytes];
     IOMemoryDescriptor *md = nullptr;
+    IOMemoryDescriptor *hold = nullptr;         // imports: see holdMemory()
     x1e_gpu::SurfaceWrites *writes = nullptr;   // imports the client has named the IOSurface of
 
     uint64_t writePage(uint64_t offset)
@@ -343,6 +346,7 @@ struct ClientBo {
 
 struct DetachedBo {
     IOMemoryDescriptor *md = nullptr;
+    IOMemoryDescriptor *hold = nullptr;
     x1e_gpu::SurfaceWrites *writes = nullptr;
     uint64_t iova = 0;
     uint64_t bytes = 0;
@@ -353,10 +357,16 @@ struct DetachedBo {
     bool contig2m = false;
 };
 
+// A reference on the memory behind the address range of an app. The descriptor that pins it for the GPU has none, so when the app
+// frees the memory first, or gets killed, it would be left to XNU's reaper thread: see releasePinned(). Null if there is none to be had.
+static IOMemoryDescriptor *holdMemory(uint64_t address, uint64_t bytes, task_t task)
+{
+    return IOMemoryDescriptor::withAddressRange(static_cast<mach_vm_address_t>(address), static_cast<mach_vm_size_t>(bytes),
+                                                static_cast<IOOptionBits>(kIODirectionOut) | static_cast<IOOptionBits>(kIOMemoryPersistent), task);
+}
+
 static void finalizeDetachedBo(const DetachedBo &d)
 {
-    if (d.writes)
-        x1e_gpu::SurfaceCaches::unbind(d.writes);
     if (!d.imported && d.bytes) {
         uint64_t cur = __atomic_load_n(&gLiveAllocBytes, __ATOMIC_RELAXED);
         while (cur > 0) {
@@ -373,17 +383,14 @@ static void finalizeDetachedBo(const DetachedBo &d)
                 break;
         }
     }
-    if (d.mapped && d.md) {
-        x1eGpuUnmapClientPagesDeferred(d.iova, d.bytes, d.md, d.readOnly);
+    const X1EGpuPinned pinned = {d.md, d.readOnly, d.hold, d.writes};
+    if (d.mapped && d.md && x1e_gpu::unpinCanWait(x1eGpuGetTlbBatch(), d.imported, d.hold, d.writes)) {
+        x1eGpuUnmapClientPagesDeferred(d.iova, d.bytes, pinned);
         return;
     }
-    if (d.mapped) {
+    if (d.mapped)
         x1eGpuUnmapClientPages(d.iova, d.bytes);
-    }
-    if (d.md) {
-        d.md->complete(d.readOnly ? kIODirectionOut : kIODirectionInOut);
-        d.md->release();
-    }
+    x1eGpuUnpin(pinned);
 }
 
 } // namespace
@@ -392,6 +399,11 @@ static void finalizeDetachedBo(const DetachedBo &d)
 extern "C" { int proc_selfpid(void); void proc_selfname(char *buf, int size); }
 static struct { uint64_t fence, at; uint32_t count; int pid; bool complete; char name[20]; } gLabWork[32];
 #endif
+
+void x1eAdrenoReleaseSurface(void *writes)
+{
+    x1e_gpu::SurfaceCaches::unbind(static_cast<x1e_gpu::SurfaceWrites *>(writes));
+}
 
 void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool complete,
                                   uint64_t fence, uint32_t ring)
@@ -713,6 +725,7 @@ void NativeAdrenoUserClient::detachBoSlotLocked(ClientBo *bo, DetachedBo &out)
     out = DetachedBo{};
     if (!bo || !bo->inUse) return;
     out.md         = bo->md;
+    out.hold       = bo->hold;
     out.writes     = bo->writes;
     out.iova       = bo->iova;
     out.bytes      = bo->bytes;
@@ -1275,13 +1288,16 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
             readOnly = imd != nullptr;
         }
         if (!imd) return kIOReturnVMError;
+        // Now that it is pinned: a copy on write that was due has been made, so this is the same memory.
+        IOMemoryDescriptor *hold = holdMemory(in->address, in->bytes, fTask);
+        if (!hold)
+            __atomic_fetch_add(&gImportsNotHeld, 1ULL, __ATOMIC_RELAXED);
 
         IOLockLock(fLock);
         ClientBo *slot = allocBoSlotLocked();
         if (!slot) {
             IOLockUnlock(fLock);
-            imd->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
-            imd->release();
+            x1eGpuUnpin({imd, readOnly, hold, nullptr});
             return kIOReturnNoResources;
         }
         memset(slot, 0, sizeof(*slot));
@@ -1292,6 +1308,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         slot->bytes    = in->bytes;
         slot->userAddr = in->address;
         slot->md       = imd;
+        slot->hold     = hold;
         if (fHandleIndex)
             fHandleIndex->insert(slot->handle, static_cast<uint32_t>(slot - fBos));
         out->handle    = slot->handle;
@@ -2241,13 +2258,13 @@ static int x1eGpuTlbBatchSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
 {
     (void)arg1;
     (void)arg2;
-    int value = x1eGpuGetTlbBatch() ? 1 : 0;
+    int value = static_cast<int>(x1eGpuGetTlbBatch());
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr)
         return error;
-    if (value != 0 && value != 1)
+    if (value < 0 || value > 2)
         return EINVAL;
-    x1eGpuSetTlbBatch(value != 0);
+    x1eGpuSetTlbBatch(static_cast<uint32_t>(value));
     x1eAdrenoServiceRefreshTelemetry();
     return 0;
 }
@@ -2255,7 +2272,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_tlb_batch,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuTlbBatchSysctl, "I",
-                  "X1E Route 2: bounded deferred CB0 TLB invalidation batching (0=off, 1=on)");
+                  "X1E Route 2: bounded deferred CB0 TLB invalidation batching (0=off, 1=on, 2=not for imports without an IOSurface)");
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_contig2m_alloc,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -2450,9 +2467,9 @@ void x1eAdrenoServiceRefreshTelemetry()
     svc->setProperty("X1EGpuPtL2Blocks", ptL2Blocks, 64);
     X1EGpuTlbStats tlbs{};
     x1eGpuGetTlbStats(&tlbs);
-    char tb[288];
+    char tb[320];
     snprintf(tb, sizeof(tb),
-             "va=%u vaCalls=%llu vaPages=%llu all=%llu syncPolls=%llu maxPoll=%llu batch=%u bFlush=%llu bDrain=%llu bOvl=%llu pend=%u(%lluM) later=%llu(%lluM)",
+             "va=%u vaCalls=%llu vaPages=%llu all=%llu syncPolls=%llu maxPoll=%llu batch=%u bFlush=%llu bDrain=%llu bOvl=%llu pend=%u(%lluM) later=%llu(%lluM) notHeld=%llu",
              tlbs.tlbVaEnabled ? 1u : 0u,
              static_cast<unsigned long long>(tlbs.tlbVaCalls),
              static_cast<unsigned long long>(tlbs.tlbVaPages),
@@ -2466,7 +2483,8 @@ void x1eAdrenoServiceRefreshTelemetry()
              tlbs.pendingCount,
              static_cast<unsigned long long>(tlbs.pendingBytes >> 20),
              static_cast<unsigned long long>(tlbs.laterBatches),
-             static_cast<unsigned long long>(tlbs.laterBytes >> 20));
+             static_cast<unsigned long long>(tlbs.laterBytes >> 20),
+             __atomic_load_n(&gImportsNotHeld, __ATOMIC_RELAXED));
     svc->setProperty("X1EGpuTlb", tb);
     char cb[96];
     snprintf(cb, sizeof(cb), "closed=%llu waited=%llu maxUs=%llu gaveUp=%llu", __atomic_load_n(&gCloses, __ATOMIC_RELAXED),

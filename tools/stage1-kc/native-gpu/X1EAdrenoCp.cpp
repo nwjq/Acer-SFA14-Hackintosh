@@ -28,6 +28,7 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
+#include <sys/queue.h>
 
 extern "C" {
 extern const uint8_t x1e_sqe_fw[];
@@ -842,21 +843,28 @@ static void syncCb0TlbRangeLocked(uint64_t iova, uint64_t bytes)
 
 using TlbBatchEntry = x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::Entry;
 
+struct PinnedOps {
+    static void unpin(IOMemoryDescriptor *md, bool readOnly)
+    {
+        md->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
+        md->release();
+    }
+    static void letGo(IOMemoryDescriptor *hold) { hold->release(); }
+    static void letGoSurface(void *surface) { x1eAdrenoReleaseSurface(surface); }
+};
+
 static void releaseDrainedTlbEntries(const TlbBatchEntry *entries, uint32_t count)
 {
-    for (uint32_t i = 0u; i < count; ++i) {
-        if (entries[i].md) {
-            entries[i].md->complete(entries[i].readOnly ? kIODirectionOut : kIODirectionInOut);
-            entries[i].md->release();
-        }
-    }
+    for (uint32_t i = 0u; i < count; ++i)
+        x1e_gpu::releasePinned(entries[i], PinnedOps());
 }
 
 // To unwire and free the pages of one batch, up to 32 buffers or 64 MiB, takes up to 8 ms. That falls to whoever happens to fill
 // the batch or to map over it, often the main thread of WindowServer, and is most of a frame. So a large batch goes to a thread
-// call. The TLB is clean at this point and nothing but the memory itself is waiting.
+// call. The TLB is clean at this point and nothing but the memory itself is waiting. Batches with an IOSurface go there as well:
+// letting go of one can run through a lot of IOSurface.kext, and some of those who flush have the GPU or the sleep to look after.
 struct ReleaseNode {
-    ReleaseNode   *next;
+    STAILQ_ENTRY(ReleaseNode) link;
     uint64_t       bytes;
     uint32_t       count;
     TlbBatchEntry  entries[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
@@ -865,18 +873,18 @@ static constexpr uint64_t kReleaseLaterMinBytes = 1ULL << 20;   // below this it
 static constexpr uint64_t kReleaseLaterMaxBytes = 128ULL << 20; // memory that may wait; above it the caller releases
 static IOLock       *gReleaseLock = nullptr;
 static thread_call_t gReleaseCall = nullptr;
-static ReleaseNode  *gReleaseHead = nullptr;
+static thread_call_t gFlushCall = nullptr;                      // for a batch that does not fill up
+static constexpr uint32_t kFlushAfterMs = 100u;
+static STAILQ_HEAD(, ReleaseNode) gReleaseQueue = STAILQ_HEAD_INITIALIZER(gReleaseQueue);
 static uint64_t      gReleaseBytes = 0ULL;
 static uint64_t      gReleaseBatches = 0ULL;
 static uint32_t      gReleaseBusy = 0u;
 
-// wait: also give the releases that another thread is running right now time to finish.
-static void runReleaseQueue(bool wait)
+static void releaseCallThunk(thread_call_param_t, thread_call_param_t)
 {
-    if (!gReleaseLock) return;
     IOLockLock(gReleaseLock);
-    while (ReleaseNode *node = gReleaseHead) {
-        gReleaseHead = node->next;
+    while (ReleaseNode *node = STAILQ_FIRST(&gReleaseQueue)) {
+        STAILQ_REMOVE_HEAD(&gReleaseQueue, link);
         ++gReleaseBusy;
         IOLockUnlock(gReleaseLock);
         const uint64_t bytes = node->bytes;
@@ -884,49 +892,59 @@ static void runReleaseQueue(bool wait)
         IOFree(node, sizeof(*node));
         IOLockLock(gReleaseLock);
         gReleaseBytes -= bytes;
-        if (--gReleaseBusy == 0u) IOLockWakeup(gReleaseLock, &gReleaseBusy, false);
+        --gReleaseBusy;
     }
-    if (wait && gReleaseBusy) {
-        AbsoluteTime deadline;
-        clock_interval_to_deadline(100u, kMillisecondScale, &deadline);
-        while (gReleaseBusy &&
-               IOLockSleepDeadline(gReleaseLock, &gReleaseBusy, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
-        }
+    if (!gReleaseBusy) IOLockWakeup(gReleaseLock, &gReleaseBusy, false);
+    IOLockUnlock(gReleaseLock);
+}
+
+static void waitForReleases()
+{
+    if (!gReleaseCall) return;
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(100u, kMillisecondScale, &deadline);
+    IOLockLock(gReleaseLock);
+    while ((gReleaseBusy || !STAILQ_EMPTY(&gReleaseQueue)) &&
+           IOLockSleepDeadline(gReleaseLock, &gReleaseBusy, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
     }
     IOLockUnlock(gReleaseLock);
 }
 
-static void releaseCallThunk(thread_call_param_t, thread_call_param_t)
+static void flushCallThunk(thread_call_param_t, thread_call_param_t)
 {
-    runReleaseQueue(false);
+    x1eGpuFlushPendingTlb(false);
 }
 
 static void initReleaseQueue()
 {
     if (gReleaseCall) return;
     if (!gReleaseLock) gReleaseLock = IOLockAlloc();
-    if (gReleaseLock)
-        gReleaseCall = thread_call_allocate_with_options(releaseCallThunk, nullptr, THREAD_CALL_PRIORITY_KERNEL,
-                                                         THREAD_CALL_OPTIONS_ONCE);
+    if (!gReleaseLock) return;
+    gFlushCall = thread_call_allocate_with_options(flushCallThunk, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    gReleaseCall = thread_call_allocate_with_options(releaseCallThunk, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                     THREAD_CALL_OPTIONS_ONCE);
 }
 
-static void releaseDrainedLater(const TlbBatchEntry *entries, uint32_t count)
+// notHere: the caller has better things to do, so there is no limit to what may wait. It does not add to it either.
+static void releaseDrainedLater(const TlbBatchEntry *entries, uint32_t count, bool notHere = false)
 {
     uint64_t bytes = 0ULL;
-    for (uint32_t i = 0u; i < count; ++i)
+    bool surfaces = false;
+    for (uint32_t i = 0u; i < count; ++i) {
         if (entries[i].md) bytes += entries[i].bytes;
+        surfaces |= entries[i].surface != nullptr;
+    }
     ReleaseNode *node = nullptr;
-    if (gReleaseCall && bytes >= kReleaseLaterMinBytes)
+    if (gReleaseCall && (surfaces || bytes >= kReleaseLaterMinBytes))
         node = static_cast<ReleaseNode *>(IOMallocZero(sizeof(ReleaseNode)));
     if (node) {
         node->bytes = bytes;
         node->count = count;
         for (uint32_t i = 0u; i < count; ++i) node->entries[i] = entries[i];
         IOLockLock(gReleaseLock);
-        const bool fits = gReleaseBytes + bytes <= kReleaseLaterMaxBytes;
+        const bool fits = notHere || gReleaseBytes + bytes <= kReleaseLaterMaxBytes;
         if (fits) {
-            node->next = gReleaseHead;
-            gReleaseHead = node;
+            STAILQ_INSERT_TAIL(&gReleaseQueue, node, link);
             gReleaseBytes += bytes;
             ++gReleaseBatches;
         }
@@ -2425,7 +2443,7 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
 
     uint32_t tlbBatchArg = 1u;
     PE_parse_boot_argn("x1e-gpu-tlb-batch", &tlbBatchArg, sizeof(tlbBatchArg));
-    __atomic_store_n(&gX1EGpuTlbBatch, tlbBatchArg ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gX1EGpuTlbBatch, tlbBatchArg <= 2u ? static_cast<int32_t>(tlbBatchArg) : 1, __ATOMIC_RELEASE);
 
     IOLog("[x1e-gpu] === Stage 4.3b GPU CP/SQE/PM4 Bring-up (sqe=%u zap=%u preempt=%u pages2m=%d llcc=%d ptWb=%d tlbVa=%d tlbBatch=%d) ===\n",
           x1e_sqe_fw_size, x1e_zap_fw_size, preemptArg, gX1EGpu2mPages, gX1EGpuLlcc, gX1EGpuPtWb, gX1EGpuTlbVa, gX1EGpuTlbBatch);
@@ -2629,16 +2647,29 @@ void x1eGpuUnmapClientPages(uint64_t iova, uint64_t bytes)
         releaseDrainedLater(drained, drainedN);
 }
 
-void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
-                                    IOMemoryDescriptor *md, bool readOnly)
+static TlbBatchEntry entryOf(uint64_t bytes, const X1EGpuPinned &pinned)
+{
+    TlbBatchEntry entry;
+    entry.bytes = bytes;
+    entry.md = pinned.md;
+    entry.readOnly = pinned.readOnly;
+    entry.hold = pinned.hold;
+    entry.surface = pinned.surface;
+    return entry;
+}
+
+void x1eGpuUnpin(const X1EGpuPinned &pinned)
+{
+    x1e_gpu::releasePinned(entryOf(0u, pinned), PinnedOps());
+}
+
+void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes, const X1EGpuPinned &pinned)
 {
     auto releaseDirect = [&]() {
-        TlbBatchEntry one;
-        one.bytes = bytes;
-        one.md = md;
-        one.readOnly = readOnly;
+        const TlbBatchEntry one = entryOf(bytes, pinned);
         releaseDrainedLater(&one, 1u);
     };
+    const auto push = [&] { return gCp.tlbBatch.push(iova, bytes, pinned.md, pinned.readOnly, pinned.hold, pinned.surface); };
     if (!gCp.ready || !bytes || (iova & 4095ULL) || (bytes & 4095ULL) ||
         iova >= (1ULL << 39) || bytes > (1ULL << 39) - iova) {
         releaseDirect();
@@ -2652,7 +2683,7 @@ void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
     IOLockLock(gCp.ptLock);
     gCp.clientPt.unmapRange(iova, bytes);
     const bool batchOn = (__atomic_load_n(&gX1EGpuTlbBatch, __ATOMIC_ACQUIRE) != 0);
-    if (!batchOn || !md ||
+    if (!batchOn || !pinned.md ||
         bytes >= x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxBytes) {
         if (gCp.tlbBatch.count > 0u) {
             drainedN = gCp.tlbBatch.drain(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, nullptr);
@@ -2665,19 +2696,24 @@ void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
     } else if (gCp.tlbBatch.shouldFlushAfterPush(bytes)) {
         if (gCp.tlbBatch.count >= x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries) {
             drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
-            (void)gCp.tlbBatch.push(iova, bytes, md, readOnly);
+            (void)push();
             mdQueued = true;
         } else {
-            (void)gCp.tlbBatch.push(iova, bytes, md, readOnly);
+            (void)push();
             mdQueued = true;
             drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
         }
     } else {
-        mdQueued = gCp.tlbBatch.push(iova, bytes, md, readOnly);
+        mdQueued = push();
         if (!mdQueued) {
             drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
-            mdQueued = gCp.tlbBatch.push(iova, bytes, md, readOnly);
+            mdQueued = push();
         }
+    }
+    if (mdQueued && gCp.tlbBatch.count == 1u && gFlushCall) {   // the first one of a batch
+        uint64_t at = 0ULL;
+        clock_interval_to_deadline(kFlushAfterMs, kMillisecondScale, &at);
+        thread_call_enter_delayed(gFlushCall, at);
     }
     IOLockUnlock(gCp.ptLock);
 
@@ -2696,9 +2732,9 @@ void x1eGpuFlushPendingTlb(bool now)
     const uint32_t drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
     IOLockUnlock(gCp.ptLock);
     if (drainedN)
-        releaseDrainedLater(drained, drainedN);
+        releaseDrainedLater(drained, drainedN, true);
     if (now)
-        runReleaseQueue(true);
+        waitForReleases();
 }
 
 IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
@@ -3369,15 +3405,15 @@ void x1eGpuSetTlbVa(bool enable)
     __atomic_store_n(&gX1EGpuTlbVa, enable ? 1 : 0, __ATOMIC_RELEASE);
 }
 
-bool x1eGpuGetTlbBatch()
+uint32_t x1eGpuGetTlbBatch()
 {
-    return __atomic_load_n(&gX1EGpuTlbBatch, __ATOMIC_ACQUIRE) != 0;
+    return static_cast<uint32_t>(__atomic_load_n(&gX1EGpuTlbBatch, __ATOMIC_ACQUIRE));
 }
 
-void x1eGpuSetTlbBatch(bool enable)
+void x1eGpuSetTlbBatch(uint32_t mode)
 {
-    __atomic_store_n(&gX1EGpuTlbBatch, enable ? 1 : 0, __ATOMIC_RELEASE);
-    if (!enable)
+    __atomic_store_n(&gX1EGpuTlbBatch, static_cast<int32_t>(mode), __ATOMIC_RELEASE);
+    if (mode != 1u)
         x1eGpuFlushPendingTlb();
 }
 

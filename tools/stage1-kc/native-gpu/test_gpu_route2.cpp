@@ -159,6 +159,82 @@ static void testDcvsPolicyBounds()
     while (step(1000000) > 3) assert(++samples <= 20);
 }
 
+// Memory of an app: freed when the last reference goes, stuck for good when that happens while the GPU still has it pinned.
+struct Memory { int refs = 0, pins = 0; bool freed = false, stuck = false; };
+struct Surface { Memory *memory; int refs; };
+struct Pin { Memory *memory; bool readOnly; };
+
+static void letGo(Memory &m)
+{
+    assert(m.refs > 0);
+    if (--m.refs == 0) (m.pins ? m.stuck : m.freed) = true;
+}
+static void letGo(Surface &s)
+{
+    assert(s.refs > 0);
+    if (--s.refs == 0) letGo(*s.memory);
+}
+
+struct PinOps {
+    void unpin(Pin *md, bool readOnly) { assert(md->readOnly == readOnly && md->memory->pins > 0); --md->memory->pins; }
+    void letGo(Pin *hold) { ::letGo(*hold->memory); }
+    void letGoSurface(void *surface) { ::letGo(*static_cast<Surface *>(surface)); }
+};
+
+static void testReleaseOrder()
+{
+    using Queue = x1e_gpu::TlbBatchQueue<Pin>;
+    Queue q{};
+    Queue::Entry out[Queue::kMaxEntries];
+
+    // What may stay pinned after the client was told that its buffer is gone.
+    using x1e_gpu::unpinCanWait;
+    for (uint32_t mode = 0; mode < 3u; ++mode) {
+        assert(!unpinCanWait(mode, true, false, false));                    // nothing keeps the memory
+        assert(unpinCanWait(mode, false, false, false) == (mode != 0u));    // the driver's own
+        assert(unpinCanWait(mode, true, false, true) == (mode != 0u));
+        assert(unpinCanWait(mode, true, true, false) == (mode == 1u));
+    }
+
+    // One surface to draw to, imported for each of its two planes, one to read from, and plain memory. The app lets go of all of
+    // them while they wait in the batch.
+    Memory drawn{1}, read{2}, plain{2};
+    Surface target{&drawn, 3}, source{&read, 1};
+    Pin pins[4] = {{&drawn, false}, {&drawn, false}, {&read, true}, {&plain, false}};
+    for (Pin &p : pins) ++p.memory->pins;
+    assert(q.push(0x10000000ULL, 1ULL << 20, &pins[0], false, nullptr, &target));
+    assert(q.push(0x20000000ULL, 1ULL << 20, &pins[1], false, nullptr, &target));
+    assert(q.push(0x30000000ULL, 1ULL << 20, &pins[2], true, &pins[2]));
+    assert(q.push(0x40000000ULL, 1ULL << 20, &pins[3], false, &pins[3]));
+    letGo(target);
+    letGo(source);
+    letGo(plain);
+    for (const Memory *m : {&drawn, &read, &plain}) assert(!m->freed && !m->stuck);
+
+    // In two parts: the entries that move up in the queue keep what they hold.
+    assert(q.drain(out, 1u, nullptr) == 1u && q.count == 3u);
+    x1e_gpu::releasePinned(out[0], PinOps());
+    assert(drawn.pins == 1 && target.refs == 1 && !drawn.freed && !drawn.stuck);
+    assert(q.drain(out, Queue::kMaxEntries, nullptr) == 3u);
+    for (uint32_t i = 0; i < 3u; ++i) x1e_gpu::releasePinned(out[i], PinOps());
+    for (const Memory *m : {&drawn, &read, &plain}) assert(m->freed && !m->stuck && !m->pins);
+    assert(!q.entries[0].hold && !q.entries[0].surface);
+
+    // A surface and a reference on its memory at once, and a buffer of the driver's own with neither.
+    Memory both{2}, own{1};
+    Surface last{&both, 1};
+    Pin a{&both, false}, b{&own, false};
+    ++both.pins, ++own.pins;
+    Queue::Entry e;
+    e.md = &a, e.hold = &a, e.surface = &last;
+    x1e_gpu::releasePinned(e, PinOps());
+    assert(both.freed && !both.stuck);
+    e = Queue::Entry{};
+    e.md = &b;
+    x1e_gpu::releasePinned(e, PinOps());
+    assert(!own.pins && own.refs == 1);
+}
+
 int main()
 {
     using x1e_dcvs::validGxCurve;
@@ -181,6 +257,7 @@ int main()
         assert(lowerGxVote(0x01c00b0b, invalid) == 0x01c00b0b);
     testSpeedBinDecode();
     testTlbBatchQueue();
+    testReleaseOrder();
     testDcvsPolicyBounds();
     std::printf("test_gpu_route2: ALL_PASSED\n");
     return 0;
