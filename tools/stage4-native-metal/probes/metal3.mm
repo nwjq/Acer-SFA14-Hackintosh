@@ -2161,10 +2161,11 @@ static void otherFamilies() {
 }
 static void answer(bool no, const char *what) { if (!no) fail("%s", what); }
 // driver: features with their own query. The query says NO, and using them anyway yields nil or an error.
-static void noRayTracing() {
-    answer(!D.supportsRaytracing, "supportsRaytracing");
-    answer(!D.supportsRaytracingFromRender, "supportsRaytracingFromRender");
-    answer(!D.supportsPrimitiveMotionBlur, "supportsPrimitiveMotionBlur");
+// Ray tracing is there unless NM_V2_ENABLE_RAYTRACING=0; the raytracing_ probes test it.
+static void rayTracing() {
+    const bool on = D.supportsRaytracing;
+    answer(D.supportsRaytracingFromRender == on, "supportsRaytracingFromRender");
+    answer(D.supportsPrimitiveMotionBlur == on, "supportsPrimitiveMotionBlur");
     auto g = [MTLAccelerationStructureTriangleGeometryDescriptor new];
     g.vertexBuffer = words(9);
     g.vertexStride = 12;
@@ -2172,17 +2173,18 @@ static void noRayTracing() {
     auto d = [MTLPrimitiveAccelerationStructureDescriptor new];
     d.geometryDescriptors = @[g];
     auto sizes = [D accelerationStructureSizesWithDescriptor:d];
-    answer(!sizes.accelerationStructureSize, "accelerationStructureSizes is not zero");
-    answer(![D newAccelerationStructureWithSize:65536], "newAccelerationStructureWithSize");
-    answer(![D newAccelerationStructureWithDescriptor:d], "newAccelerationStructureWithDescriptor");
+    answer(!!sizes.accelerationStructureSize == on, "accelerationStructureSizes");
+    answer(!![D newAccelerationStructureWithSize:65536] == on, "newAccelerationStructureWithSize");
+    answer(!![D newAccelerationStructureWithDescriptor:d] == on, "newAccelerationStructureWithDescriptor");
     [D heapAccelerationStructureSizeAndAlignWithSize:65536];
     [D heapAccelerationStructureSizeAndAlignWithDescriptor:d];
     auto c = [Q commandBuffer];
     id<MTLAccelerationStructureCommandEncoder> e = [c accelerationStructureCommandEncoder];
-    answer(!e, "accelerationStructureCommandEncoder");
+    answer(!!e == on, "accelerationStructureCommandEncoder");
     [e endEncoding];
     e = [c accelerationStructureCommandEncoderWithDescriptor:[MTLAccelerationStructurePassDescriptor new]];
-    answer(!e, "accelerationStructureCommandEncoderWithDescriptor");
+    answer(!!e == on, "accelerationStructureCommandEncoderWithDescriptor");
+    [e endEncoding];
     auto ce = [c computeCommandEncoder];
     [ce setAccelerationStructure:nil atBufferIndex:0];
     [ce setIntersectionFunctionTable:nil atBufferIndex:1];
@@ -2199,7 +2201,7 @@ static void noRayTracing() {
         auto f = [l newFunctionWithName:@"go"];
         x = nil;
         auto p = f ? [D newComputePipelineStateWithFunction:f error:&x] : nil;
-        answer(!p, "a ray tracing kernel got a pipeline");
+        if (on) answer(p != nil, "a ray tracing kernel got no pipeline");
         if (f && !p) answer(x != nil, "a ray tracing kernel failed without an error");
     }
 }
@@ -2351,7 +2353,7 @@ int main(int argc, char **argv) {
             {"shared-events", sharedEvents},
             {"mesh-archive", archives},
             {"fast-loading", fastLoading},
-            {"no-ray-tracing", noRayTracing, true},
+            {"ray-tracing", rayTracing, true},
             {"rate-map-layers", rateMapLayers, true},
             {"no-sparse-textures", noSparseTextures, true},
             {"no-mesh-lists", noMeshLists, true},

@@ -1,0 +1,313 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10843,6 +10843,8 @@ @interface NMV2DeviceMethods : NSObject
+                                                               error:(NSError **)error;
+ @end
+ 
++#include "X1ERayTracing.hpp"
++
+ // Principal discovery shell (`MetalPluginClassName` in Info.plist).
+ @interface NativeAdrenoMetalDevice : IOGPUMetalDevice
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port;
+@@ -15362,24 +15364,6 @@ - (void)dealloc {
+                                _res.token_kind, _res.token_flags);
+     }
+ }
+-// No ray tracing (supportsRaytracing == NO): heaps hand out no acceleration structures.
+-- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
+-    (void)size;
+-    return nil;
+-}
+-- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+-    (void)descriptor;
+-    return nil;
+-}
+-- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset {
+-    (void)size; (void)offset;
+-    return nil;
+-}
+-- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+-                                                                offset:(NSUInteger)offset {
+-    (void)descriptor; (void)offset;
+-    return nil;
+-}
+ @end
+ 
+ @implementation NMV2ResidencySet
+@@ -18931,8 +18915,13 @@ - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable
+     }
+ }
+ - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atIndex:(NSUInteger)index {
+-    (void)accelerationStructure;
+-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
++    const uint64_t handle = accelerationStructure ? accelerationStructure.gpuResourceID._impl : 0;
++    [self _writeHandle:handle expectedKind:kNMV2ArgBufVft atIndex:index];
++}
++- (void)setAccelerationStructures:(const id<MTLAccelerationStructure> __nullable [__nonnull])structures withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; ++i) {
++        [self setAccelerationStructure:(structures ? structures[i] : nil) atIndex:(range.location + i)];
++    }
+ }
+ - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atIndex:(NSUInteger)index {
+     const uint64_t handle = visibleFunctionTable ? visibleFunctionTable.gpuResourceID._impl : 0;
+@@ -18950,8 +18939,8 @@ - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [
+     [self setVisibleFunctionTables:visibleFunctionTables withRange:range];
+ }
+ - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atIndex:(NSUInteger)index {
+-    (void)intersectionFunctionTable;
+-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
++    const uint64_t handle = intersectionFunctionTable ? intersectionFunctionTable.gpuResourceID._impl : 0;
++    [self _writeHandle:handle expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withRange:(NSRange)range {
+     for (NSUInteger i = 0; i < range.length; ++i) {
+@@ -19434,12 +19423,17 @@ - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+     }
+     return [_metallibData writeToURL:url options:NSDataWritingAtomic error:error];
+ }
+-// No ray tracing (supportsRaytracing == NO): no intersection functions.
+ - (id<MTLFunction>)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
+                                                    error:(NSError **)error {
+-    (void)descriptor;
++    if (!nm_rt_enabled()) {
++        if (error) *error = nm_make_library_error(MTLLibraryErrorUnsupported, @"ray tracing is disabled");
++        return nil;
++    }
++    id<MTLFunction> fn = [self newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor error:error];
++    if (!fn || fn.functionType == MTLFunctionTypeIntersection) return fn;
+     if (error) {
+-        *error = nm_make_library_error(MTLLibraryErrorUnsupported, @"intersection functions are unsupported");
++        *error = nm_make_library_error(MTLLibraryErrorFunctionNotFound,
++            [NSString stringWithFormat:@"'%@' is not an intersection function", descriptor.name]);
+     }
+     return nil;
+ }
+@@ -19816,8 +19810,7 @@ - (NSUInteger)forwardProgressUsage { return 0; }
+ #endif
+ - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
+     (MTLIntersectionFunctionTableDescriptor *)descriptor {
+-    (void)descriptor;
+-    return nil;
++    return nm_rt_new_function_table(_device, descriptor);
+ }
+ // Metal's incremental API creates a distinct immutable pipeline. Recompile
+ // from AIR with the enlarged link set and preserve the original descriptor.
+@@ -19920,6 +19913,7 @@ - (id)fragmentDebugInstrumentationData { return nil; }
+ - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+                                               stage:(MTLRenderStages)stage {
+     if (![function isKindOfClass:[NMV2Function class]]) return nil;
++    if (stage == MTLRenderStageTile && _tilePSO) return [_tilePSO functionHandleWithFunction:function];
+     NMV2Function *fn = (NMV2Function *)function;
+     NSString *fnSym = [fn name];
+     NSArray<NMV2Function *> *list =
+@@ -19948,7 +19942,7 @@ - (id)fragmentDebugInstrumentationData { return nil; }
+ }
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
+                                                                stage:(MTLRenderStages)stage {
+-    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment) return nil;
++    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment && stage != MTLRenderStageTile) return nil;
+     return nm_v2_new_visible_function_table(_device, descriptor);
+ }
+ - (void)dealloc {
+@@ -19979,8 +19973,8 @@ - (MTLRenderPipelineDescriptor *)newRenderPipelineDescriptorForSpecialization {
+ - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
+                                         (MTLIntersectionFunctionTableDescriptor *)descriptor
+                                                                          stage:(MTLRenderStages)stage {
+-    (void)descriptor; (void)stage;
+-    return nil;
++    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment && stage != MTLRenderStageTile) return nil;
++    return nm_rt_new_function_table(_device, descriptor);
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(MTLRenderPipelineFunctionsDescriptor *)functions
+                                                                             error:(NSError **)error {
+@@ -21758,6 +21752,22 @@ - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
+     NMV2ResidencySet *rs = (NMV2ResidencySet *)residencySet;
+     NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
+     if (allocs.count == 0) return;
++    // An acceleration structure stands for its storage and the structures it points at,
++    // a function table for its entries and the buffers set on it.
++    NSMutableArray *expanded = nil;
++    for (id<MTLAllocation> a in allocs) {
++        if ([a isKindOfClass:[NMV2IntersectionFunctionTable class]]) {
++            if (!expanded) expanded = [allocs mutableCopy];
++            [expanded addObject:((NMV2IntersectionFunctionTable *)a)->_storage];
++            [expanded addObjectsFromArray:[(NMV2IntersectionFunctionTable *)a _boundBuffers]];
++        }
++        if (![a isKindOfClass:[NMV2AccelerationStructure class]]) continue;
++        if (!expanded) expanded = [allocs mutableCopy];
++        [expanded addObject:((NMV2AccelerationStructure *)a)->_storage];
++        for (NMV2AccelerationStructure *ref in [(NMV2AccelerationStructure *)a _references])
++            [expanded addObject:ref->_storage];
++    }
++    if (expanded) allocs = expanded;
+     auto applyToBatch = [&](NmV2CommandBatch *batch) {
+         if (!batch) return;
+         for (id<MTLAllocation> a in allocs) {
+@@ -29660,9 +29670,21 @@ - (void)_replayDeclaredResourcesToCurrentBatch {
+ }
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
++    if ([resource isKindOfClass:[NMV2AccelerationStructure class]]) {
++        NMV2AccelerationStructure *as = (NMV2AccelerationStructure *)resource;
++        for (NMV2AccelerationStructure *ref in [as _references])
++            [self useResource:ref->_storage usage:MTLResourceUsageRead];
++        resource = as->_storage;
++    }
+     if ([resource isKindOfClass:[NMV2VisibleFunctionTable class]]) {
+         resource = ((NMV2VisibleFunctionTable *)resource)->_selectors;
+     }
++    if ([resource isKindOfClass:[NMV2IntersectionFunctionTable class]]) {
++        // Its functions may write to the buffers it holds.
++        for (NMV2Buffer *b in [(NMV2IntersectionFunctionTable *)resource _boundBuffers])
++            [self useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
++        resource = ((NMV2IntersectionFunctionTable *)resource)->_storage;
++    }
+     if ([resource isKindOfClass:[NMV2IndirectList class]]) {
+         if (usage & MTLResourceUsageWrite) {
+             if (!_writableICBs) _writableICBs = [NSMutableArray new];
+@@ -29825,6 +29847,8 @@ - (void)useHeap:(id<MTLHeap>)heap {
+             return;
+         }
+         [_cmdBuf->_retainedObjects addObject:h];
++        for (NMV2AccelerationStructure *ref in nm_rt_heap_references(h))
++            [self useResource:ref->_storage usage:MTLResourceUsageRead];
+     }
+ }
+ - (void)useHeaps:(const id<MTLHeap> __nonnull [__nonnull])heaps count:(NSUInteger)count {
+@@ -33509,9 +33533,20 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+     __unsafe_unretained id declared = resource;
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
++    if ([resource isKindOfClass:[NMV2AccelerationStructure class]]) {
++        NMV2AccelerationStructure *as = (NMV2AccelerationStructure *)resource;
++        for (NMV2AccelerationStructure *ref in [as _references])
++            [self useResource:ref->_storage usage:MTLResourceUsageRead stages:stages];
++        resource = as->_storage;
++    }
+     if ([resource isKindOfClass:[NMV2VisibleFunctionTable class]]) {
+         resource = ((NMV2VisibleFunctionTable *)resource)->_selectors;
+     }
++    if ([resource isKindOfClass:[NMV2IntersectionFunctionTable class]]) {
++        for (NMV2Buffer *b in [(NMV2IntersectionFunctionTable *)resource _boundBuffers])
++            [self useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:stages];
++        resource = ((NMV2IntersectionFunctionTable *)resource)->_storage;
++    }
+     if ([resource isKindOfClass:[NMV2IndirectList class]]) {
+         if (!(usage & MTLResourceUsageWrite) && !nm_icb::blitOnGPU((NMV2IndirectList *)resource)) return;
+         resource = nm_icb::backing((NMV2IndirectList *)resource);
+@@ -33673,6 +33708,8 @@ - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {
+         }
+         [_cmdBuf->_retainedObjects addObject:h];
+         if (stages & MTLRenderStageVertex) _icbInputs.push_back(h);
++        for (NMV2AccelerationStructure *ref in nm_rt_heap_references(h))
++            [self useResource:ref->_storage usage:MTLResourceUsageRead stages:stages];
+     }
+ }
+ - (void)useHeap:(id<MTLHeap>)heap {
+@@ -36385,11 +36422,11 @@ - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+ - (BOOL)supportsPullModelInterpolation { return YES; }
+ - (BOOL)supportsDynamicLibraries { return YES; }
+ - (BOOL)supportsRenderDynamicLibraries { return YES; }
+-- (BOOL)supportsRaytracing { return NO; }
+-- (BOOL)supportsRaytracingFromRender { return NO; }
++- (BOOL)supportsRaytracing { return nm_rt_enabled(); }
++- (BOOL)supportsRaytracingFromRender { return nm_rt_enabled(); }
+ - (BOOL)supportsFunctionPointers { return YES; }
+ - (BOOL)supportsFunctionPointersFromRender { return YES; }
+-- (BOOL)supportsPrimitiveMotionBlur { return NO; }
++- (BOOL)supportsPrimitiveMotionBlur { return nm_rt_enabled(); }
+ - (BOOL)supports32BitFloatFiltering { return YES; }
+ - (BOOL)isFloat32FilteringSupported { return YES; }
+ - (BOOL)supports32BitMSAA { return YES; }
+@@ -39161,6 +39198,7 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+         switch (entry.type) {
+             case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
+             case NM_AIR_STAGE_FRAGMENT: fn->_functionType = MTLFunctionTypeFragment; break;
++            case 6: fn->_functionType = MTLFunctionTypeIntersection; break;
+             case 7: fn->_functionType = MTLFunctionTypeMesh; break;
+             case 8: fn->_functionType = MTLFunctionTypeObject; break;
+             case NM_AIR_STAGE_COMPUTE:  fn->_functionType = MTLFunctionTypeKernel; break;
+@@ -43154,30 +43192,6 @@ - (NSUInteger)halfFPConfig {
+     return v;
+ }
+ - (NSUInteger)doubleFPConfig { return 0; }
+-// supportsRaytracing is NO. An application that does not ask gets sizes of zero and no object.
+-- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+-    (void)descriptor;
+-    NM_V2_NOTE_UNSUPPORTED("ray tracing");
+-    return {};
+-}
+-- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
+-    (void)size;
+-    NM_V2_NOTE_UNSUPPORTED("ray tracing");
+-    return nil;
+-}
+-- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+-    (void)descriptor;
+-    NM_V2_NOTE_UNSUPPORTED("ray tracing");
+-    return nil;
+-}
+-- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size {
+-    (void)size;
+-    return {};
+-}
+-- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+-    (void)descriptor;
+-    return {};
+-}
+ // Metal's own MTLIOCommandQueue starts half this many threads. With zero nothing ever loads.
+ - (NSUInteger)maxIOCommandsInFlight { return 8; }
+ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+@@ -43197,15 +43211,15 @@ - (BOOL)supportsMSAAStencilResolve { return nm_v2_effective_sample_count(2) == 2
+ - (BOOL)supportsMSAAStencilResolveFilter { return nm_v2_effective_sample_count(2) == 2; }
+ - (BOOL)supportsGPUStatistics { return NO; }
+ - (BOOL)supportsPerformanceStateAssertion { return NO; }
+-- (BOOL)supportsHeapAccelerationStructureAllocation { return NO; }
+-- (BOOL)supportsRayTracingPerPrimitiveData { return NO; }
+-- (BOOL)supportsRayTracingIndirectInstanceAccelerationStructureBuild { return NO; }
+-- (BOOL)supportsRayTracingExtendedVertexFormats { return NO; }
+-- (BOOL)supportsRayTracingMultiLevelInstancing { return NO; }
+-- (BOOL)supportsRayTracingICBs { return NO; }
+-- (BOOL)supportsRayTracingGPUTableUpdateBuffers { return NO; }
+-- (BOOL)supportsRayTracingBuffersFromTables { return NO; }
+-- (BOOL)supportsRayTracingCurves { return NO; }
++- (BOOL)supportsHeapAccelerationStructureAllocation { return nm_rt_enabled(); }
++- (BOOL)supportsRayTracingPerPrimitiveData { return nm_rt_enabled(); }
++- (BOOL)supportsRayTracingIndirectInstanceAccelerationStructureBuild { return nm_rt_enabled(); }
++- (BOOL)supportsRayTracingExtendedVertexFormats { return nm_rt_enabled(); }
++- (BOOL)supportsRayTracingMultiLevelInstancing { return nm_rt_enabled(); }
++- (BOOL)supportsRayTracingICBs { return nm_rt_enabled(); }
++- (BOOL)supportsRayTracingGPUTableUpdateBuffers { return nm_rt_enabled(); }
++- (BOOL)supportsRayTracingBuffersFromTables { return nm_rt_enabled(); }
++- (BOOL)supportsRayTracingCurves { return nm_rt_enabled(); }
+ 
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+     return nm_v2_new_visible_function_table((id<MTLDevice>)self, descriptor);
+@@ -43259,8 +43273,7 @@ - (id)newIndirectArgumentBufferLayoutWithStructType:(id)structType {
+                                                      alignHint:0u];
+ }
+ - (id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
+-    (void)descriptor;
+-    return nil;
++    return nm_rt_new_function_table((id<MTLDevice>)self, descriptor);
+ }
+ // -newSharedTextureWithDescriptor: / -newSharedTextureWithHandle: are left to _MTLDevice, which builds them on
+ // -copyIOSurfaceSharedTextureProperties: and -newTextureWithDescriptor:iosurface:plane: above.
+@@ -43444,6 +43457,9 @@ static void nm_v2_register_spi_protocols(void) {
+             {"NMV2Function", "MTLFunctionSPI"},
+             {"NMV2ResourceGroup", "MTLResourceGroupSPI"},
+             {"NMV2VisibleFunctionTable", "MTLResourceSPI"},
++            {"NMV2AccelerationStructure", "MTLResourceSPI"},
++            {"NMV2IntersectionFunctionTable", "MTLResourceSPI"},
++            {"NMV2IntersectionFunctionTable", "MTLIntersectionFunctionTableSPI"},
+             {"NMV2VisibleFunctionTable", "MTLVisibleFunctionTableSPI"},
+             {"NMV2ResidencySet", "MTLResidencySetSPI"},
+         };
+@@ -43969,4 +43985,6 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+ 
+ #pragma clang diagnostic pop
+ 
++#define NM_X1E_RAYTRACING_IMPLEMENTATION 1
++#include "X1ERayTracing.hpp"
+ #include "X1EFreeWakeup.hpp"
