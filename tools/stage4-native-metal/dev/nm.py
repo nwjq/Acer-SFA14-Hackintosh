@@ -205,8 +205,9 @@ def configure(lane):
     out = lane / 'out'
     out.mkdir(exist_ok=True)
     env, arrays = flags(lane)
-    # An Mesa library built with every patch of ../patches. The first build directory predates the gradient fix.
-    ir3 = Path(os.environ.get('X1E_IR3', WORK / 'dev31/libgrad.a'))
+    # An Mesa library built with every patch of ../patches. The first build directory predates the spill
+    # and gradient fixes.
+    ir3 = Path(os.environ.get('X1E_IR3', WORK / 'ir3-index/libfreedreno_ir3.a'))
     if not ir3.exists():
         ir3 = METAL / 'build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a'
     native = lane / 'native'

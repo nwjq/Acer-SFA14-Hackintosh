@@ -333,7 +333,7 @@ index c7430bd..95d2ec4 100644
 +      return 0;
 +   }
 +   if (a->ssa != b->ssa)
-+      return ((uintptr_t)a->ssa < (uintptr_t)b->ssa) ? -1 : 1;
++      return (a->ssa->index < b->ssa->index) ? -1 : 1;
 +   if (a->chan != b->chan)
 +      return (a->chan < b->chan) ? -1 : 1;
 +   return 0;
