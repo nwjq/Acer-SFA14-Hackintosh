@@ -2997,7 +2997,9 @@ static void noteWaitTimeout(uint32_t target, uint64_t timeoutNs)
               static_cast<unsigned long long>(gCp.irqTotal), static_cast<unsigned long long>(gCp.irqFence),
               static_cast<unsigned long long>(gCp.slowWaits), asleep, gx.on);
     }
-    if (timeoutNs >= 500000000ULL && gCp.recoverEnabled &&
+    // Only the client's word stands for a fence that nobody has submitted. It is no sign of a hang, and a reset would hit everyone.
+    const bool submitted = static_cast<int32_t>(static_cast<uint32_t>(gCp.seqno) - target) >= 0;
+    if (timeoutNs >= 500000000ULL && gCp.recoverEnabled && submitted &&
         static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0 && !recoverHungGpuLocked("fence timeout"))
         markContextLostLocked();
     IOLockUnlock(gCp.lock);

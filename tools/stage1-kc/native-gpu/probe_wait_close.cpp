@@ -39,7 +39,7 @@ static bool status(io_connect_t c, NativeAdrenoAbiStatus &out)
     return !IOConnectCallStructMethod(c, NativeAdrenoMethodGetStatus, nullptr, 0, &out, &n);
 }
 
-// Nobody has submitted this one. Under 500 ms the driver takes no hang for granted and resets nothing.
+// Nobody has submitted this one. For work that was submitted, a wait of 500 ms that runs out means a hang and a reset.
 static constexpr uint64_t kNever = 1ULL << 30;
 
 int main(int argc, char **argv)
@@ -95,8 +95,9 @@ int main(int argc, char **argv)
     }
     check("50 programs ended in a wait", ended == 50);
 
+    check("a wait of 600 ms runs out", wait(c, kNever, 600000000ULL) == kIOReturnTimeout);
     check("status", status(c, after));
-    check("no reset, no fault", before.faults == after.faults);
+    check("no reset, no fault", before.faults == after.faults && before.suspends == after.suspends);
     IOServiceClose(c);
     std::printf("RESULT: %s\n", wrong ? "FAIL" : "PASS");
     return wrong != 0;
