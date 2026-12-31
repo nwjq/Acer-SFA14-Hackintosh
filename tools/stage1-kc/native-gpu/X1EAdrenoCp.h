@@ -24,12 +24,18 @@ IOReturn x1eGpuRemapClientPagesNonCoherent(uint64_t iova, IOMemoryDescriptor *md
 void     x1eGpuUnmapClientPages(uint64_t iova, uint64_t bytes);
 void     x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
                                         IOMemoryDescriptor *md, bool readOnly);
-void     x1eGpuFlushPendingTlb();
+// now: come back when the memory is free, before a sleep and when a client goes. Otherwise a thread call may do that part.
+void     x1eGpuFlushPendingTlb(bool now = true);
+// cancelled: set by a client that goes away, see x1eGpuWakeSubmitters(). Such a submission returns kIOReturnAborted.
 IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                          uint32_t count, uint64_t *outFence,
                          uint64_t queueId = 0ULL, int32_t effPriority = -1,
                          uint32_t *outRing = nullptr, const uint64_t *writePages = nullptr,
-                         uint32_t writeCount = 0, bool writesComplete = false);
+                         uint32_t writeCount = 0, bool writesComplete = false,
+                         const bool *cancelled = nullptr);
+void     x1eGpuWakeSubmitters();
+namespace x1e_gpu { struct ClientFences; }
+bool     x1eGpuDrainFences(const x1e_gpu::ClientFences &fences); // until the GPU is done with a client's work
 IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs, bool tellLost = false); // whether a reset took the work
 uint64_t x1eGpuLastSubmittedFence();
 #if X1E_POWER_LAB
@@ -106,6 +112,8 @@ struct X1EGpuTlbStats {
     uint64_t batchOverlapFlushes;
     uint32_t pendingCount;
     uint64_t pendingBytes;
+    uint64_t laterBatches;  // given back in the background, so far
+    uint64_t laterBytes;    // and not yet
 };
 void     x1eGpuGetTlbStats(X1EGpuTlbStats *out);
 bool     x1eGpuGetTlbVa();

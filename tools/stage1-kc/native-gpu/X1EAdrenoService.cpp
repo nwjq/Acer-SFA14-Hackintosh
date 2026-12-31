@@ -12,6 +12,7 @@
 #endif
 #include "X1EAdrenoPreempt.h"
 #include "NativeAdrenoABI.h"
+#include "X1EClientDrain.h"
 #include "X1EFrameHold.h"
 #include "X1EHandleIndex.h"
 #include "X1EPlatformShared.h"
@@ -59,6 +60,8 @@ static uint64_t gPerfImports    = 0;
 static uint64_t gPerfAllocs     = 0;
 static uint64_t gPerfManifestSubmits = 0;
 static uint64_t gPerfManifestFlexSubmits = 0;
+static uint64_t gPerfManifestTooMany = 0;      // submissions whose access list was cut short
+static uint64_t gPerfManifestUnresolved = 0;   // submissions with an import the plugin could not resolve
 static uint64_t gPerfStatusPageMaps  = 0;
 // Activity Monitor / IOAccelerator PerformanceStatistics counters
 static uint64_t gLiveAllocBytes = 0;
@@ -94,6 +97,7 @@ static IOLock *gScanoutUbwcLock = nullptr;
 static x1e_gpu::FrameHoldTable gFrameHold{};
 static IOLock *gFrameHoldLock = nullptr;
 static uint64_t gFrameHoldOpened, gFrameHoldWaits, gFrameHoldWaitNs, gFrameHoldWaitMaxNs, gFrameHoldLate;
+static uint64_t gCloses, gCloseWaits, gCloseWaitMaxNs, gCloseGaveUp;   // clients that went away, and with work in flight
 
 static void closeFrameHolds(uint64_t clientId)
 {
@@ -292,7 +296,7 @@ static void maybeLogGpuPerf()
     X1EGpuTlbStats tlbs{};
     x1eGpuGetTlbStats(&tlbs);
     if (tlbs.pendingCount > 0u)
-        x1eGpuFlushPendingTlb();
+        x1eGpuFlushPendingTlb(false);
     char sb[256];
     ScanWatch s{};
     scanWatchFormat(sb, sizeof(sb), &s);
@@ -421,6 +425,7 @@ public:
                       OSDictionary *properties) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override;
     IOReturn clientClose() override;
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *dispatch, OSObject *target,
@@ -456,6 +461,16 @@ private:
     int32_t  fPriorityFg = -1;
     int32_t  fPriorityBg = -1;
     bool     fIsWindowServer = false;
+    // IOKit locks nothing around the calls of this client: a driver that links against IOSurface does not get the default lock.
+    // Whoever touches the state of the client holds fGate shared and has found fClosing false. Lives as long as the object,
+    // calls can still come in after stop(). Never held during a wait that lasts as long as an app likes.
+    IORWLock *fGate = nullptr;
+    bool     fClosing = false;
+    x1e_gpu::ClientFences fFences;
+    bool enterCall();
+    void leaveCall() { IORWLockUnlock(fGate); }
+    void shutDown();
+    void releaseClientStorage();
     void publishVa(bool force);
     void dumpVaLocked(const char *why);
     void accountUnmapLocked(ClientBo *bo);
@@ -466,6 +481,7 @@ private:
     void detachBoSlotLocked(ClientBo *bo, DetachedBo &out);
     void cleanupAllBos();
     IOReturn dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
+    IOReturn runAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
 };
 
 OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, IOService)
@@ -648,9 +664,10 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
     }
     fClientId = __atomic_fetch_add(&gNextClientId, 1ULL, __ATOMIC_RELAXED);
     fLock = IOLockAlloc();
+    fGate = IORWLockAlloc();
     fBos = static_cast<ClientBo *>(IOMallocZero(sizeof(ClientBo) * kMaxClientBos));
     fHandleIndex = static_cast<X1EHandleIndex *>(IOMallocZero(sizeof(X1EHandleIndex)));
-    if (!fLock || !fBos || !fHandleIndex)
+    if (!fLock || !fGate || !fBos || !fHandleIndex)
         return false;
     fHandleIndex->clear();
     // Assign a recyclable 1 GiB VA slice within 39-bit TTBR0 (slots 1..64) so
@@ -864,12 +881,64 @@ void NativeAdrenoUserClient::cleanupAllBos()
     }
     x1eGpuFlushPendingTlb();
     unbindScanoutUbwcByClient(cid);
-    closeFrameHolds(cid);
+}
+
+bool NativeAdrenoUserClient::enterCall()
+{
+    if (!fGate) return false;
+    IORWLockRead(fGate);
+    if (!__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE)) return true;
+    IORWLockUnlock(fGate);
+    return false;
+}
+
+// Refuses new calls, waits for the ones under way and for the GPU, then takes the mappings down. The second time there is nothing
+// left to do. Without this the GPU of a killed program ran into unmapped memory and needed a reset.
+void NativeAdrenoUserClient::shutDown()
+{
+    if (!fGate) return;
+    const bool again = __atomic_exchange_n(&fClosing, true, __ATOMIC_ACQ_REL);
+    x1eGpuWakeSubmitters();
+    IORWLockWrite(fGate);
+    IORWLockUnlock(fGate);
+    // From here on nobody else uses the client. The display need not wait for frames that will not come.
+    closeFrameHolds(fClientId);
+    const uint64_t begin = mach_absolute_time();
+    const bool finished = x1eGpuDrainFences(fFences);
+    if (!again) {
+        uint64_t took = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - begin, &took);
+        __atomic_fetch_add(&gCloses, 1ULL, __ATOMIC_RELAXED);
+        if (!finished) __atomic_fetch_add(&gCloseGaveUp, 1ULL, __ATOMIC_RELAXED);
+        if (took >= 50000ULL) __atomic_fetch_add(&gCloseWaits, 1ULL, __ATOMIC_RELAXED);
+        uint64_t most = __atomic_load_n(&gCloseWaitMaxNs, __ATOMIC_RELAXED);
+        while (took > most && !__atomic_compare_exchange_n(&gCloseWaitMaxNs, &most, took, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        }
+        if (took >= 1000000000ULL)
+            IOLog("[x1e-gpu] client %llu had to wait %llu ms for its work before it could go\n", fClientId, took / 1000000ULL);
+    }
+    cleanupAllBos();
 }
 
 void NativeAdrenoUserClient::stop(IOService *provider)
 {
-    cleanupAllBos();
+    shutDown();
+    releaseClientStorage();
+    IOUserClient::stop(provider);
+}
+
+void NativeAdrenoUserClient::free()
+{
+    releaseClientStorage();     // one that never started
+    if (fGate) {
+        IORWLockFree(fGate);
+        fGate = nullptr;
+    }
+    IOUserClient::free();
+}
+
+void NativeAdrenoUserClient::releaseClientStorage()
+{
     if (fSliceIdx && gSliceLock) {
         IOLockLock(gSliceLock);
         gSliceBitmap &= ~(1ULL << (fSliceIdx - 1u));
@@ -888,12 +957,11 @@ void NativeAdrenoUserClient::stop(IOService *provider)
         IOLockFree(fLock);
         fLock = nullptr;
     }
-    IOUserClient::stop(provider);
 }
 
 IOReturn NativeAdrenoUserClient::clientClose()
 {
-    cleanupAllBos();
+    shutDown();
     terminate();
     return kIOReturnSuccess;
 }
@@ -941,17 +1009,18 @@ IOReturn NativeAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
         return kIOReturnSuccess;
     }
 
+    if (!enterCall()) return kIOReturnNotOpen;
     IOLockLock(fLock);
     ClientBo *bo = findBoByTokenLocked(type);
-    if (!bo || bo->imported || !bo->md) {
-        IOLockUnlock(fLock);
-        return kIOReturnNotFound;
+    const bool found = bo && !bo->imported && bo->md;
+    if (found) {
+        bo->md->retain();
+        *memory = bo->md;
+        *options = kIOMapCopybackCache;
     }
-    bo->md->retain();
-    *memory = bo->md;
-    *options = kIOMapCopybackCache;
     IOLockUnlock(fLock);
-    return kIOReturnSuccess;
+    leaveCall();
+    return found ? kIOReturnSuccess : kIOReturnNotFound;
 }
 
 IOReturn NativeAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
@@ -982,6 +1051,16 @@ IOReturn NativeAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMet
 }
 
 IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
+{
+    if (selector == NativeAdrenoMethodWaitFence)    // uses nothing of the client, and may take 30 s
+        return runAbiMethod(selector, args);
+    if (!enterCall()) return kIOReturnNotOpen;
+    const IOReturn ret = runAbiMethod(selector, args);
+    leaveCall();
+    return ret;
+}
+
+IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
 {
     switch (selector) {
     case NativeAdrenoMethodQuery: {
@@ -1398,6 +1477,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
         const NativeAdrenoAbiSubmitAccess *accesses = nullptr;
         uint32_t accessCount = 0;
         bool writesComplete = false;
+        uint32_t manifestFlags = 0;
         bool writesSurface = false;
         if (selector == NativeAdrenoMethodSubmitManifestFlex) {
             if (args->structureInputSize < sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) ||
@@ -1421,7 +1501,8 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                 raw + sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) +
                 static_cast<size_t>(hdr->buffer_count) * sizeof(NativeAdrenoAbiSubmitBuffer));
             accessCount = hdr->access_count;
-            writesComplete = true;
+            manifestFlags = hdr->manifest_flags;
+            writesComplete = x1e_gpu::manifestListsAllWrites(manifestFlags);
             bufferCount   = hdr->buffer_count;
             queue         = hdr->queue;
             waitFence     = hdr->wait_fence;
@@ -1437,7 +1518,8 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                 return kIOReturnBadArgument;
             accesses = m->accesses;
             accessCount = m->access_count;
-            writesComplete = true;
+            manifestFlags = m->manifest_flags;
+            writesComplete = x1e_gpu::manifestListsAllWrites(manifestFlags);
             submitBufs    = m->base.buffers;
             bufferCount   = m->base.buffer_count;
             queue         = m->base.queue;
@@ -1456,10 +1538,18 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
             waitTimeoutNs = in->wait_timeout_ns;
         }
         auto *out = static_cast<NativeAdrenoAbiSubmitReply *>(args->structureOutput);
+        if (manifestFlags & x1e_gpu::kManifestTooMany)
+            __atomic_fetch_add(&gPerfManifestTooMany, 1ULL, __ATOMIC_RELAXED);
+        if (manifestFlags & x1e_gpu::kManifestUnresolved)
+            __atomic_fetch_add(&gPerfManifestUnresolved, 1ULL, __ATOMIC_RELAXED);
         if (!bufferCount || bufferCount > NativeAdrenoAbiMaxBuffers)
             return kIOReturnBadArgument;
         if (waitFence) {
-            IOReturn wr = x1eGpuWaitFence(waitFence, waitTimeoutNs);
+            // As long as the app likes, so not inside the gate. Nothing of the client has been looked at yet.
+            leaveCall();
+            const IOReturn wr = x1eGpuWaitFence(waitFence, waitTimeoutNs);
+            IORWLockRead(fGate);
+            if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE)) return kIOReturnNotOpen;
             if (wr != kIOReturnSuccess) return wr;
         }
         uint64_t iovas[NativeAdrenoAbiMaxBuffers];
@@ -1521,8 +1611,9 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
             }
         }
         IOReturn ret = x1eGpuSubmitIbs(iovas, dwords, bufferCount, &fence, queueId, effPriority,
-                                     &ringIdx, writePas, writeCount, writesComplete);
+                                     &ringIdx, writePas, writeCount, writesComplete, &fClosing);
         if (ret == kIOReturnSuccess) {
+            fFences.note(ringIdx, fence);
             if (writesSurface) {
                 IOLockLock(fLock);
                 for (uint32_t index = 0; index < accessCount; ++index) {
@@ -2359,9 +2450,9 @@ void x1eAdrenoServiceRefreshTelemetry()
     svc->setProperty("X1EGpuPtL2Blocks", ptL2Blocks, 64);
     X1EGpuTlbStats tlbs{};
     x1eGpuGetTlbStats(&tlbs);
-    char tb[256];
+    char tb[288];
     snprintf(tb, sizeof(tb),
-             "va=%u vaCalls=%llu vaPages=%llu all=%llu syncPolls=%llu maxPoll=%llu batch=%u bFlush=%llu bDrain=%llu bOvl=%llu pend=%u(%lluM)",
+             "va=%u vaCalls=%llu vaPages=%llu all=%llu syncPolls=%llu maxPoll=%llu batch=%u bFlush=%llu bDrain=%llu bOvl=%llu pend=%u(%lluM) later=%llu(%lluM)",
              tlbs.tlbVaEnabled ? 1u : 0u,
              static_cast<unsigned long long>(tlbs.tlbVaCalls),
              static_cast<unsigned long long>(tlbs.tlbVaPages),
@@ -2373,8 +2464,17 @@ void x1eAdrenoServiceRefreshTelemetry()
              static_cast<unsigned long long>(tlbs.batchDrained),
              static_cast<unsigned long long>(tlbs.batchOverlapFlushes),
              tlbs.pendingCount,
-             static_cast<unsigned long long>(tlbs.pendingBytes >> 20));
+             static_cast<unsigned long long>(tlbs.pendingBytes >> 20),
+             static_cast<unsigned long long>(tlbs.laterBatches),
+             static_cast<unsigned long long>(tlbs.laterBytes >> 20));
     svc->setProperty("X1EGpuTlb", tb);
+    char cb[96];
+    snprintf(cb, sizeof(cb), "closed=%llu waited=%llu maxUs=%llu gaveUp=%llu", __atomic_load_n(&gCloses, __ATOMIC_RELAXED),
+             __atomic_load_n(&gCloseWaits, __ATOMIC_RELAXED), __atomic_load_n(&gCloseWaitMaxNs, __ATOMIC_RELAXED) / 1000ULL,
+             __atomic_load_n(&gCloseGaveUp, __ATOMIC_RELAXED));
+    svc->setProperty("X1EGpuClose", cb);
+    svc->setProperty("X1EGpuManifestTooMany", __atomic_load_n(&gPerfManifestTooMany, __ATOMIC_RELAXED), 64);
+    svc->setProperty("X1EGpuManifestUnresolved", __atomic_load_n(&gPerfManifestUnresolved, __ATOMIC_RELAXED), 64);
 
     X1EGpuFuseInfo fi{};
     x1eGmuGetFuseInfo(&fi);
