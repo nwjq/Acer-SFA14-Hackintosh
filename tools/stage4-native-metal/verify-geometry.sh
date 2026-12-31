@@ -3,7 +3,9 @@
 # Run on an Apple GPU Mac with the macOS 27 SDK. Pass the command that
 # executes a shell string on the X1E, e.g. bash verify-geometry.sh ssh acer
 # The default is a small daily core. --with mesh,tile adds related probes,
-# and --all runs the full baseline.
+# and --all runs the full baseline. --candidate DRIVER LOADER, given first,
+# tests a driver binary that is not installed. dev/nm.py suite passes it.
+# X1E_GPU_LOCK names a lock file on the X1E for machines shared by several tests.
 set -euo pipefail
 # Every probe the suite knows. The other lists only select from this one.
 all_probes=(geometry stage_input strides tessellation mesh tile counters icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes bf16_buffers simd_matrix mps_matrix visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores cubes bounds pairs mip_writes_threadgroup
@@ -12,10 +14,20 @@ all_probes=(geometry stage_input strides tessellation mesh tile counters icb cop
 core_probes=(geometry copybuf group_sizes argument_buffers srgb video420 avatars)
 usage() {
     if [ "$#" -gt 0 ]; then echo "$1" >&2; fi
-    echo 'usage: bash verify-geometry.sh [--all | --with NAME[,NAME...]] ssh HOST' >&2
+    echo 'usage: bash verify-geometry.sh [--candidate DRIVER LOADER] [--all | --with NAME[,NAME...]] ssh HOST' >&2
     echo "probes: ${all_probes[*]}" >&2
     exit 2
 }
+candidate=
+loader=
+if [ "${1:-}" = --candidate ]; then
+    candidate=${2:-}
+    loader=${3:-}
+    if ! [ -f "$candidate" ] || ! [ -f "$loader" ]; then usage 'Candidate or loader not found'; fi
+    candidate=$(cd "$(dirname "$candidate")" && pwd)/$(basename "$candidate")
+    loader=$(cd "$(dirname "$loader")" && pwd)/$(basename "$loader")
+    shift 3
+fi
 mode=core
 wanted=" ${core_probes[*]} "
 case "${1:-}" in
@@ -49,10 +61,12 @@ for probe in "${all_probes[@]}"; do
 done
 printf 'Mode: %s, %d of %d programs selected\n' "$mode" "${#probes[@]}" "${#all_probes[@]}"
 here=$(cd "$(dirname "$0")" && pwd)
+sources=${NM_PROBES:-$here/probes}
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 references=()
+compiles=()
 for probe in "${probes[@]}"; do
     # Images written on the Apple GPU and compared on the X1E.
     case "$probe" in
@@ -68,14 +82,34 @@ for probe in "${probes[@]}"; do
         flags+=(-framework AppKit -framework SceneKit -Wno-deprecated-declarations)
     fi
     xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc "${flags[@]}" \
-        "$here/probes/$probe.mm" -o "$probe"
+        "$sources/$probe.mm" -o "$probe" &
+    compiles+=("$!")
+    # Six compilers at a time.
+    if [ "${#compiles[@]}" -ge 6 ]; then
+        wait "${compiles[0]}"
+        compiles=("${compiles[@]:1}")
+    fi
 done
+for compile in "${compiles[@]}"; do wait "$compile"; done
+extra=()
+if [ -n "$candidate" ]; then
+    cp "$candidate" candidate
+    cp "$loader" loader.dylib
+    extra=(candidate loader.dylib)
+fi
 cat > run <<'SCRIPT'
 set -euo pipefail
 total=0
 # Arguments are write or check, then the selected probes. run and run_cases
 # skip the others, so the list of checks below needs no conditions for them.
 programs=" ${*:2} "
+if [ "$1" = check ] && [ -f candidate ]; then
+    # The loader stops a program that would still use the installed driver.
+    # Its shaders stay out of the cache, which only knows released revisions.
+    export NM_CANDIDATE="$PWD/candidate" DYLD_INSERT_LIBRARIES="$PWD/loader.dylib"
+    export NATIVE_METAL_DISABLE_DISK_CACHE=1 NATIVE_ADRENO_METAL_FORCE_PUBLISH=1
+    echo 'Driver: candidate, not installed'
+fi
 selected() {
     case "$programs" in *" $1 "*) return 0 ;; esac
     return 1
@@ -272,10 +306,12 @@ fi
 printf 'Passed %d cases (%s)\n' "$total" "$1"
 SCRIPT
 bash run write "${probes[@]}"
-COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run "${references[@]}" | gzip -1 |
+COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run "${references[@]}" ${extra[@]+"${extra[@]}"} | gzip -1 |
     "$@" 'set -euo pipefail
         work=$(mktemp -d "${TMPDIR:-/tmp}/metal-check.XXXXXXXX")
         trap '\''rm -rf -- "$work"'\'' EXIT
         cd "$work"
         gzip -dc | tar -xf -
+        lock='"${X1E_GPU_LOCK:-}"'
+        if [ -n "$lock" ]; then exec 9>"$HOME/$lock"; /usr/bin/lockf -t 1800 9; fi
         bash run check '"${probes[*]}"
