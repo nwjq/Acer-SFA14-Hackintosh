@@ -1,0 +1,27 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -852,11 +852,19 @@ static inline BOOL nm_v2_use_argument_handles() {
+     return enabled;
+ }
+ 
+-// Honor the requested sample count. Keep the old single-sample path
+-// available to processes that explicitly request lower bandwidth.
++// Honor the requested sample count, except in programs that show a map. VectorKit draws several hundred overlapping
++// pieces of a map a frame with four samples, which keeps this GPU busy for 62 ms instead of 18 and halves the frame rate.
++// NATIVE_METAL_SINGLE_SAMPLE=1 or 0 decides for any program. The answer holds for the life of the process, as textures
++// and pipelines have to agree.
+ static inline BOOL nm_v2_single_sample_enabled(void) {
+-    const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+-    return env && strcmp(env, "1") == 0;
++    static const BOOL enabled = []() -> BOOL {
++        const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
++        if (env && (env[0] == '0' || env[0] == '1') && !env[1]) return env[0] == '1';
++        void *map = dlopen("/System/Library/PrivateFrameworks/VectorKit.framework/Versions/A/VectorKit", RTLD_LAZY | RTLD_NOLOAD);
++        if (map) dlclose(map);
++        return map != nullptr;
++    }();
++    return enabled;
+ }
+ static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested) {
+     const NSUInteger s = requested ? requested : 1;
