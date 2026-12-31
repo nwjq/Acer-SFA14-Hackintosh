@@ -1,0 +1,50 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -128,6 +128,7 @@ struct LoweredReflectionMeta {
+     bool uses_subgroups = false;
+     bool uses_shared_mem = false;
+     bool uses_simdgroup_matrix = false;
++    bool uses_ray_tracing = false;
+ };
+ 
+ struct LoweringResult {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -7270,6 +7270,7 @@ private:
+     }
+ 
+     bool lower_raytracing(const std::string &name, uint32_t tid, const std::vector<AirVal> &args, AirVal &out) {
++        meta_.uses_ray_tracing = true;
+         std::vector<x1e_rt::Value> in(args.size());
+         for (size_t i = 0; i < args.size(); ++i) {
+             in[i].ssa = args[i].ssa;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -21,7 +21,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v95-x1e-rt-size+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v96-x1e-rt-long+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -4362,7 +4362,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     if (v->frag_face)              refl.flags |= NM_AIR_REFL_FRAG_FACE;
+     if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;
+     if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
+-    if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
++    // Above 124 blocks of 128 bytes the X1-85 fetches instructions in another way, and waves that are at different
++    // places of a traversal evict the code of each other. They take turns then, which saves 14 to 45 % of the
++    // time. Not for other shaders: loops longer than the cache get up to 2.4 times slower that way.
++    const bool long_traversal = res.meta.uses_ray_tracing && v->instrlen > 124u;
++    if (entry.stage == AirStage::Compute && (v->cs.round_robin_mode || long_traversal)) refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
+     if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
+     if (entry.stage == AirStage::Compute) {
+         refl.flags |= (ubo_div_refl.flags & (NM_AIR_REFL_CS_WGS_IDIV | NM_AIR_REFL_CS_WGS_LOOP));

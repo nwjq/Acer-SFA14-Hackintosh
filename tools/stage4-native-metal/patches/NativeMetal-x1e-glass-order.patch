@@ -1,0 +1,171 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -934,10 +934,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool last_pr_en = false;
+         uint32_t last_pr_idx = 0u;
+         bool indirect_wfm_done = false;
+-        // SYSMEM pass in mode >= 9 (begun with NO_FLUSH): draws whose shader reads the colour
+-        // attachment still need per-overlap flushing to stay in primitive order.
+-        bool sysmem_fb_order_toggle = false;
+-        bool sysmem_fb_order_active = false;
++        // SYSMEM pass in mode >= 9 or GMEM pass with fetch_in_gmem (begun with NO_FLUSH): draws whose shader
++        // reads the colour attachment still need per-overlap flushing to stay in primitive order.
++        bool fb_order_toggle = false;
++        a6xx_single_prim_mode fb_order_mode = NO_FLUSH;
+         NmSysmemLrzState lrz{};
+         bool pipe_has_a2c_or_sample_shading = false;
+         bool pipe_base_late_z = false;
+@@ -1261,18 +1261,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         }
+     };
+ 
+-    const auto set_sysmem_fb_order = [](IbWriter &w, PassInnerState &pstate, bool on) -> NmEmitStatus {
+-        if (!pstate.sysmem_fb_order_toggle || pstate.sysmem_fb_order_active == on) return NM_EMIT_OK;
++    const auto set_fb_order = [](IbWriter &w, PassInnerState &pstate, a6xx_single_prim_mode mode) -> NmEmitStatus {
++        if (!pstate.fb_order_toggle || pstate.fb_order_mode == mode) return NM_EMIT_OK;
+         const auto gras_sc = GRAS_SC_CNTL(
+             A7XX,
+-            .single_prim_mode = on ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
++            .single_prim_mode = mode,
+             .raster_mode = TYPE_TILED,
+             .raster_direction = LR_TB,
+             .sequenced_thread_distribution = DIST_SCREEN_COORD,
+             .ccusinglecachelinesize = 2,
+         );
+         const NmEmitStatus rs = w.emit_reg32(gras_sc);
+-        if (rs == NM_EMIT_OK) pstate.sysmem_fb_order_active = on;
++        if (rs == NM_EMIT_OK) pstate.fb_order_mode = mode;
+         return rs;
+     };
+ 
+@@ -1448,7 +1448,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+                 const bool ordered = (rp_pl.fs_flags & NM_FS_FLAG_RASTER_ORDER) != 0u;
+-                rs = set_sysmem_fb_order(dst_writer, pstate, reads_fb || ordered);
++                // A barrier precedes every draw that reads the framebuffer, so only primitives of the same draw can still
++                // depend on each other, and only through an attachment that the draw both reads and writes. Half of the
++                // draws of CoreAnimation's vibrancy read color(0) and write color(1), and need no ordering. The rest take
++                // FLUSH_PER_OVERLAP. The _AND_OVERWRITE variant made a small glass tile take twice as long; it is for
++                // a6xx, whose UBWC flag cache is not coherent (Mesa: has_coherent_ubwc_flag_caches, set for all a7xx).
++                uint32_t written = 0u;
++                if (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u) {
++                    for (uint32_t i = 0u; i < mrt_ext_ptr->mrt_count && i < 8u; ++i) {
++                        const auto &m = mrt_ext_ptr->mrts[i];
++                        if (m.pixel_format != NM_FMT_NONE && (m.color_write_mask & 0xFu) != 0u) written |= 1u << i;
++                    }
++                } else if (rp_pl.mrt0_format != NM_FMT_NONE && (rp_pl.color_write_mask & 0xFu) != 0u) {
++                    written = 1u;
++                }
++                const bool feedback = (((rp_pl.fs_flags >> 8u) & 0xFFu) & written) != 0u;
++                rs = set_fb_order(dst_writer, pstate,
++                                  ordered ? FLUSH_PER_OVERLAP_AND_OVERWRITE : feedback ? FLUSH_PER_OVERLAP : NO_FLUSH);
+                 if (rs != NM_EMIT_OK) return rs;
+                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
+                 // full path) dropped any earlier SB6_FS_TEX load, so reload it after this bind.
+@@ -2753,6 +2769,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     };
+ 
+                     NmA740GmemTilePlan plan{};
++                    bool fetch_in_gmem = false;
+                     uint32_t gmem_end_ci = hdr.command_count;
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
+@@ -2814,7 +2831,33 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // X1E_WS_PURE_SYSMEM_MODE4: route all legal 1x passes (incl. scissored & FB-fetch)
+                         // straight to SYSMEM + 3 MiB CCU, eliminating GMEM<->SYSMEM CCU mode flushes and
+                         // GMEM scratch-IB CPU encoding overhead on multi-window 3K/4K Liquid Glass.
+-                        if (x1eLiveEarly >= 4u && // X1E_SYSMEM_TURBO_ROUTE
++                        // Except for a large target that starts cleared and is read back once or twice, like the glass
++                        // behind a whole window: every pixel of the memoryless RGBA16F color(1) is written up to three
++                        // times, and in GMEM none of that reaches memory (1.43 instead of 1.67 ms at 2944x1648).
++                        // Each read costs a wait per tile, so many reads are faster in SYSMEM, and with three draws GMEM
++                        // gains nothing. With LOAD the pass may draw only a small part of its target, and GMEM would load
++                        // and store all of it.
++                        fetch_in_gmem = [&]() {
++                            if (x1eLiveEarly < 9u || rp.color_count != 2u || rp.has_depth_stencil || rp.sample_count > 1u ||
++                                rp.reserved > 1u || raster_order_feedback || resolve_mask != 0u || custom_samples ||
++                                !cur_pass_oq.slots.empty() || plan.total_tiles < 8u ||
++                                rp.colors[0].load_action != NM_LOAD_ACTION_CLEAR ||
++                                rp.colors[0].store_action != NM_STORE_ACTION_STORE ||
++                                rp.colors[1].load_action != NM_LOAD_ACTION_DONT_CARE ||
++                                rp.colors[1].store_action != NM_STORE_ACTION_DONT_CARE) {
++                                return false;
++                            }
++                            uint32_t reads = 0u, draws = 0u;
++                            for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
++                                const auto &c = commands[j];
++                                if (c.opcode == NM_CMD_DRAW_PRIMITIVES || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) draws += 1u;
++                                if (c.opcode != NM_CMD_BARRIER) continue;
++                                if (c.inline_args[0] != 1ULL || c.inline_args[1] != 0ULL) return false;
++                                reads += 1u;
++                            }
++                            return draws >= 6u && reads * plan.total_tiles <= 64u && scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u;
++                        }();
++                        if (x1eLiveEarly >= 4u && !fetch_in_gmem && // X1E_SYSMEM_TURBO_ROUTE
+                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                             !raster_order_feedback &&
+                             can_fallback_to_sysmem(rp)) {
+@@ -3020,6 +3063,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         tls_body_fb_load_offsets.clear();
+                         std::vector<uint32_t> &body_fb_load_offsets = tls_body_fb_load_offsets;
+                         PassInnerState gmem_pstate{};
++                        gmem_pstate.fb_order_toggle = fetch_in_gmem;
+                         gmem_pstate.rt_w = rp.render_width;
+                         gmem_pstate.rt_h = rp.render_height;
+                         gmem_pstate.ds_is_s8_only =
+@@ -3076,6 +3120,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             st = emit_render_pass_inner_cmd(body_scratch, j, true, gmem_pstate);
+                             if (st != NM_EMIT_OK) return st;
+                         }
++                        st = set_fb_order(body_scratch, gmem_pstate, NO_FLUSH); // for the next tile
++                        if (st != NM_EMIT_OK) return st;
+                         if (gmem_pstate.oq_hw_open && gmem_pstate.oq_slot_idx >= 0) {
+                             const uint64_t close_va = limits.oq_scratch_va +
+                                 static_cast<uint64_t>(gmem_pstate.oq_slot_idx) * 32ULL;
+@@ -3593,7 +3639,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // Record fused pass command spans [begin_ci, end_ci] (initial span is P1).
+                         uint32_t cur_end_ci = end_ci;
+                         bool cur_unsplittable = unsplittable;
+-                        if (oq_vis_va == 0ULL && cur_pass_oq.slots.empty() &&
++                        if (!fetch_in_gmem && oq_vis_va == 0ULL && cur_pass_oq.slots.empty() &&
+                             gmem_budget.combined_words + 64ULL <= eff_dw_limit &&
+                             unique_bos.size() <= limits.max_bo_refs_per_ib &&
+                             total_pass_relocs <= limits.max_relocs_per_ib &&
+@@ -4011,7 +4057,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             atomic_update_max(g_fb_guard_max_tiles, gmem_active_tiles);
+                             atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
+                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
+-                            if (!pre_vsc_fb_guard_disabled() &&
++                            if (!pre_vsc_fb_guard_disabled() && !fetch_in_gmem &&
+                                 gmem_active_tiles > 4u &&
+                                 (pass_draw_count >= 4u ||
+                                  fb_fetch_barrier_count >= 2u ||
+@@ -4333,7 +4379,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if (st != NM_EMIT_OK) return st;
+                             }
+                             const bool gmem_fb_order =
+-                                raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier;
++                                !fetch_in_gmem && (raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier);
+                             if (rp.has_depth_stencil) {
+                                 invalidate_lrz_va(rp.depth_stencil.va);
+                             }
+@@ -4863,7 +4909,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             if (st != NM_EMIT_OK) return st;
+                         }
+                     }
+-                    cur_pass_state.sysmem_fb_order_toggle = x1e_ws_gmem_live_mode() >= 9u;
++                    cur_pass_state.fb_order_toggle = x1e_ws_gmem_live_mode() >= 9u;
+                     cur_sysmem_active_rp = rp;
+                     cur_sysmem_active_rp_valid = (!rp.has_depth_stencil &&
+                                                   (rp.sample_count <= 1u) && (rp.color_count == 1u) &&
+@@ -5047,7 +5093,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 // The next pass may continue without a HW begin, so leave NO_FLUSH behind.
+-                st = set_sysmem_fb_order(writer, cur_pass_state, false);
++                st = set_fb_order(writer, cur_pass_state, NO_FLUSH);
+                 if (st != NM_EMIT_OK) return st;
+                 const uint32_t pass_id = static_cast<uint32_t>(cmd.inline_args[0]);
+                 const uint32_t resolve_cnt = static_cast<uint32_t>(std::popcount(active_sysmem_resolve_mask));
