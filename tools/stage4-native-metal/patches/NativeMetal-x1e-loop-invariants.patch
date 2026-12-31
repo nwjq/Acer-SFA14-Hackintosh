@@ -1,0 +1,306 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -8923,7 +8923,16 @@ private:
+                 idx.reduction_op = static_cast<unsigned>(rop);
+                 return _nir_build_exclusive_scan(&b_, c, idx);
+             };
+-            out.ssa = apply_per_comp(v, scan);
++            if (entry_.stage == AirStage::Compute) {
++                out.ssa = apply_per_comp(v, scan);
++                return true;
++            }
++            // Waves of other stages use ir3's scan over clusters as it is. When nothing follows it in its block, the branch
++            // out of its loop goes straight to the end of the if or loop around it, past threads parked in between (such as
++            // those in an else), and the wave falls apart. An addition of zero that no pass can see through (lanes
++            // are below 64 here) stays behind the scan. lower_simd_groups keeps compute kernels clear of this.
++            auto *zero = nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 64);
++            out.ssa = apply_per_comp(v, [&](nir_def *c) { return nir_iadd(&b_, scan(c), nir_u2uN(&b_, zero, c->bit_size)); });
+             return true;
+         }
+         // 3. Subgroup shuffles & broadcasts
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -21,7 +21,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v97-x1e-simd+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v98-x1e-loops+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <functional>
++#include <memory>
+ #include <queue>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -3979,6 +3980,94 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
+     return any_changed;
+ }
+ 
++static bool has_loop(const struct exec_list *list) {
++    foreach_list_typed (const nir_cf_node, node, node, list) {
++        if (node->type == nir_cf_node_loop) return true;
++        if (node->type != nir_cf_node_if) continue;
++        const nir_if *branch = nir_cf_node_as_if(node);
++        if (has_loop(&branch->then_list) || has_loop(&branch->else_list)) return true;
++    }
++    return false;
++}
++
++static nir_loop *loop_around(nir_block *block) {
++    for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent)
++        if (n->type == nir_cf_node_loop) return nir_cf_node_as_loop(n);
++    return nullptr;
++}
++
++static bool is_slow_alu(nir_op op) {
++    switch (op) {
++        case nir_op_frcp:
++        case nir_op_frsq:
++        case nir_op_fsqrt:
++        case nir_op_flog2:
++        case nir_op_fexp2:
++        case nir_op_fpow:
++        case nir_op_fdiv:
++        case nir_op_fsin:
++        case nir_op_fcos: return true;
++        default: return false;
++    }
++}
++
++// Moves reciprocals, roots, powers and the like out of loops when they do not change there, with what they are
++// computed from. Apple's compiler has done so where it could; what is left stands behind a condition in the loop, or
++// became a reciprocal of its own only in ir3_finalize_nir. After run_nm_licm of upstream NativeMetal cd6ba94 (MIT),
++// which moves all arithmetic. In 16,000 shaders of macOS that took threads from 213 of them, this from 11.
++static bool hoist_slow_alu(nir_shader *nir) {
++    static const bool off = []() {
++        const char *e = std::getenv("NM_AIR_LICM");
++        return e && e[0] == '0';
++    }();
++    if (off) return false;
++    // Such a shader may be compiled twice, which takes seconds for the longest ones.
++    if (nir_shader_get_entrypoint(nir)->ssa_alloc > 4000u) return false;
++    // Collects the arithmetic of `def` inside the loop. False when something else in the loop is needed.
++    std::vector<nir_instr *> found;
++    const std::function<bool(nir_def *, nir_loop *, unsigned)> constant = [&](nir_def *def, nir_loop *loop, unsigned depth) {
++        nir_instr *instr = nir_def_instr(def);
++        bool inside = false;
++        for (nir_cf_node *n = &instr->block->cf_node; n && !inside; n = n->parent) inside = n == &loop->cf_node;
++        if (!inside || instr->type == nir_instr_type_load_const) return true;
++        if (instr->type != nir_instr_type_alu || depth == 8) return false;
++        nir_alu_instr *alu = nir_instr_as_alu(instr);
++        for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
++            if (!constant(alu->src[i].src.ssa, loop, depth + 1)) return false;
++        found.push_back(instr);
++        return true;
++    };
++    bool any = false;
++    nir_foreach_function_impl(impl, nir) {
++        nir_foreach_block(block, impl) {
++            nir_loop *loop = loop_around(block);
++            nir_foreach_instr(instr, block) {
++                instr->pass_flags = 0;
++                if (!loop || instr->type != nir_instr_type_alu) continue;
++                nir_alu_instr *alu = nir_instr_as_alu(instr);
++                // What only combines moved values goes along, which takes no more registers.
++                bool wanted = is_slow_alu(alu->op);
++                for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
++                    wanted |= nir_def_instr(alu->src[i].src.ssa)->pass_flags == 1;
++                if (!wanted) continue;
++                found.clear();
++                if (!constant(&alu->def, loop, 0)) continue;
++                for (nir_instr *f : found) f->pass_flags = 1;
++                any = true;
++            }
++        }
++    }
++    if (!any) return false;
++    const bool progress = nir_opt_licm(nir, [](nir_instr *instr, nir_loop *, bool) {
++        return instr->pass_flags == 1 || instr->type == nir_instr_type_load_const;
++    });
++    if (progress) {
++        nir_opt_cse(nir);
++        nir_opt_dce(nir);
++    }
++    return progress;
++}
++
+ // Waves that can reach a control barrier together: A7xx allocates them in pairs.
+ static uint32_t barrier_waves(const struct ir3_compiler *compiler, uint32_t waves) {
+     return waves - waves % compiler->info->wave_granularity;
+@@ -4115,6 +4204,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+ 
+     struct ir3_shader_nir_options ir3_nir_opts{};
+     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
++    struct FreeNir { void operator()(nir_shader *n) const { ralloc_free(n); } };
++    std::unique_ptr<nir_shader, FreeNir> before_hoist(has_loop(&nir_shader_get_entrypoint(nir)->body) ? nir_shader_clone(nullptr, nir) : nullptr);
++    if (before_hoist) {
++        if (hoist_slow_alu(nir)) mark_nonuniform_bindless_accesses(before_hoist.get());
++        else before_hoist.reset();
++    }
+     // Again after finalize: it may rewrite resource intrinsics or create new divergent ones.
+     mark_nonuniform_bindless_accesses(nir);
+ 
+@@ -4230,31 +4325,6 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         s_single_on_spill &&
+         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
+         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
+-    avoid_fatal_barrier_check(compiler, nir, sh_opts);
+-    nir_shader *spill_retry_nir =
+-        eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
+-
+-    // ir3_shader_from_nir takes ownership of `nir`!
+-    struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
+-    if (!shader) {
+-        ralloc_free(nir);
+-        if (spill_retry_nir) ralloc_free(spill_retry_nir);
+-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+-        res.error_detail = "ir3_shader_from_nir returned null";
+-        return res;
+-    }
+-
+-    struct ir3_shader_key key{};
+-    struct ir3_shader_variant *v =
+-        ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
+-    if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
+-        ir3_shader_destroy(shader);
+-        if (spill_retry_nir) ralloc_free(spill_retry_nir);
+-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+-        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+-        return res;
+-    }
+-
+     static const bool s_cs_single_low_occ = []() {
+         const char *e = std::getenv("NM_AIR_CS_SINGLE_LOW_OCC");
+         return !e || !e[0] || e[0] != '0';
+@@ -4267,41 +4337,91 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         }
+         return 4u;
+     }();
+-    if (spill_retry_nir) {
+-        const bool try_low_occ = s_cs_single_low_occ && entry.stage == AirStage::Compute &&
+-                                 v->info.double_threadsize && v->info.max_waves <= s_low_occ_max_waves;
+-        if (v->info.double_threadsize && (v->pvtmem_size > 0u || try_low_occ)) {
+-            struct ir3_shader_options single_opts = sh_opts;
+-            single_opts.api_wavesize = IR3_SINGLE_ONLY;
+-            single_opts.real_wavesize = IR3_SINGLE_ONLY;
+-            struct ir3_shader *s2 = ir3_shader_from_nir(compiler, spill_retry_nir, &single_opts);
+-            spill_retry_nir = nullptr;
+-            if (s2) {
+-                struct ir3_shader_variant *v2 =
+-                    ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
+-                const bool better_spill = v2 && v2->pvtmem_size < v->pvtmem_size;
+-                const bool better_occ = v2 && v2->pvtmem_size <= v->pvtmem_size &&
+-                                        try_low_occ && v2->info.max_waves >= v->info.max_waves * 2u;
+-                if (v2 && v2->bin && v2->info.size > 0 && v2->info.sizedwords > 0 && (better_spill || better_occ)) {
+-                    if (s_log_fs_spill && entry.stage == AirStage::Fragment) {
+-                        std::fprintf(stderr,
+-                                     "[NM-AIR] FS-SINGLE-ON-SPILL fn=%s pvt=%u->%u regs=%d->%d instr=%u->%u\n",
+-                                     entry.func_name.c_str(), v->pvtmem_size, v2->pvtmem_size,
+-                                     v->info.max_reg + 1, v2->info.max_reg + 1,
+-                                     v->info.sizedwords / 2u, v2->info.sizedwords / 2u);
++    struct ir3_shader_key key{};
++    struct Compiled {
++        struct ir3_shader *shader = nullptr;
++        struct ir3_shader_variant *v = nullptr;
++        const char *error = nullptr;
++    };
++    // Takes ownership of `nir`.
++    auto compile = [&](nir_shader *nir) -> Compiled {
++        avoid_fatal_barrier_check(compiler, nir, sh_opts);
++        nir_shader *spill_retry_nir =
++            eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
++        struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
++        if (!shader) {
++            ralloc_free(nir);
++            if (spill_retry_nir) ralloc_free(spill_retry_nir);
++            return {nullptr, nullptr, "ir3_shader_from_nir returned null"};
++        }
++        struct ir3_shader_variant *v =
++            ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
++        if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
++            ir3_shader_destroy(shader);
++            if (spill_retry_nir) ralloc_free(spill_retry_nir);
++            return {nullptr, nullptr, "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary"};
++        }
++        if (spill_retry_nir) {
++            const bool try_low_occ = s_cs_single_low_occ && entry.stage == AirStage::Compute &&
++                                     v->info.double_threadsize && v->info.max_waves <= s_low_occ_max_waves;
++            if (v->info.double_threadsize && (v->pvtmem_size > 0u || try_low_occ)) {
++                struct ir3_shader_options single_opts = sh_opts;
++                single_opts.api_wavesize = IR3_SINGLE_ONLY;
++                single_opts.real_wavesize = IR3_SINGLE_ONLY;
++                struct ir3_shader *s2 = ir3_shader_from_nir(compiler, spill_retry_nir, &single_opts);
++                spill_retry_nir = nullptr;
++                if (s2) {
++                    struct ir3_shader_variant *v2 =
++                        ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
++                    const bool better_spill = v2 && v2->pvtmem_size < v->pvtmem_size;
++                    const bool better_occ = v2 && v2->pvtmem_size <= v->pvtmem_size &&
++                                            try_low_occ && v2->info.max_waves >= v->info.max_waves * 2u;
++                    if (v2 && v2->bin && v2->info.size > 0 && v2->info.sizedwords > 0 && (better_spill || better_occ)) {
++                        if (s_log_fs_spill && entry.stage == AirStage::Fragment) {
++                            std::fprintf(stderr,
++                                         "[NM-AIR] FS-SINGLE-ON-SPILL fn=%s pvt=%u->%u regs=%d->%d instr=%u->%u\n",
++                                         entry.func_name.c_str(), v->pvtmem_size, v2->pvtmem_size,
++                                         v->info.max_reg + 1, v2->info.max_reg + 1,
++                                         v->info.sizedwords / 2u, v2->info.sizedwords / 2u);
++                        }
++                        ir3_shader_destroy(shader);
++                        shader = s2;
++                        v = v2;
++                    } else {
++                        ir3_shader_destroy(s2);
+                     }
+-                    ir3_shader_destroy(shader);
+-                    shader = s2;
+-                    v = v2;
+-                } else {
+-                    ir3_shader_destroy(s2);
+                 }
++            } else {
++                ralloc_free(spill_retry_nir);
++                spill_retry_nir = nullptr;
+             }
+-        } else {
+-            ralloc_free(spill_retry_nir);
+-            spill_retry_nir = nullptr;
+         }
++        return {shader, v, nullptr};
++    };
++
++    Compiled chosen = compile(nir);
++    // Nothing to win back when as many threads as possible run and the code is short.
++    if (before_hoist && !(chosen.shader && chosen.v->pvtmem_size == 0u && chosen.v->instrlen <= 124u &&
++                          chosen.v->info.double_threadsize && chosen.v->info.max_waves >= compiler->info->max_waves)) {
++        // Values kept over a loop take registers. Not at the price of spilling, of fewer threads at once, or of
++        // leaving the 124 blocks of code that the X1-85 fetches fast.
++        const Compiled plain = compile(before_hoist.release());
++        const auto threads = [](const Compiled &c) { return c.v->info.max_waves * c.v->info.subgroup_size; };
++        if (!chosen.shader || (plain.shader && (chosen.v->pvtmem_size > plain.v->pvtmem_size || threads(chosen) < threads(plain) ||
++                                                (chosen.v->instrlen > 124u && plain.v->instrlen <= 124u)))) {
++            if (chosen.shader) ir3_shader_destroy(chosen.shader);
++            chosen = plain;
++        } else if (plain.shader) {
++            ir3_shader_destroy(plain.shader);
++        }
++    }
++    if (!chosen.shader) {
++        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
++        res.error_detail = chosen.error;
++        return res;
+     }
++    struct ir3_shader *shader = chosen.shader;
++    struct ir3_shader_variant *v = chosen.v;
+ 
+     // The largest group the chosen variant can run. Groups sized at dispatch are checked against it there.
+     uint32_t max_waves = v->info.max_waves;

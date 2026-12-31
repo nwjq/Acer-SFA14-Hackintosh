@@ -1,0 +1,545 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -481,7 +481,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmA740GmemClipRect *clip = nullptr,
+                                   bool disable_sample_counter = false,
+                                   const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
+-                                  const RasterRateTile *rate = nullptr); // replaces tx and ty
++                                  const RasterRateTile *rate = nullptr,
++                                  bool lrz_off = false); // replaces tx and ty
+ // Hardware binning: one pass over the geometry records which draws and primitives touch each tile, and
+ // the tiles then skip the rest. Every tile must select its stream after emit_gmem_tile_begin.
+ struct GmemBinning {
+@@ -513,6 +514,7 @@ struct GmemStreamBound {
+     uint64_t prim_pitch() const { return pitch(prim_bits, 0x20000u); }
+     uint64_t total_bytes() const { return 32u * (draw_pitch() + prim_pitch()) + 4096u; }
+ };
++void want_single_sample_streams(); // a pass with one sample would like stream memory in the next batches
+ // Lays the streams out in the memory, or returns false and asks for more (nm_pm4_a740_stream_memory).
+ bool place_gmem_streams(const GmemStreamBound &bound, uint64_t va, uint32_t bytes, GmemBinning &out);
+ NmEmitStatus emit_gmem_binning_begin(IbWriter &writer, const NmRenderPassBeginPayload &rp,
+@@ -624,7 +626,8 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                    const NmRenderPassBeginPayload &rp,
+                                    NmSysmemLrzState &lrz_out,
+                                    bool is_reuse = false,
+-                                   uint32_t saved_clear_depth_bits = 0u);
++                                   uint32_t saved_clear_depth_bits = 0u,
++                                   bool gmem = false); // also with several samples
+ // The a6xx_ztest_mode for the next draw.
+ uint32_t depth_plane_z_mode(const NmSysmemLrzState &lrz, const NmDepthStencilPayload &ds, bool ds_valid);
+ // Writes whatever the pipeline, the depth state or a query left dirty: the depth mode, then LRZ.
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -134,6 +134,8 @@ void nm_pm4_a740_release_borrowed(void);
+ /* Bytes of visibility stream memory that recent passes could use: 8, 16 or 32 MiB. Falls back to 8 MiB ten seconds
+  * after the last pass that needed more. */
+ uint32_t nm_pm4_a740_stream_memory(void);
++/* 1 while recent passes with one sample want that memory too. */
++uint32_t nm_pm4_a740_single_sample_streams(void);
+ 
+ /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
+ void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -134,6 +134,28 @@ char msaa_binning_mode() {
+     return mode;
+ }
+ 
++// The binning pass of a GMEM pass also fills LRZ, and the tiles reject what a later draw hides. NATIVE_METAL_GMEM_LRZ=0: no LRZ there.
++bool gmem_lrz_enabled() {
++    static const bool on = [] {
++        const char *v = std::getenv("NATIVE_METAL_GMEM_LRZ");
++        return !v || v[0] != '0';
++    }();
++    return on;
++}
++// NATIVE_METAL_TILE_SINGLE: passes with one sample in GMEM with visibility streams. 0 none, 1 (default) those that are likely to gain,
++// 2 every one that can (to measure). Not yet in the window server, whose passes have not been measured this way.
++char tile_single_mode() {
++    static const char mode = [] {
++        const char *e = std::getenv("NATIVE_METAL_TILE_SINGLE");
++        if (e && e[0]) return e[0];
++#if defined(__APPLE__)
++        if (const char *name = getprogname(); name && !std::strcmp(name, "WindowServer")) return '0';
++#endif
++        return '1';
++    }();
++    return mode;
++}
++
+ // NATIVE_METAL_LOG_MSAA=1: the first 400 multisampled passes, on stderr and in the system log.
+ bool log_msaa_wanted() {
+     static const bool on = [] { const char *e = std::getenv("NATIVE_METAL_LOG_MSAA"); return e && e[0] && e[0] != '0'; }();
+@@ -902,6 +924,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     }
+     struct PassInnerState {
+         bool pipe_bound = false;
++        bool lrz_in_gmem = false;
+         uint32_t cull_mode = NM_CULL_NONE;
+         bool front_cw = true;
+         bool multisample = false;
+@@ -1561,6 +1584,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                         }
+                     }
++                    // In GMEM a draw also hides what was drawn before it, so it has to write every target of the pass.
++                    if (pstate.lrz_in_gmem && any_color_written && (written | ~uint32_t(pstate.color_mask) | ~((1u << pstate.color_count) - 1u)) != ~0u) {
++                        blend_or_partial = true;
++                    }
+                     pstate.lrz.pipe_blend_reads_or_partial = blend_or_partial;
+                     pstate.lrz.pipe_all_color_writes_skipped = !any_color_written;
+                     pstate.lrz.dirty = true;
+@@ -2819,6 +2846,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+                     NmA740GmemTilePlan plan{};
+                     bool fetch_in_gmem = false;
++                    bool tile_single = false;
+                     uint32_t gmem_end_ci = hdr.command_count;
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
+@@ -2906,7 +2934,65 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                             return draws >= 6u && reads * plan.total_tiles <= 64u && scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u;
+                         }();
+-                        if (x1eLiveEarly >= 4u && !fetch_in_gmem && // X1E_SYSMEM_TURBO_ROUTE
++                        // One sample in GMEM: nothing but draws that the streams can describe, and no side effects.
++                        const char *not_tiled = [&]() -> const char * {
++                            if (rp.sample_count > 1u || tile_single_mode() == '0' || x1eLiveEarly < 4u) return "off";
++                            if (fetch_in_gmem || raster_order_feedback || scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u) return "framebuffer fetch";
++                            if (rp.reserved > 1u) return "layers";
++                            if (custom_samples) return "sample positions";
++                            if (!cur_pass_oq.slots.empty()) return "query";
++                            if (plan.total_tiles <= 2u) return "few tiles";
++                            uint32_t draws = 0u;
++                            for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
++                                const auto &c = commands[j];
++                                switch (c.opcode) {
++                                    case NM_CMD_BARRIER: return "barrier";
++                                    case NM_CMD_WRITE_TIMESTAMP: return "timestamp";
++                                    case NM_CMD_WAIT_FENCE: case NM_CMD_SIGNAL_FENCE: if (c.inline_args[0] != 0ULL) return "event"; break;
++                                    case NM_CMD_DRAW_PRIMITIVES_INDIRECT: case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return "indirect draw";
++                                    case NM_CMD_DRAW_PRIMITIVES: case NM_CMD_DRAW_INDEXED_PRIMITIVES: draws += 1u; break;
++                                    default: break;
++                                }
++                                if (c.opcode == NM_CMD_BIND_RENDER_PIPELINE) continue;
++                                for (const auto &rel : relocs_by_cmd[j]) if ((rel.access_flags & 2u) != 0u) return "shader write";
++                            }
++                            if (draws < 3u) return "few draws";
++                            if (tile_single_mode() != '2') {
++                                // GMEM saves the memory traffic of every layer after the first, about half of the time of a
++                                // blended layer and two thirds at 64 bits per pixel. It costs a load and a store of the whole
++                                // target, and the binning of each draw: 160 draws cost as much as one layer saves. How much the
++                                // draws cover is not known here, so a loaded target, which may be hardly touched, stays out.
++                                const auto stencil_load = [](const NmRenderPassAttachmentDesc &d) -> uint32_t {
++                                    return (d.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) ? (d.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK
++                                                                                       : uint32_t(NM_LOAD_ACTION_DONT_CARE);
++                                };
++                                for (uint32_t k = 0; k < rp.color_count; ++k)
++                                    if (rp.colors[k].pixel_format != NM_FMT_NONE && rp.colors[k].load_action == NM_LOAD_ACTION_LOAD) return "load";
++                                if (rp.has_depth_stencil && (rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
++                                                             stencil_load(rp.depth_stencil) == NM_LOAD_ACTION_LOAD)) return "load";
++                                if (draws > 128u) return "many draws";
++                                if (uint64_t(rp.render_width) * rp.render_height < 500000u) return "small target";
++                                uint64_t vertices = 0u;
++                                for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
++                                    const auto &c = commands[j];
++                                    if (c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) vertices += (c.inline_args[2] & 0xFFFFFFFFu) * (c.inline_args[2] >> 32);
++                                    if (c.opcode == NM_CMD_DRAW_PRIMITIVES) vertices += (c.inline_args[1] >> 32) * (c.inline_args[2] & 0xFFFFFFFFu);
++                                }
++                                if (vertices > 60000u) return "much geometry";
++                            }
++                            want_single_sample_streams();
++                            return limits.vsc_scratch_va != 0ULL ? nullptr : "no stream memory";
++                        }();
++                        tile_single = not_tiled == nullptr;
++                        if (not_tiled && rp.sample_count <= 1u && tile_single_mode() != '0' && log_msaa_enabled()) {
++                            char line[300];
++                            std::snprintf(line, sizeof(line), "msaa pass %ux%u x1 tiles=%u cmds=%u colors=%u fmt=%u load=%u store=%u depth=%u fmt=%u load=%u store=%u flags=%x: sysmem: %s",
++                                          rp.render_width, rp.render_height, plan.total_tiles, gmem_end_ci - ci, rp.color_count, rp.colors[0].pixel_format,
++                                          rp.colors[0].load_action, rp.colors[0].store_action, rp.has_depth_stencil, rp.depth_stencil.pixel_format,
++                                          rp.depth_stencil.load_action, rp.depth_stencil.store_action, rp.depth_stencil.flags, not_tiled);
++                            log_msaa(line);
++                        }
++                        if (x1eLiveEarly >= 4u && !fetch_in_gmem && !tile_single && // X1E_SYSMEM_TURBO_ROUTE
+                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                             !raster_order_feedback &&
+                             can_fallback_to_sysmem(rp)) {
+@@ -2915,7 +3001,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                             }
+                         }
+-                        if (!sPreferGmemTiled1xEarly &&
++                        if (!sPreferGmemTiled1xEarly && !tile_single &&
+                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                             !raster_order_feedback &&
+                             can_fallback_to_sysmem(rp)) {
+@@ -3117,7 +3203,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         };
+                         // Why a multisampled pass replays every draw in every tile, or nullptr when it is binned.
+                         const char *no_binning = [&]() -> const char * {
+-                            if (rp.sample_count <= 1u) return "single sample";
++                            if (rp.sample_count <= 1u && !tile_single) return "single sample";
+                             if (msaa_binning_mode() == '0') return "switched off";
+                             if (limits.vsc_scratch_va == 0ULL) return "no stream memory";
+                             if (rp.reserved > 1u) return "layers";
+@@ -3156,6 +3242,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
+                         gmem_pstate.color_count = rp.color_count;
+                         gmem_pstate.color_mask = pass_color_mask(rp);
++                        // LRZ is filled by the first of joined passes, and only tested later on.
++                        NmSysmemLrzState gmem_lrz{};
++                        if (gmem_lrz_enabled() && binning_wanted && !custom_samples && limits.lrz_scratch_va != 0ULL) {
++                            IbWriter probe(scratch_lim);
++                            st = probe.ensure_budget(64u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                            if (st == NM_EMIT_OK) st = emit_sysmem_lrz_begin(probe, limits.lrz_scratch_va, limits.lrz_scratch_bytes, rp, gmem_lrz, false, 0u, true);
++                            if (st != NM_EMIT_OK) return st;
++                        }
++                        gmem_pstate.lrz = gmem_lrz;
++                        gmem_pstate.lrz_in_gmem = gmem_lrz.active;
+                         std::vector<NmOqSlotDesc> gmem_oq_slots = cur_pass_oq.slots;
+                         if (!gmem_oq_slots.empty()) {
+                             gmem_pstate.oq_vis_buf_va = cur_pass_oq.vis_buf_va;
+@@ -3187,7 +3283,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // Why a pass cannot be joined with its neighbours: work that must keep its place, or a shader write.
+                         auto pass_body_stays_apart = [&](uint32_t b_ci, uint32_t e_ci, bool allow_fences) -> const char * {
+                             // A visibility buffer that no draw counts into is never written; counting draws are found below.
+-                            if (commands[b_ci].inline_args[3] != 0ULL && rp.sample_count <= 1u) return "visibility buffer";
++                            if (commands[b_ci].inline_args[3] != 0ULL && rp.sample_count <= 1u && !tile_single) return "visibility buffer";
+                             const char *fence = nullptr;
+                             for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
+                                 const uint16_t op = commands[j].opcode;
+@@ -3213,7 +3309,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // A multisampled pass whose shaders write nothing: only its attachments change, and what reads those is
+                         // checked separately. Its waits can then move ahead of it, and its updates behind it, and neither gets
+                         // weaker: a wait still follows all earlier work, an update still precedes all later work.
+-                        const bool move_fences = rp.sample_count > 1u && pass_body_stays_apart(ci, end_ci, true) == nullptr;
++                        const bool move_fences = (rp.sample_count > 1u || tile_single) && pass_body_stays_apart(ci, end_ci, true) == nullptr;
+                         bool gmem_hoisted_wait_fence = false;
+                         bool gmem_hoisted_signal_fence = false;
+                         for (uint32_t j = ci + 1u; j < end_ci; ++j) {
+@@ -3748,7 +3844,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                    (c.inline_args[0] & ~work) == 0ULL;
+                         };
+                         char fuse_stop[64] = ""; // why the next pass is not part of this one
+-                        if (!fetch_in_gmem && (oq_vis_va == 0ULL || rp.sample_count > 1u) && cur_pass_oq.slots.empty() &&
++                        if (!fetch_in_gmem && (oq_vis_va == 0ULL || rp.sample_count > 1u || tile_single) && cur_pass_oq.slots.empty() &&
+                             gmem_budget.combined_words + 64ULL <= eff_dw_limit &&
+                             unique_bos.size() <= limits.max_bo_refs_per_ib &&
+                             total_pass_relocs <= limits.max_relocs_per_ib &&
+@@ -3760,7 +3856,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 for (;;) {
+                                     uint32_t next_ci = cur_end_ci + 1u;
+                                     bool earlier_wait = false;
+-                                    while (rp.sample_count > 1u && next_ci < hdr.command_count) {
++                                    while ((rp.sample_count > 1u || tile_single) && next_ci < hdr.command_count) {
+                                         const auto &between = commands[next_ci];
+                                         if (move_fences && earlier_work_barrier(between)) earlier_wait = true;
+                                         else if (!attachment_barrier(between)) break;
+@@ -3769,7 +3865,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     if (next_ci >= hdr.command_count || commands[next_ci].opcode != NM_CMD_BEGIN_PASS) break;
+                                     const auto &next_cmd = commands[next_ci];
+                                     if (next_cmd.payload_bytes < sizeof(NmRenderPassBeginPayload) ||
+-                                        (next_cmd.inline_args[3] != 0ULL && rp.sample_count <= 1u)) {
++                                        (next_cmd.inline_args[3] != 0ULL && rp.sample_count <= 1u && !tile_single)) {
+                                         break;
+                                     }
+                                     const uint32_t next_pid = static_cast<uint32_t>(next_cmd.inline_args[0]);
+@@ -4284,7 +4380,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             const char *e = getenv("NATIVE_METAL_PREFER_GMEM_1X");
+                             return e && e[0] != '\0' && e[0] != '0';
+                         }();
+-                        const bool sPreferGmemTiled1x = (x1e_ws_gmem_live_mode() == 2u) || sEnvPreferGmemLate;
++                        const bool sPreferGmemTiled1x = (x1e_ws_gmem_live_mode() == 2u) || sEnvPreferGmemLate || tile_single;
+                         static const uint32_t sGmemMaxTilesNoVsc = []() -> uint32_t {
+                             const char *e = getenv("NATIVE_METAL_GMEM_MAX_TILES_NO_VSC");
+                             return (e && e[0] != '\0') ? static_cast<uint32_t>(strtoul(e, nullptr, 10)) : 0u;
+@@ -4400,7 +4496,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         GmemBinning binning{};
+                         if (!no_binning) {
+                             if (gmem_active_tiles <= 2u) no_binning = "few tiles in the scissor";
+-                            else if (pass_draw_count < 4u) no_binning = "few draws";
++                            else if (pass_draw_count < (tile_single ? 3u : 4u)) no_binning = "few draws";
+                             else if (is_fb_fetch_pass) no_binning = "framebuffer fetch";
+                             else if (!gmem_budget.use_ib2) no_binning = "no second level commands";
+                             else if (!plan_gmem_binning(plan, binning)) no_binning = "pipes";
+@@ -4446,6 +4542,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 bin_pstate.has_stencil_plane = zs == NM_FMT_STENCIL8 || zs == NM_FMT_DEPTH32_FLOAT_STENCIL8 || (k == 0u && has_sep_stencil);
+                                 bin_pstate.color_count = own.color_count;
+                                 bin_pstate.color_mask = pass_color_mask(own);
++                                if (k == 0u) {
++                                    bin_pstate.lrz = gmem_lrz;
++                                    bin_pstate.lrz_in_gmem = gmem_lrz.active;
++                                }
+                                 for (uint32_t j = from + 1u; st == NM_EMIT_OK && j < to; ++j) {
+                                     if (commands[j].opcode == NM_CMD_WAIT_FENCE || commands[j].opcode == NM_CMD_SIGNAL_FENCE) continue;
+                                     st = emit_render_pass_inner_cmd(bin_scratch, j, true, bin_pstate);
+@@ -4483,6 +4583,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 batch_a740_high_tile_demoted += 1ULL;
+                             }
+                             fallback_sysmem = true;
++                        } else if (tile_single && !use_binning && can_fallback_to_sysmem(rp)) {
++                            fallback_sysmem = true; // without streams one sample is faster there
+                         } else if (has_general_midpass_barrier || fb_fetch_gmem_unsupported) {
+                             if (can_fallback_to_sysmem(rp)) {
+                                 fallback_sysmem = true;
+@@ -4556,7 +4658,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                         }
+ 
+-                        if (rp.sample_count > 1u && log_msaa_enabled()) {
++                        if ((rp.sample_count > 1u || tile_single) && log_msaa_enabled()) {
+                             const auto &c0 = rp.colors[0];
+                             const auto &ds = rp.depth_stencil;
+                             char line[400];
+@@ -4645,6 +4747,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 scissor_clip.active ? &scissor_clip.rect : nullptr;
+                             bool is_first_tile = true;
+                             if (use_binning) {
++                                if (gmem_lrz.active) {
++                                    NmSysmemLrzState filled{};
++                                    st = emit_sysmem_lrz_begin(writer, limits.lrz_scratch_va, limits.lrz_scratch_bytes, rp, filled, false, 0u, true);
++                                    if (st != NM_EMIT_OK) return st;
++                                    // The whole buffer is used, over the slots of other passes.
++                                    if (limits.lrz_tracker) {
++                                        for (auto &slot : limits.lrz_tracker->slots) slot.valid = 0u;
++                                    }
++                                }
+                                 st = emit_gmem_binning_begin(writer, rp, plan, binning);
+                                 if (st != NM_EMIT_OK) return st;
+                                 const uint32_t count = static_cast<uint32_t>(binning_words.size());
+@@ -4670,7 +4781,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                                               is_first_tile ? 0u : tile_reset_mask,
+                                                               fb_desc_word_offset, gmem_fb_tex_count,
+                                                               !split_body_for_fb_load, tile_clip,
+-                                                              gmem_has_oq, sep_stencil_ptr);
++                                                              gmem_has_oq, sep_stencil_ptr, nullptr, gmem_lrz.active && !use_binning);
+                                     is_first_tile = false;
+                                     if (st != NM_EMIT_OK) return st;
+                                     if (use_binning) {
+@@ -4710,6 +4821,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 }
+                             }
+ 
++                            if (gmem_lrz.active) {
++                                gmem_lrz.keep_for_next_pass = false;
++                                st = emit_sysmem_lrz_end(writer, gmem_lrz);
++                                if (st != NM_EMIT_OK) return st;
++                            }
+                             // Always emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
+                             // on BOTH A740 and A750 so UCHE/SSBO/image writes stay coherent across
+                             // pass boundaries even if the next pass demotes to SYSMEM or splits segments.
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -2145,7 +2145,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmA740GmemClipRect *clip,
+                                   bool disable_sample_counter,
+                                   const NmRenderPassAttachmentDesc *sep_stencil,
+-                                  const RasterRateTile *rate) {
++                                  const RasterRateTile *rate,
++                                  bool lrz_off) {
+     GmemResolveRects rects{};
+     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
+     const auto &mem = rects.mem;
+@@ -2175,6 +2176,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+         .render_mode = RENDERING_PASS,
+         .buffers_location = BUFFERS_IN_GMEM,
+         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_LATE_Z,
++        .force_lrz_dis = lrz_off,
+     );
+     const auto rb_cntl = RB_CNTL(
+         A7XX,
+@@ -2183,6 +2185,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+         .render_mode = RENDERING_PASS,
+         .buffers_location = BUFFERS_IN_GMEM,
+         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_LATE_Z,
++        .force_lrz_dis = lrz_off,
+     );
+     const auto res_cntl3 = RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h);
+     const auto vfd_mode = A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS);
+@@ -2674,6 +2677,9 @@ static int64_t stream_clock() {
+     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+ }
+ 
++static std::atomic<int64_t> g_single_want_time{INT64_MIN / 2};
++void want_single_sample_streams() { g_single_want_time.store(stream_clock(), std::memory_order_relaxed); }
++
+ bool place_gmem_streams(const GmemStreamBound &bound, uint64_t va, uint32_t bytes, GmemBinning &out) {
+     constexpr uint64_t kLeast = 8u << 20u, kMost = 32u << 20u;
+     const uint64_t total = bound.total_bytes();
+@@ -2934,3 +2940,8 @@ extern "C" uint32_t nm_pm4_a740_stream_memory(void) {
+     const bool recent = stream_clock() - g_stream_want_time.load(std::memory_order_relaxed) <= 10000;
+     return want != 0u && recent ? want : 8u << 20u;
+ }
++
++extern "C" uint32_t nm_pm4_a740_single_sample_streams(void) {
++    using namespace nm::pm4;
++    return stream_clock() - g_single_want_time.load(std::memory_order_relaxed) <= 10000 ? 1u : 0u;
++}
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <bit>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <vector>
+ 
+@@ -88,6 +89,15 @@ uint32_t f32_quantize_snorm16_bits(float c) {
+     return std::bit_cast<uint32_t>(q);
+ }
+ 
++// The depth of Depth32Float_Stencil8 is compressed in passes that do not keep it. NATIVE_METAL_DEPTH_STENCIL_UBWC=0 turns it off.
++bool depth_stencil_ubwc_enabled() {
++    static const bool on = [] {
++        const char *v = std::getenv("NATIVE_METAL_DEPTH_STENCIL_UBWC");
++        return !v || v[0] != '0';
++    }();
++    return on;
++}
++
+ bool is_16bit_snorm_format(uint16_t fmt) {
+     return fmt == NM_FMT_R16_SNORM || fmt == NM_FMT_RG16_SNORM || fmt == NM_FMT_RGBA16_SNORM;
+ }
+@@ -667,6 +677,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     NmA740Ubwc4Layout ds_ubwc{};
+     NmA740Tiled63Layout ds_tiled{};
+     bool ds_is_ubwc = false;
++    uint64_t ds_pixel_va = 0ULL, ds_flag_va = 0ULL;
++    uint32_t ds_layer_bytes = 0u;
+ 
+     // Validate all attachments before emitting any packets (no partial UBWC/misaligned writes!).
+     for (uint32_t i = 0; i < pl.color_count; ++i) {
+@@ -839,6 +851,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+                 return ust;
+             }
+             ds_is_ubwc = true;
++            ds_pixel_va = ds.va + ds_ubwc.pixel_offset;
++            ds_flag_va = ds.va;
++            ds_layer_bytes = ds_ubwc.pixel_layer_size;
+         } else {
+             NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+                 ds.va, ds.size_bytes, 1u /* check_size */,
+@@ -847,6 +862,22 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+             if (tst != NM_EMIT_OK) {
+                 return tst;
+             }
++            ds_pixel_va = ds.va;
++            ds_layer_bytes = ds_tiled.layer_size;
++            // Depth that the pass clears and does not keep can be compressed: nobody else sees its layout. The texture has room for
++            // the flags behind its planes.
++            if (depth_stencil_ubwc_enabled() && ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 && samples == 1u && pl.reserved <= 1u &&
++                depth_clears && ds.store_action == NM_STORE_ACTION_DONT_CARE &&
++                nm_a740_compute_ubwc4_layout(ds.width, ds.height, NM_FMT_DEPTH32_FLOAT, 1u, 1u, 1u, &ds_ubwc) == NM_EMIT_OK &&
++                ds_ubwc.pixel_pitch == ds.stride_bytes && ds.size_bytes >= ds_tiled.layer_size + ds_ubwc.flag_total_bytes) {
++                NmA740Tiled63Layout st_layout{};
++                uint64_t st_off = 0ULL;
++                if (nm_a740_compute_d32s8_stencil_plane(ds.width, ds.height, ds.stride_bytes, 1u, &st_off, &st_layout) == NM_EMIT_OK &&
++                    ds_ubwc.pixel_layer_size <= st_off) {
++                    ds_is_ubwc = true;
++                    ds_flag_va = ds.va + ds_tiled.layer_size;
++                }
++            }
+             if (!ds_has_sep_stencil) {
+                 if (ds_is_s8_only) {
+                     ds_stencil_va = ds.va;
+@@ -1067,7 +1098,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         const bool ubwc = ds_is_ubwc;
+         // A740 HW depth is always TILE6_3 (TILE6_LINEAR rejected above, #228.2).
+         const auto dtile = TILE6_3;
+-        const uint64_t pixel_va = ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va;
++        const uint64_t pixel_va = ds_pixel_va;
+         const uint32_t d_w = ds.width ? ds.width : pl.render_width;
+         const uint32_t d_h = ds.height ? ds.height : pl.render_height;
+         emitted_clear = true;
+@@ -1122,8 +1153,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (st != NM_EMIT_OK) return st;
+ 
+         const uint32_t dst_flag_regs[3] = {
+-            ubwc ? static_cast<uint32_t>(ds.va & 0xFFFFFFFFu) : 0u,
+-            ubwc ? static_cast<uint32_t>((ds.va >> 32) & 0xFFFFFFFFu) : 0u,
++            static_cast<uint32_t>(ds_flag_va & 0xFFFFFFFFu),
++            static_cast<uint32_t>((ds_flag_va >> 32) & 0xFFFFFFFFu),
+             ubwc ? ds_ubwc.flag_pitch_reg_val : 0u,
+         };
+         st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
+@@ -1504,18 +1535,18 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         const auto dtile = TILE6_3;
+         const uint64_t pixel_va = ds_is_s8_only
+             ? ds_stencil_va
+-            : (ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va);
++            : ds_pixel_va;
+         const uint32_t dpitch_val = ds_is_s8_only ? ds_stencil_tiled.pixel_pitch : ds.stride_bytes;
+         const uint32_t darr = pl.reserved > 1u ? ds.array_pitch_bytes : ds_is_s8_only
+             ? ds_stencil_tiled.layer_size
+-            : (ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size);
++            : ds_layer_bytes;
+         const auto dinfo = RB_DEPTH_BUFFER_INFO(
+             A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = ubwc);
+         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);
+         const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = dpitch_val);
+         const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = darr);
+         const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = pixel_va});
+-        const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = ubwc ? ds.va : 0u});
++        const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = ubwc ? ds_flag_va : 0u});
+         const auto dflag_pitch = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
+             .dword = ubwc ? ds_ubwc.flag_pitch_reg_val : 0u);
+         st = writer.emit_reg32(gras_dinfo);
+@@ -3445,12 +3476,13 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                    const NmRenderPassBeginPayload &rp,
+                                    NmSysmemLrzState &lrz_out,
+                                    bool is_reuse,
+-                                   uint32_t saved_clear_depth_bits) {
++                                   uint32_t saved_clear_depth_bits,
++                                   bool gmem) {
+     lrz_out = NmSysmemLrzState{};
+     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
+         return NM_EMIT_OK;
+     }
+-    if (!rp.has_depth_stencil || (rp.sample_count > 1u) || (rp.reserved > 1u)) {
++    if (!rp.has_depth_stencil || (rp.sample_count > 1u && !gmem) || (rp.reserved > 1u)) {
+         return NM_EMIT_OK;
+     }
+     const auto &ds = rp.depth_stencil;
+@@ -3467,8 +3499,9 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+     if (dfmt == DEPTH6_NONE) {
+         return NM_EMIT_OK;
+     }
+-    const uint32_t w = rp.render_width;
+-    const uint32_t h = rp.render_height;
++    // Mesa fdl6_lrz_get_super_sampled_size: 2x is twice as high, 4x also twice as wide.
++    const uint32_t w = rp.render_width * (rp.sample_count >= 4u ? 2u : 1u);
++    const uint32_t h = rp.render_height * (rp.sample_count >= 2u ? 2u : 1u);
+     if (w == 0u || h == 0u) {
+         return NM_EMIT_OK;
+     }
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -353,6 +353,7 @@ unsafe extern "C" {
+     ) -> i32;
+     fn nm_pm4_a740_release_borrowed();
+     fn nm_pm4_a740_stream_memory() -> u32;
++    fn nm_pm4_a740_single_sample_streams() -> u32;
+     fn nm_pm4_a740_take_last_failure(
+         site_out: *mut core::ffi::c_char,
+         site_cap: usize,
+@@ -8305,10 +8306,11 @@ fn batch_commit_impl(
+                     // recent passes have a lot of geometry.
+                     let vsc_wanted = unsafe { nm_pm4_a740_stream_memory() };
+                     static MSAA_BINNING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-                    let has_ms_rp = prepared.telemetry.multisample_pass_count > 0
++                    let has_ms_rp = (prepared.telemetry.multisample_pass_count > 0
+                         && *MSAA_BINNING.get_or_init(|| {
+                             !matches!(std::env::var("NATIVE_METAL_MSAA_BINNING").as_deref(), Ok(v) if v.starts_with('0'))
+-                        });
++                        }))
++                        || unsafe { nm_pm4_a740_single_sample_streams() != 0 };
+                     // The border between the two stays where it is for the life of a buffer: earlier batches may still use it.
+                     let lrz_part = g.lrz_part_bytes;
+                     let held = matches!(g.lrz_scratch_bo, Some((saved_gen, _, va, _)) if saved_gen == as_gen && va != 0);

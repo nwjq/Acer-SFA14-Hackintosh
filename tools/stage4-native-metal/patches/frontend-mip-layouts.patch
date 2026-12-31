@@ -1,0 +1,759 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -8975,6 +8975,9 @@ @interface NMV2Texture : NMV2Object <MTLTexture> {
+     uint8_t _swizzle[4];
+     NmV2LinearMipLayout _mipLayout;
+     BOOL _hasMipLayout;
++    // UBWC with several levels or layers: shared by the texture and its views. _mipLayout then has the place of the
++    // pixels, while _res starts at the flags of _baseMipLevel in _baseArrayLayer.
++    std::shared_ptr<const NmA740UbwcMipLayout> _ubwcMips;
+     NmV2LinearMipLayout _d32s8StencilMipLayout;
+     uint64_t _d32s8StencilPlaneOffset;
+     BOOL _hasD32S8MipPlanes;
+@@ -9108,6 +9111,22 @@ static inline uint16_t nm_v2_storage_format(__unsafe_unretained NMV2Texture *t)
+     while (t && t->_viewRelation != kNMV2ViewDirect && t->_parentTexture) t = t->_parentTexture;
+     return t;
+ }
++// What a descriptor needs to know about a level of a UBWC chain, counted from the whole texture.
++static inline void nm_v2_ubwc_params(__unsafe_unretained NMV2Texture *t, uint32_t level, NmA740TextureDescParams &p) {
++    if (!t->_ubwcMips) return;
++    p.ubwc_level = nm_a740_ubwc_level_word(t->_ubwcMips.get(), level, (uint32_t)t->_baseArrayLayer);
++    p.ubwc_flag_layer = t->_ubwcMips->flag_layer_size;
++    // The flags are laid out for sizes rounded up to powers of two, which the size of a level does not tell.
++    const uint32_t w = t->_ubwcMips->flag_logw, h = t->_ubwcMips->flag_logh;
++    p.ubwc_flag_log = (w > level ? w - level : 0u) | (h > level ? h - level : 0u) << 8;
++}
++// A pass that loads a linear target stores whole 16x4 blocks if the memory of the target has room for them. In a texture
++// with several levels that room is the next one, so such a target is always bound as a view of one level (not 3D ones).
++// NATIVE_METAL_LINEAR_LEVEL_VIEWS=0 binds the first level as the whole texture, as before.
++static inline BOOL nm_v2_needs_level_view(__unsafe_unretained NMV2Texture *t) {
++    static const BOOL enabled = []() { const char *e = getenv("NATIVE_METAL_LINEAR_LEVEL_VIEWS"); return !e || e[0] != '0'; }();
++    return enabled && t->_layout == NM_LAYOUT_LINEAR && t->_hasMipLayout;
++}
+ static inline void nm_v2_mark_used(__unsafe_unretained NMV2Texture *t) {
+     for (; t && !t->_used.load(std::memory_order_relaxed); t = t->_parentTexture)
+         t->_used.store(true, std::memory_order_relaxed);
+@@ -11099,6 +11118,7 @@ static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *c
+ 
+ // Method template class copied onto our dynamic `_MTLDevice` subclass `"NMV2MetalDevice"`.
+ @interface NMV2DeviceMethods : NSObject
++- (id<MTLTexture>)_newLinearChainWithDescriptor:(MTLTextureDescriptor *)desc format:(uint16_t)fmt;
+ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset
+                                      bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage;
+ - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+@@ -13262,6 +13282,8 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+                 const uint32_t sampleCount = nm_v2_tex_hw_sample_count(self);
+                 NmV2ResourceInfo info{};
+                 auto doAlloc = [&](NmV2ResourceInfo *outInfo) -> int32_t {
++                    if (_ubwcMips) return nm_v2_resource_alloc_ubwc_mips(dev, fmt, w, h, _ubwcMips->mip_levels,
++                                                                     (uint32_t)nm_v2_total_slices_for_desc(_desc), outInfo);
+                     if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3) {
+                         return nm_v2_resource_alloc_with_layout(dev, NM_RES_TEXTURE_2D, allocBytes, 4096,
+                                                                 fmt, _layout, w, h, bpr, 0, outInfo);
+@@ -13280,8 +13302,10 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+                     if (sampleCount > 1u) {
+                         nm_v2_resource_set_sample_count(dev, info.token_id, sampleCount);
+                     }
+-                    if (_layout == NM_LAYOUT_UBWC_4) {
+-                        // Preserve UBWC 4.0 0xFF flag-plane initialization (NEVER memset(0) over UBWC flags!).
++                    if (_ubwcMips) {
++                        // The allocation set the flags of all levels.
++                    } else if (_layout == NM_LAYOUT_UBWC_4) {
++                        // Preserve the UBWC 4.0 flag-plane initialization (NEVER memset(0) over UBWC flags!).
+                         rc = nm_v2_resource_reset_ubwc_flags(dev, info.token_id, info.token_generation,
+                                                              info.token_kind, info.token_flags,
+                                                              w, h, fmt, sampleCount, bpr);
+@@ -13603,12 +13627,70 @@ - (uint64_t)_sliceStrideForMipLevel:(NSUInteger)level pitch:(NSUInteger)pitch he
+     const uint64_t levelRows = ((uint64_t)lh + (uint64_t)bh - 1ULL) / (uint64_t)bh;
+     return (uint64_t)pitch * levelRows;
+ }
++// A color texture made by _newTiledChainWithDescriptor:, or a view of one.
++- (BOOL)_isTiledColorChain {
++    return _layout != NM_LAYOUT_LINEAR && _mipLayout.mip_levels > 0u && !_heap && !_iosurface &&
++           !nm_v2_is_depth_stencil_format(nm_v2_storage_format(self));
++}
++// CPU access to such a texture. Metal does not allow it for private storage, but linear chains always took it.
++- (void)_moveRegion:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice bytes:(void *)bytes
++        bytesPerRow:(NSUInteger)bytesPerRow upload:(BOOL)upload {
++    NMV2FormatBlockInfo bi{};
++    const NSUInteger levels = _desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1;
++    if (!bytes || slice >= nm_v2_total_slices_for_desc(_desc) || level >= levels || region.origin.z != 0 || region.size.depth != 1 ||
++        !region.size.width || !region.size.height || !nm_v2_get_format_block_info(_nmPixelFormat, &bi) ||
++        !nm_v2_validate_block_region(region.origin.x, region.origin.y, region.size.width, region.size.height,
++                                     std::max<NSUInteger>(1, _desc.width >> level),
++                                     std::max<NSUInteger>(1, _desc.height >> level), bi)) return;
++    const size_t row = (size_t)nm_v2_row_bytes_for_width(region.size.width, bi);
++    const size_t rows = (size_t)nm_v2_block_rows_for_height(region.size.height, bi.blockH);
++    const size_t outer = bytesPerRow ? bytesPerRow : row, pitch = (row + 63u) & ~(size_t)63u;
++    id<MTLDevice> device = _device;
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (outer < row || !st) return;
++    id<MTLBuffer> stage = [device newBufferWithLength:pitch * rows options:MTLResourceStorageModeShared];
++    auto inner = (uint8_t *)stage.contents;
++    if (!inner) return;
++    if (upload) for (size_t y = 0; y < rows; ++y) memcpy(inner + y * pitch, (const uint8_t *)bytes + y * outer, row);
++    id<MTLCommandBuffer> commands = [[st _internalUploadQueueForDevice:device] commandBuffer];
++    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
++    if (!blit) return;
++    if (upload) {
++        [blit copyFromBuffer:stage sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * rows
++                  sourceSize:region.size toTexture:self destinationSlice:slice destinationLevel:level
++           destinationOrigin:region.origin];
++    } else {
++        [blit copyFromTexture:self sourceSlice:slice sourceLevel:level sourceOrigin:region.origin sourceSize:region.size
++                     toBuffer:stage destinationOffset:0 destinationBytesPerRow:pitch
++     destinationBytesPerImage:pitch * rows];
++    }
++    [blit endEncoding];
++    [commands commit];
++    [commands waitUntilCompleted];
++    if (commands.status != MTLCommandBufferStatusCompleted) {
++        nm_v2_oslog_err("CPU access to a tiled mip chain failed: %s", commands.error.localizedDescription.UTF8String ?: "unknown");
++        return;
++    }
++    if (!upload) for (size_t y = 0; y < rows; ++y) memcpy((uint8_t *)bytes + y * outer, inner + y * pitch, row);
++}
+ - (void)replaceRegion:(MTLRegion)region
+           mipmapLevel:(NSUInteger)level
+                 slice:(NSUInteger)slice
+             withBytes:(const void *)pixelBytes
+           bytesPerRow:(NSUInteger)bytesPerRow
+         bytesPerImage:(NSUInteger)bytesPerImage {
++    if (![self _isTiledColorChain])
++        [self _replaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow
++               bytesPerImage:bytesPerImage];
++    else if (!_isImmutableGpuRo)
++        [self _moveRegion:region level:level slice:slice bytes:(void *)pixelBytes bytesPerRow:bytesPerRow upload:YES];
++}
++- (void)_replaceRegion:(MTLRegion)region
++          mipmapLevel:(NSUInteger)level
++                slice:(NSUInteger)slice
++            withBytes:(const void *)pixelBytes
++          bytesPerRow:(NSUInteger)bytesPerRow
++        bytesPerImage:(NSUInteger)bytesPerImage {
+     if (_isImmutableGpuRo || _layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
+         return;
+     }
+@@ -13844,6 +13926,18 @@ - (void)replaceRegion:(MTLRegion)region
+ }
+ - (void)getBytes:(void *)pixelBytes
+      bytesPerRow:(NSUInteger)bytesPerRow
++   bytesPerImage:(NSUInteger)bytesPerImage
++      fromRegion:(MTLRegion)region
++     mipmapLevel:(NSUInteger)level
++           slice:(NSUInteger)slice {
++    if ([self _isTiledColorChain])
++        [self _moveRegion:region level:level slice:slice bytes:pixelBytes bytesPerRow:bytesPerRow upload:NO];
++    else
++        [self _getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region
++            mipmapLevel:level slice:slice];
++}
++- (void)_getBytes:(void *)pixelBytes
++     bytesPerRow:(NSUInteger)bytesPerRow
+    bytesPerImage:(NSUInteger)bytesPerImage
+       fromRegion:(MTLRegion)region
+      mipmapLevel:(NSUInteger)level
+@@ -14134,7 +14228,21 @@ - (void)getBytes:(void *)pixelBytes
+     const NSUInteger viewW = (_desc.width >> levelRange.location) ? (_desc.width >> levelRange.location) : 1;
+     const NSUInteger viewH = (_desc.height >> levelRange.location) ? (_desc.height >> levelRange.location) : 1;
+ 
+-    if (_layout == NM_LAYOUT_UBWC_4) {
++    if (_ubwcMips) {
++        // From the flags of the first level to the end of the pixels of the last one.
++        const NmA740UbwcMipLayout &chain = *_ubwcMips;
++        const uint32_t first = (uint32_t)(_baseMipLevel + levelRange.location), last = first + (uint32_t)levelRange.length - 1u;
++        const uint32_t layer = (uint32_t)(_baseArrayLayer + sliceRange.location);
++        if (last >= chain.mip_levels) return nil;
++        const uint64_t start = nm_a740_ubwc_flag_offset(&chain, first, layer);
++        viewOffset = start - nm_a740_ubwc_flag_offset(&chain, (uint32_t)_baseMipLevel, (uint32_t)_baseArrayLayer);
++        viewBytes = chain.flag_total_bytes + (uint64_t)(layer + sliceRange.length - 1u) * chain.pixel_layer_size +
++                    chain.pixel_offset[last] + chain.pixel_size[last] - start;
++        hwW = (uint32_t)viewW;
++        hwH = (uint32_t)viewH;
++        hwStride = chain.pixel_pitch[first];
++        minLod = 0.0f;
++    } else if (_layout == NM_LAYOUT_UBWC_4) {
+         // Contract 7: UBWC_4 views only allow full-surface format/swizzle reinterpret.
+         if (levelRange.location != 0 || levelRange.length != parentMips ||
+             sliceRange.location != 0 || sliceRange.length != parentSlices) {
+@@ -14227,10 +14335,18 @@ - (void)getBytes:(void *)pixelBytes
+         return nil;
+     }
+ 
++    uint64_t rangeOffset = viewOffset;
++    if (_parentTexture && [self _isTiledColorChain]) {
++        // Levels are checked against the layout of the whole texture, which a view of a part does not have.
++        const NMV2Texture *root = _parentTexture;
++        while (root->_parentTexture) root = root->_parentTexture;
++        rangeOffset += parentRes.gpu_va - root->_res.gpu_va;
++        parentRes = root->_res;
++    }
+     NmV2ResourceInfo viewInfo{};
+     const int32_t vrc = nm_v2_resource_create_view_with_layout(
+             dev, parentRes.token_id, parentRes.token_generation, parentRes.token_kind, parentRes.token_flags,
+-            NM_RES_TEXTURE_VIEW, _layout, viewOffset, viewBytes,
++            NM_RES_TEXTURE_VIEW, _layout, rangeOffset, viewBytes,
+             viewFmt, (uint32_t)viewW, (uint32_t)viewH, hwStride, &viewInfo);
+     if (vrc != NM_V2_OK) {
+         char errBuf[384];
+@@ -14300,6 +14416,7 @@ - (void)getBytes:(void *)pixelBytes
+     view->_hwDescMips = hwMips;
+     view->_minLodClamp = minLod;
+     view->_mipLayout = (_hasD32S8MipPlanes && isX32Stencil8View) ? _d32s8StencilMipLayout : _mipLayout;
++    view->_ubwcMips = _ubwcMips;
+     view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1 || textureType == MTLTextureType3D));
+     if (_hasD32S8MipPlanes && !isX32Stencil8View && !isD32PlaneView) {
+         view->_hasD32S8MipPlanes = YES;
+@@ -14327,6 +14444,111 @@ - (void)getBytes:(void *)pixelBytes
+     }
+     return view;
+ }
++// _storeLinear for a texture with several levels.
++- (BOOL)_storeChainLinear {
++    id<MTLDevice> device = _device;
++    NMV2DeviceState *st = nm_v2_state(device);
++    NmV2Device *dev = nm_v2_dev_ptr(device, _backendBox);
++    NMV2FormatBlockInfo bi{};
++    if (!st || !dev || !nm_v2_get_format_block_info(_nmPixelFormat, &bi)) return NO;
++    NSArray<NMV2Texture *> *views = nil;
++    NMV2_LOCK_RAW(_purgeLock) { views = _views.allObjects; }
++    const NSUInteger levels = _mipLayout.mip_levels, layers = nm_v2_total_slices_for_desc(_desc);
++    std::vector<NSUInteger> place(levels);
++    NSUInteger layerBytes = 0; // of the copy
++    auto level_size = [&](NSUInteger l) {
++        return MTLSizeMake(std::max<NSUInteger>(1, _desc.width >> l), std::max<NSUInteger>(1, _desc.height >> l), 1);
++    };
++    auto row_bytes = [&](NSUInteger l) { return ((NSUInteger)nm_v2_row_bytes_for_width(level_size(l).width, bi) + 255u) & ~(NSUInteger)255u; };
++    id<MTLCommandQueue> queue = nil;
++    id<MTLBuffer> pixels = nil;
++    // The copies go one way before the memory is exchanged and the other way after it.
++    auto move = [&](BOOL out) {
++        id<MTLCommandBuffer> commands = [queue commandBuffer];
++        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
++        for (NSUInteger n = 0; blit && n < levels * layers; ++n) {
++            const NSUInteger l = n % levels, layer = n / levels, at = layer * layerBytes + place[l];
++            const MTLSize size = level_size(l);
++            const NSUInteger row = row_bytes(l), image = row * nm_v2_block_rows_for_height(size.height, bi.blockH);
++            if (out) [blit copyFromTexture:self sourceSlice:layer sourceLevel:l sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
++                                  toBuffer:pixels destinationOffset:at destinationBytesPerRow:row destinationBytesPerImage:image];
++            else [blit copyFromBuffer:pixels sourceOffset:at sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:size
++                            toTexture:self destinationSlice:layer destinationLevel:l destinationOrigin:MTLOriginMake(0, 0, 0)];
++        }
++        [blit endEncoding];
++        [commands commit];
++        [commands waitUntilCompleted];
++        return commands && !commands.error;
++    };
++    if (_used.load(std::memory_order_relaxed)) {
++        nm_v2_gpu_use_wait(self, _heap, st);
++        for (NMV2Texture *v in views) nm_v2_gpu_use_wait(v, _heap, st);
++        for (NSUInteger l = 0; l < levels; ++l) {
++            place[l] = layerBytes;
++            layerBytes += row_bytes(l) * nm_v2_block_rows_for_height(level_size(l).height, bi.blockH);
++        }
++        queue = [device newCommandQueue];
++        pixels = [device newBufferWithLength:layerBytes * layers options:MTLResourceStorageModeShared];
++        if (!pixels || !move(YES)) return NO;
++    }
++    auto next = (NMV2Texture *)[(NMV2DeviceMethods *)device _newLinearChainWithDescriptor:_desc format:_nmPixelFormat];
++    if (!next) return NO;
++    BOOL moved = NO;
++    NMV2_LOCK_RAW(_purgeLock) {
++        if (_layout == NM_LAYOUT_LINEAR) return YES; // by another thread
++        if (!_backingPurged && _res.token_id != 0) {
++            std::swap(_res, next->_res);
++            std::swap(_layout, next->_layout);
++            std::swap(_bytesPerRow, next->_bytesPerRow);
++            std::swap(_bytesPerImage, next->_bytesPerImage);
++            std::swap(_layerSizeBytes, next->_layerSizeBytes);
++            std::swap(_mipLayout, next->_mipLayout);
++            std::swap(_ubwcMips, next->_ubwcMips);
++            if (!_formerStorage) _formerStorage = [NSMutableArray new];
++            [_formerStorage addObject:next];
++            moved = YES;
++        }
++    }
++    if (!moved) return NO;
++    for (NMV2Texture *v in views) {
++        const NSUInteger first = v->_baseMipLevel, count = v->_desc.mipmapLevelCount ? v->_desc.mipmapLevelCount : 1;
++        const NSUInteger slices = nm_v2_total_slices_for_desc(v->_desc);
++        const uint64_t offset = (uint64_t)v->_baseArrayLayer * _mipLayout.layer_size_bytes + _mipLayout.level_offset[first];
++        const uint64_t bytes = count == 1 && slices == 1
++            ? _mipLayout.level_size[first] : (uint64_t)slices * _mipLayout.layer_size_bytes - _mipLayout.level_offset[first];
++        const uint32_t pitch = _mipLayout.level_pitch[first];
++        NmV2ResourceInfo info{};
++        if (nm_v2_resource_create_view_with_layout(dev, _res.token_id, _res.token_generation, _res.token_kind, _res.token_flags,
++                                                   NM_RES_TEXTURE_VIEW, NM_LAYOUT_LINEAR, offset, bytes, v->_nmPixelFormat,
++                                                   (uint32_t)v->_desc.width, (uint32_t)v->_desc.height, pitch, &info) != NM_V2_OK) return NO;
++        NMV2Texture *former = [[NMV2Texture alloc] init];
++        former->_device = _device;
++        former->_backendBox = _backendBox;
++        former->_parentTexture = next;
++        NMV2_LOCK_RAW(v->_purgeLock) {
++            former->_res = v->_res;
++            v->_res = info;
++            v->_layout = NM_LAYOUT_LINEAR;
++            v->_viewRelation = kNMV2ViewDirect;
++            v->_bytesPerRow = v->_hwDescStride = pitch;
++            v->_bytesPerImage = (NSUInteger)bytes;
++            v->_bufferOffset = (NSUInteger)offset;
++            v->_layerSizeBytes = _layerSizeBytes;
++            v->_mipLayout = _mipLayout;
++            v->_ubwcMips = nullptr;
++            v->_passImage = nil;
++        }
++        [_formerStorage addObject:former];
++    }
++    for (NMV2Texture *t in [views arrayByAddingObject:self]) {
++        t->_cachedA740DescGpuVa = 0ULL;
++        t->_cachedA740DescState.store(0u, std::memory_order_release);
++        uint32_t dwords[16];
++        const uint32_t slot = __atomic_load_n(&t->_tier2TexSlot, __ATOMIC_ACQUIRE);
++        if (slot && [t _packA740Descriptor:dwords]) [st _storeTier2TexSlot:slot dwords:dwords];
++    }
++    return !pixels || move(NO);
++}
+ // Moves the pixels to linear memory, which every format can read as it is, for good. A view in a foreign format
+ // needs it. Other textures keep their compression, so nothing changes until such a view is made.
+ - (BOOL)_storeLinear {
+@@ -14337,6 +14559,7 @@ - (BOOL)_storeLinear {
+     id<MTLDevice> device = root->_device;
+     const uint16_t fmt = root->_nmPixelFormat;
+     NMV2FormatBlockInfo bi{};
++    if ([root _isTiledColorChain]) return [root _storeChainLinear];
+     if (!st || !dev || !device || root->_iosurface || root->_scanoutUbwcRoot || root->_parentBuffer ||
+         root->_hasMipLayout || nm_v2_tex_hw_sample_count(root) != 1u || nm_v2_total_slices_for_desc(root->_desc) != 1 ||
+         !nm_v2_get_format_block_info(fmt, &bi) || bi.isCompressed) return NO;
+@@ -14619,6 +14842,7 @@ - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16
+     }
+     p.chroma_midpoint_x = 1;
+     p.chroma_midpoint_y = 1;
++    nm_v2_ubwc_params(self, (uint32_t)_baseMipLevel + mipLevel, p);
+     if (mipLevel == 0u) {
+         // Keep all levels for texel fetches. A740 stores only touch the base level.
+         p.gpu_va = _res.gpu_va;
+@@ -14632,8 +14856,9 @@ - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16
+     if (_baseMipLevel >= _mipLayout.mip_levels || absLevel >= _mipLayout.mip_levels) {
+         return NO;
+     }
+-    const uint64_t lvlDelta =
+-        (uint64_t)_mipLayout.level_offset[absLevel] - (uint64_t)_mipLayout.level_offset[_baseMipLevel];
++    const uint64_t lvlDelta = _ubwcMips
++        ? (uint64_t)_ubwcMips->flag_offset[absLevel] - (uint64_t)_ubwcMips->flag_offset[_baseMipLevel]
++        : (uint64_t)_mipLayout.level_offset[absLevel] - (uint64_t)_mipLayout.level_offset[_baseMipLevel];
+     p.gpu_va = _res.gpu_va + lvlDelta;
+     p.stride_bytes = _mipLayout.level_pitch[absLevel];
+     p.array_pitch_bytes =
+@@ -14667,6 +14892,7 @@ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+     p.layout = _layout;
+     p.tiled_swap = _viewRelation == kNMV2ViewSwapped;
+     p.tex_type = nm_v2_map_tex_type(_desc.textureType);
++    nm_v2_ubwc_params(self, (uint32_t)_baseMipLevel, p);
+     if (hwSamples == 1u && p.tex_type == NM_A740_TEX_2D_MS) {
+         p.tex_type = NM_A740_TEX_2D;
+     }
+@@ -25655,7 +25881,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+             subTex->_hwSampleCount = nm_v2_tex_hw_sample_count(tex);
+             memcpy(subTex->_swizzle, tex->_swizzle, sizeof(subTex->_swizzle));
+             tex = subTex;
+-        } else if (att.level > 0 || att.slice > 0) {
++        } else if (att.level > 0 || att.slice > 0 || (!is3dAtt && nm_v2_needs_level_view(tex))) {
+             id<MTLTexture> subTex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
+                                                            textureType:attachmentViewType(tex)
+                                                                 levels:NSMakeRange(att.level, 1)
+@@ -25773,7 +25999,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+                         return nil;
+                     }
+                     rtex = nil;
+-                } else if (att.resolveLevel > 0 || att.resolveSlice > 0) {
++                } else if (att.resolveLevel > 0 || att.resolveSlice > 0 || nm_v2_needs_level_view(rtex)) {
+                     const NSUInteger viewSlices = (resolveCopyLayers > 1u) ? (NSUInteger)resolveCopyLayers : 1u;
+                     const MTLTextureType viewType = (viewSlices > 1u) ? MTLTextureType2DArray : MTLTextureType2D;
+                     const NSUInteger totalRSlices = nm_v2_total_slices_for_desc(rtex->_desc);
+@@ -26826,6 +27052,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+                 return nil;
+             }
+             layerPitches[i] = t->_layerSizeBytes;
++            if (t->_ubwcMips) layerPitches[i] |= t->_ubwcMips->flag_layer_size >> 12; // see command_batch.h
+         }
+     }
+     std::vector<NMV2CounterSample> endSamples;
+@@ -27376,6 +27603,23 @@ - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t
+     return (NMV2Texture *)view;
+ }
+ 
++// A tiled color texture with several levels for a copy: the view of that one level, in the format of the memory. The
++// rest of the copy then sees a texture without levels. Other textures come back as they are.
++static NMV2Texture *nm_v2_color_level_for_blit(NMV2Texture *t, NSUInteger &level, NSUInteger &slice, BOOL *outReordered) {
++    if (!t || ![t _isTiledColorChain]) return t;
++    while (t->_viewRelation != kNMV2ViewDirect && t->_parentTexture) {
++        level += t->_parentRelativeLevel;
++        slice += t->_parentRelativeSlice;
++        t = t->_parentTexture;
++        if (outReordered) *outReordered = YES;
++    }
++    if (!t->_hasMipLayout) return t;
++    auto view = (NMV2Texture *)[t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D
++                                                         levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)];
++    level = slice = 0;
++    return view;
++}
++
+ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBlitOption options, BOOL *outUnsupported) {
+     if (outUnsupported) *outUnsupported = NO;
+     if (![tex isKindOfClass:[NMV2Texture class]]) return tex;
+@@ -27910,8 +28154,9 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+             destinationOrigin:destinationOrigin options:MTLBlitOptionStencilFromDepthStencil];
+         return;
+     }
+-    s = nm_v2_depth_plane_for_blit(s, sourceLevel, sourceSlice);
+-    d = nm_v2_depth_plane_for_blit(d, destinationLevel, destinationSlice);
++    BOOL levelReordered = NO;
++    s = nm_v2_color_level_for_blit(nm_v2_depth_plane_for_blit(s, sourceLevel, sourceSlice), sourceLevel, sourceSlice, &levelReordered);
++    d = nm_v2_color_level_for_blit(nm_v2_depth_plane_for_blit(d, destinationLevel, destinationSlice), destinationLevel, destinationSlice, &levelReordered);
+     if (!s || !d) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid depth/stencil texture copy subresource");
+@@ -27920,7 +28165,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     }
+     NMV2Texture *const from = nm_v2_copy_texture(s), *const to = nm_v2_copy_texture(d);
+     // Between formats of another order the bytes go through a buffer.
+-    const BOOL reordered = (from != s || to != d) && from->_nmPixelFormat != to->_nmPixelFormat;
++    const BOOL reordered = (from != s || to != d || levelReordered) && from->_nmPixelFormat != to->_nmPixelFormat;
+     s = from;
+     d = to;
+     sourceTexture = s;
+@@ -27987,7 +28232,9 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         }
+     }
+ 
+-    if (isFullLevel0Slice0 && !d->_gpuReadOnly && !s->_parentTexture && !d->_parentTexture && !reordered) {
++    // Views of one level of a chain have the format of its memory.
++    const auto plain = [](NMV2Texture *t) { return !t->_parentTexture || ([t _isTiledColorChain] && t->_viewRelation == kNMV2ViewDirect); };
++    if (isFullLevel0Slice0 && !d->_gpuReadOnly && plain(s) && plain(d) && !reordered) {
+         if (isMsaaOrDsCopy) {
+             nm_v2_diag_logf("copyFromTexture DS/MSAA mismatch s=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu) d=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu)",
+                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
+@@ -28514,6 +28761,58 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         return YES;
+     }];
+ }
++// Between a tiled texture and a buffer whose rows the tiling blit cannot take, as the small levels of a tightly packed
++// chain have them: through rows that it can take, all on the GPU. NO leaves the copy to the CPU.
++- (BOOL)_rowsOf:(NMV2Buffer *)buffer at:(uint64_t)at pitch:(uint64_t)pitch toTexture:(BOOL)up texture:(NMV2Texture *)t
++         offset:(uint64_t)offset width:(NSUInteger)width height:(NSUInteger)height pitch:(NSUInteger)texturePitch
++         origin:(MTLOrigin)origin size:(MTLSize)size format:(uint16_t)format {
++    NMV2FormatBlockInfo bi{};
++    if (!nm_v2_get_format_block_info(format, &bi) || nm_v2_is_depth_stencil_format(format)) return NO;
++    const uint64_t row = nm_v2_row_bytes_for_width(size.width, bi), rows = nm_v2_block_rows_for_height(size.height, bi.blockH);
++    const uint64_t between = (row + 63u) & ~63ull, bytes = (between * rows + 4095u) & ~4095ull;
++    if ((((buffer->_res.gpu_va + at) | pitch | row) & 3u) != 0u || between > UINT32_MAX) return NO;
++    NmV2Device *dev = nm_v2_dev_ptr(_cmdBuf->_device, t->_backendBox);
++    NMV2TransientBO *stage = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, nullptr, 0, (size_t)bytes, NO);
++    if (!dev || !stage || stage->_res.token_id == 0) return NO;
++    // The rows as a linear texture, which is what the copy of unaligned rows works with.
++    NMV2Texture *lines = [[NMV2Texture alloc] init];
++    lines->_device = _cmdBuf->_device;
++    lines->_backendBox = t->_backendBox;
++    if (nm_v2_resource_create_view_with_layout(dev, stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind,
++                                               stage->_res.token_flags, NM_RES_TEXTURE_VIEW, NM_LAYOUT_LINEAR, 0, between * rows, format,
++                                               (uint32_t)size.width, (uint32_t)size.height, (uint32_t)between, &lines->_res) != NM_V2_OK) return NO;
++    std::vector<NMV2CmdPhysAccess> acc;
++    nm_v2_append_buffer_subrange_access(acc, buffer, at, pitch * (rows - 1u) + row, !up);
++    nm_v2_append_texture_accesses(acc, t, up);
++    if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return YES;
++    [_cmdBuf->_retainedObjects addObjectsFromArray:@[buffer, t, stage, lines]];
++    const NmV2ResourceInfo &b = buffer->_res, &m = stage->_res, &l = lines->_res, &x = t->_res;
++    const uint32_t w = (uint32_t)size.width, h = (uint32_t)size.height;
++    int32_t rc = NM_V2_OK;
++    if (up) {
++        rc = nm_v2_batch_blit_copy_buffer_to_texture(
++            _cmdBuf->_batch, b.token_id, b.token_generation, b.token_kind, b.token_flags, at, (uint32_t)pitch,
++            l.token_id, l.token_generation, l.token_kind, l.token_flags, 0, w, h, (uint32_t)between, 0, 0, w, h);
++        if (rc == NM_V2_OK) rc = nm_v2_batch_blit_copy_buffer_to_texture(
++            _cmdBuf->_batch, m.token_id, m.token_generation, m.token_kind, m.token_flags, 0, (uint32_t)between,
++            x.token_id, x.token_generation, x.token_kind, x.token_flags, offset, (uint32_t)width, (uint32_t)height,
++            (uint32_t)texturePitch, (uint32_t)origin.x, (uint32_t)origin.y, w, h);
++    } else {
++        rc = nm_v2_batch_blit_copy_texture_to_buffer(
++            _cmdBuf->_batch, x.token_id, x.token_generation, x.token_kind, x.token_flags, offset, (uint32_t)width,
++            (uint32_t)height, (uint32_t)texturePitch, (uint32_t)origin.x, (uint32_t)origin.y, w, h,
++            m.token_id, m.token_generation, m.token_kind, m.token_flags, 0, (uint32_t)between);
++        if (rc == NM_V2_OK) rc = nm_v2_batch_blit_copy_texture_to_buffer(
++            _cmdBuf->_batch, l.token_id, l.token_generation, l.token_kind, l.token_flags, 0, w, h, (uint32_t)between, 0, 0, w, h,
++            b.token_id, b.token_generation, b.token_kind, b.token_flags, at, (uint32_t)pitch);
++    }
++    if (rc != NM_V2_OK) {
++        NMV2_LOCK(_cmdBuf) { if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"copy of unaligned rows failed"); }
++        return YES;
++    }
++    _cmdBuf->_hasGpuCommands = YES;
++    return YES;
++}
+ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+           sourceOffset:(NSUInteger)sourceOffset
+      sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+@@ -28582,7 +28881,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+         }
+         return;
+     }
+-    d = nm_v2_copy_texture(nm_v2_depth_plane_for_blit(d, destinationLevel, destinationSlice));
++    d = nm_v2_copy_texture(nm_v2_color_level_for_blit(nm_v2_depth_plane_for_blit(d, destinationLevel, destinationSlice), destinationLevel, destinationSlice, nullptr));
+     if (!d) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid depth/stencil buffer copy subresource");
+@@ -28734,6 +29033,9 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+         }
+     }
+ 
++    if (!allGpuAligned && !d->_gpuReadOnly && d->_layout != NM_LAYOUT_LINEAR && sourceSize.depth == 1 &&
++        [self _rowsOf:s at:sourceOffset pitch:effBpr toTexture:YES texture:d offset:mipOff width:lw height:lh
++                pitch:texPitch origin:destinationOrigin size:sourceSize format:fmt]) return;
+     if (allGpuAligned && !d->_gpuReadOnly) {
+         // #510 P1 #2 / P2 #14: Use exact accessed buffer sub-range `[sourceOffset, totalSrcSpan)`
+         // and record source + destination atomically in one `_recordCommandAccesses:` call!
+@@ -29079,7 +29381,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         }
+         return;
+     }
+-    s = nm_v2_copy_texture(nm_v2_depth_plane_for_blit(s, sourceLevel, sourceSlice));
++    s = nm_v2_copy_texture(nm_v2_color_level_for_blit(nm_v2_depth_plane_for_blit(s, sourceLevel, sourceSlice), sourceLevel, sourceSlice, nullptr));
+     if (!s) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid depth/stencil buffer copy subresource");
+@@ -29230,6 +29532,9 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         }
+     }
+ 
++    if (!allGpuAligned && s->_layout != NM_LAYOUT_LINEAR && sourceSize.depth == 1 &&
++        [self _rowsOf:d at:destinationOffset pitch:effBpr toTexture:NO texture:s offset:mipOff width:lw height:lh
++                pitch:texPitch origin:sourceOrigin size:sourceSize format:fmt]) return;
+     if (allGpuAligned) {
+         // #510 P1 #2 / P2 #14: Use exact accessed buffer sub-range `[destinationOffset, totalDstSpan)`
+         // and record source + destination atomically in one `_recordCommandAccesses:` call!
+@@ -29498,6 +29803,26 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+     if (mips <= 1) return;
+     const BOOL isDepth = nm_v2_is_depth_stencil_format(tex->_nmPixelFormat);
+     const BOOL isBc = (nm_v2_is_bc_format(tex->_nmPixelFormat) != 0u);
++    if (tex->_res.token_id != 0 && !isDepth && !isBc && [tex _isTiledColorChain]) {
++        // The command works on the whole texture, since the flags of a level are placed by the size of the first one.
++        // Averages do not depend on the order of the channels, so the format of a view that exchanges them will do.
++        NMV2Texture *root = tex;
++        while (root->_parentTexture) root = root->_parentTexture;
++        std::vector<NMV2CmdPhysAccess> acc;
++        nm_v2_append_texture_accesses(acc, tex, YES);
++        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
++        [_cmdBuf->_retainedObjects addObject:tex];
++        const int32_t rc = nm_v2_batch_blit_generate_mipmaps_tiled(
++            _cmdBuf->_batch, root->_res.token_id, root->_res.token_generation, root->_res.token_kind,
++            root->_res.token_flags, (uint32_t)tex->_baseMipLevel, (uint32_t)mips, root->_mipLayout.mip_levels, (uint32_t)tex->_baseArrayLayer,
++            (uint32_t)nm_v2_total_slices_for_desc(tex->_desc), (uint32_t)nm_v2_total_slices_for_desc(root->_desc), tex->_nmPixelFormat);
++        if (rc != NM_V2_OK) {
++            NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(rc, @"mipmaps of a tiled texture failed"); }
++            return;
++        }
++        _cmdBuf->_hasGpuCommands = YES;
++        return;
++    }
+     // Contract 7 strict honesty: reject UBWC/tiled/MSAA/depth/BC mipmap generation honestly.
+     if (tex->_res.token_id == 0 || tex->_layout != NM_LAYOUT_LINEAR || !tex->_hasMipLayout ||
+         isDepth || isBc || (tex->_desc && tex->_desc.sampleCount > 1)) {
+@@ -29509,6 +29834,13 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+         return;
+     }
+     const uint32_t slices = (uint32_t)nm_v2_total_slices_for_desc(tex->_desc);
++    if (slices > 1u && mips != tex->_mipLayout.mip_levels) {
++        // The command takes the levels it is given for all levels when it looks for the next layer.
++        for (NSUInteger n = 0; n < slices; ++n)
++            [self generateMipmapsForTexture:[tex newTextureViewWithPixelFormat:tex.pixelFormat textureType:MTLTextureType2D
++                                                                        levels:NSMakeRange(0, mips) slices:NSMakeRange(n, 1)]];
++        return;
++    }
+     {
+         std::vector<NMV2CmdPhysAccess> texAcc;
+         nm_v2_append_texture_accesses(texAcc, tex, YES);
+@@ -38580,6 +38912,121 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                     detail);
+ }
+ 
++// A private color texture with one sample per pixel that has several levels or layers or is block-compressed. nil: use
++// linear memory.
++// Compressed if the format allows, else TILE6_3 without compression.
++// NATIVE_METAL_UBWC_MIPS=0 and NATIVE_METAL_TILED_MIPS=0 turn off the one and the other, NATIVE_METAL_TILED_ARRAYS=0
++// both for arrays and cubes, NATIVE_METAL_TILED_BC=0 for block-compressed textures with a single level and layer.
++- (id<MTLTexture>)_newTiledChainWithDescriptor:(MTLTextureDescriptor *)desc format:(uint16_t)fmt {
++    static const BOOL compress = []() { const char *e = getenv("NATIVE_METAL_UBWC_MIPS"); return !e || e[0] != '0'; }();
++    static const BOOL tile = []() { const char *e = getenv("NATIVE_METAL_TILED_MIPS"); return !e || e[0] != '0'; }();
++    static const BOOL arrays = []() { const char *e = getenv("NATIVE_METAL_TILED_ARRAYS"); return !e || e[0] != '0'; }();
++    if (desc.textureType != MTLTextureType2D &&
++        (!arrays || (desc.textureType != MTLTextureType2DArray && desc.textureType != MTLTextureTypeCube &&
++                     desc.textureType != MTLTextureTypeCubeArray))) return nil;
++    NMV2DeviceState *st = nm_v2_state(self);
++    const uint32_t width = (uint32_t)desc.width, height = (uint32_t)desc.height, layers = (uint32_t)nm_v2_total_slices_for_desc(desc);
++    const uint32_t mips = std::max<uint32_t>(1u, (uint32_t)desc.mipmapLevelCount);
++    static const BOOL blocks = []() { const char *e = getenv("NATIVE_METAL_TILED_BC"); return !e || e[0] != '0'; }();
++    if (mips == 1u && layers == 1u && (!blocks || nm_v2_block_width(fmt) <= 1u)) return nil;
++    if (!st || (desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeMemoryless)) return nil;
++    const BOOL written = desc.usage == MTLTextureUsageUnknown ||
++                         (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0;
++    NmA740UbwcMipLayout chain{};
++    NmV2LinearMipLayout plain{};
++    // Every level takes whole pages, and its flags another one. Small pictures that are only read gain no time from
++    // that: under 256 texels they go without flags and under 64 they stay linear.
++    const uint32_t extent = std::max(width, height);
++    if (!written && (!tile || extent < 64u)) return nil;
++    const BOOL ubwc = compress && (written || extent >= 256u) &&
++                      nm_a740_compute_ubwc4_mip_layout(width, height, fmt, mips, layers, &chain) == NM_EMIT_OK;
++    if (!ubwc && (!tile || nm_v2_is_depth_stencil_format(fmt) ||
++                  nm_v2_compute_tiled63_mip_layout(width, height, fmt, mips, layers, &plain) != NM_V2_OK)) return nil;
++    NmV2ResourceInfo info{};
++    for (unsigned attempt = 0; info.token_id == 0; ++attempt) {
++        if (attempt == 2) return nil;
++        if (attempt) [st _reclaimGpuMemoryForAllocFailure];
++        const int32_t rc = ubwc
++            ? nm_v2_resource_alloc_ubwc_mips(st->_dev, fmt, width, height, mips, layers, &info)
++            : nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, plain.total_bo_bytes, 4096, fmt, NM_LAYOUT_TILED_6_3,
++                                               width, height, plain.level_pitch[0], 0, &info);
++        if (rc != NM_V2_OK) info = NmV2ResourceInfo{};
++    }
++    NMV2Texture *tex = [[NMV2Texture alloc] init];
++    tex->_device = (id<MTLDevice>)self;
++    tex->_backendBox = st->_backendBox;
++    tex->_res = info;
++    tex->_desc = [desc copy];
++    if (ubwc) {
++        plain.width0 = width;
++        plain.height0 = height;
++        plain.mip_levels = mips;
++        plain.array_layers = layers;
++        plain.cpp = nm_v2_block_size_bytes(fmt);
++        memcpy(plain.level_offset, chain.pixel_offset, sizeof(chain.pixel_offset));
++        memcpy(plain.level_pitch, chain.pixel_pitch, sizeof(chain.pixel_pitch));
++        memcpy(plain.level_size, chain.pixel_size, sizeof(chain.pixel_size));
++        plain.layer_size_bytes = chain.pixel_layer_size;
++        plain.total_bo_bytes = chain.total_bo_bytes;
++        tex->_ubwcMips = std::make_shared<const NmA740UbwcMipLayout>(chain);
++    }
++    tex->_mipLayout = plain;
++    tex->_layout = ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_TILED_6_3;
++    tex->_bytesPerRow = tex->_mipLayout.level_pitch[0];
++    tex->_bytesPerImage = tex->_layerSizeBytes = tex->_mipLayout.layer_size_bytes;
++    tex->_hasMipLayout = mips > 1u || layers > 1u;
++    tex->_nmPixelFormat = fmt;
++    tex->_hwSampleCount = 1u;
++    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++    return tex;
++}
++
++// Several levels or layers in linear memory.
++- (id<MTLTexture>)_newLinearChainWithDescriptor:(MTLTextureDescriptor *)desc format:(uint16_t)fmt {
++    NMV2DeviceState *st = nm_v2_state(self);
++    if (!st) return nil;
++    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
++    const NSUInteger layers = nm_v2_total_slices_for_desc(desc);
++    NmV2LinearMipLayout mipLayout{};
++    const int32_t mrc = nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                                        (uint32_t)mips, (uint32_t)layers, &mipLayout);
++    if (mrc != NM_V2_OK) {
++        nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_layout_err", desc, fmt, mrc);
++        return nil;
++    }
++    NmV2ResourceInfo info{};
++    int32_t arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
++                                       (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
++                                       0, &info);
++    if (arc != NM_V2_OK) {
++        [st _reclaimGpuMemoryForAllocFailure];
++        info = NmV2ResourceInfo{};
++        arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
++                                   (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
++                                   0, &info);
++        if (arc != NM_V2_OK) {
++            nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_alloc_err", desc, fmt, arc, st->_dev);
++            return nil;
++        }
++    }
++    NMV2Texture *tex = [[NMV2Texture alloc] init];
++    tex->_device = (id<MTLDevice>)self;
++    tex->_backendBox = st->_backendBox;
++    tex->_res = info;
++    tex->_desc = [desc copy];
++    tex->_bytesPerRow = mipLayout.level_pitch[0];
++    tex->_bytesPerImage = (NSUInteger)mipLayout.layer_size_bytes;
++    tex->_layerSizeBytes = mipLayout.layer_size_bytes;
++    tex->_mipLayout = mipLayout;
++    tex->_hasMipLayout = YES;
++    tex->_bufferOffset = 0;
++    tex->_nmPixelFormat = fmt;
++    tex->_layout = NM_LAYOUT_LINEAR;
++    tex->_hwSampleCount = 1u;
++    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++    return tex;
++}
++
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
+@@ -38688,7 +39135,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                        sampleCount:(uint32_t)sampleCount
+                            outInfo:&info
+                           outEpoch:&poolEpoch]) {
+-            // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
++            // #910 invariant: Re-init UBWC 4.0 flag plane before reusing a pooled UBWC BO!
+             // Memoryless contents are undefined at the start of every pass, and the pooled flags still match
+             // the pooled pixels (same format, size and layout), so the 0.4 ms reset of a full-screen target
+             // that the compositor creates per frame is not needed.
+@@ -38896,47 +39343,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         return tex;
+     }
+ 
+-    // Phase 3 Layer 6: Multi-mip and/or multi-slice (2DArray / Cube) Linear color texture layout.
+-    if (sampleCount == 1 && !is3D && (mips > 1 || layers > 1)) {
+-        NmV2LinearMipLayout mipLayout{};
+-        const int32_t mrc = nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                                            (uint32_t)mips, (uint32_t)layers, &mipLayout);
+-        if (mrc != NM_V2_OK) {
+-            nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_layout_err", desc, fmt, mrc);
+-            return nil;
+-        }
+-        NmV2ResourceInfo info{};
+-        int32_t arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
+-                                           (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
+-                                           0, &info);
+-        if (arc != NM_V2_OK) {
+-            [st _reclaimGpuMemoryForAllocFailure];
+-            info = NmV2ResourceInfo{};
+-            arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
+-                                       (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
+-                                       0, &info);
+-            if (arc != NM_V2_OK) {
+-                nm_v2_log_nil_tex("newTextureWithDescriptor:", "linear_mip_alloc_err", desc, fmt, arc, st->_dev);
+-                return nil;
+-            }
+-        }
+-        NMV2Texture *tex = [[NMV2Texture alloc] init];
+-        tex->_device = (id<MTLDevice>)self;
+-        tex->_backendBox = st->_backendBox;
+-        tex->_res = info;
+-        tex->_desc = [desc copy];
+-        tex->_bytesPerRow = mipLayout.level_pitch[0];
+-        tex->_bytesPerImage = (NSUInteger)mipLayout.layer_size_bytes;
+-        tex->_layerSizeBytes = mipLayout.layer_size_bytes;
+-        tex->_mipLayout = mipLayout;
+-        tex->_hasMipLayout = YES;
+-        tex->_bufferOffset = 0;
+-        tex->_nmPixelFormat = fmt;
+-        tex->_layout = NM_LAYOUT_LINEAR;
+-        tex->_hwSampleCount = (uint32_t)sampleCount;
+-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+-        return tex;
++    if (sampleCount == 1 && !is3D && !sDisableUbwc) {
++        id<MTLTexture> tiled = [self _newTiledChainWithDescriptor:desc format:fmt];
++        if (tiled) return tiled;
+     }
++    // Phase 3 Layer 6: Multi-mip and/or multi-slice (2DArray / Cube) Linear color texture layout.
++    if (sampleCount == 1 && !is3D && (mips > 1 || layers > 1)) return [self _newLinearChainWithDescriptor:desc format:fmt];
+ 
+     if (sampleCount > 1 && mips > 1) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "msaa_mips_unsupported", desc, fmt, 0);

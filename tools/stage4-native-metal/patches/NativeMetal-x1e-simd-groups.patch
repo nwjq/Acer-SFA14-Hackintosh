@@ -1,0 +1,665 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -126,6 +126,7 @@ struct LoweredReflectionMeta {
+     bool uses_discard = false;
+     bool sets_icb_barrier = false;
+     bool uses_subgroups = false;
++    bool simd_groups = false; // SIMD-groups of 32, see lower_simd_groups
+     bool uses_shared_mem = false;
+     bool uses_simdgroup_matrix = false;
+     bool uses_ray_tracing = false;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -665,6 +665,7 @@ public:
+ 
+         out.status = NM_AIR_OK;
+         out.nir = b_.shader;
++        meta_.simd_groups = entry_.stage == AirStage::Compute && meta_.uses_subgroups;
+         out.meta = std::move(meta_);
+         return out;
+     }
+@@ -8853,6 +8854,7 @@ private:
+         // these tiles in each wave. Keep only this tile's active ballot
+         // word, including when control flow disables part of the tile.
+         auto tile_mask = [&](nir_def *predicate) -> nir_def * {
++            if (entry_.stage == AirStage::Compute) return _nir_build_ballot(&b_, 1, 32, predicate);
+             auto *words = _nir_build_ballot(&b_, 4, 32, predicate);
+             auto *tile = nir_ushr_imm(&b_, subgroup_lane(), 5);
+             auto *word = nir_channel(&b_, words, 0);
+@@ -8861,18 +8863,15 @@ private:
+             return word;
+         };
+         auto vote = [&](nir_def *predicate, bool all) -> nir_def * {
+-            if (!func_uses_sgm_)
+-                return all ? _nir_build_vote_all(&b_, 1, predicate) : _nir_build_vote_any(&b_, 1, predicate);
+-            auto *mask = tile_mask(all ? nir_inot(&b_, predicate) : predicate);
+-            return all ? nir_ieq_imm(&b_, mask, 0) : nir_ine_imm(&b_, mask, 0);
++            return all ? _nir_build_vote_all(&b_, 1, predicate) : _nir_build_vote_any(&b_, 1, predicate);
+         };
+-        auto first_lane = [&]() -> nir_def * {
+-            auto *base = nir_iand_imm(&b_, subgroup_lane(), ~31);
+-            return nir_ior(&b_, base, nir_find_lsb(&b_, tile_mask(nir_imm_true(&b_))));
+-        };
+-        auto first_value = [&](nir_def *value) -> nir_def * {
+-            if (func_uses_sgm_) return _nir_build_shuffle(&b_, value, first_lane());
+-            return _nir_build_read_first_invocation(&b_, value);
++        auto first_value = [&](nir_def *value) -> nir_def * { return _nir_build_read_first_invocation(&b_, value); };
++        // Lane idx (0-3) of each lane's quad.
++        auto from_quad = [&](nir_def *value, nir_def *idx) -> nir_def * {
++            auto *across = nir_ixor(&b_, idx, subgroup_lane()), *odd = nir_test_mask(&b_, across, 1);
++            return nir_bcsel(&b_, nir_test_mask(&b_, across, 2),
++                             nir_bcsel(&b_, odd, _nir_build_quad_swap_diagonal(&b_, value), _nir_build_quad_swap_vertical(&b_, value)),
++                             nir_bcsel(&b_, odd, _nir_build_quad_swap_horizontal(&b_, value), value));
+         };
+         // 1. Subgroup reductions: simd_{sum,product,min,max,and,or,xor} & quad_{sum,product,min,max,and,or,xor}
+         if ((starts_with(op, "air.simd_sum.") || starts_with(op, "air.simd_product.") ||
+@@ -8924,32 +8923,14 @@ private:
+                 idx.reduction_op = static_cast<unsigned>(rop);
+                 return _nir_build_exclusive_scan(&b_, c, idx);
+             };
+-            out.ssa = apply_per_comp(v, [&](nir_def *c) -> nir_def * {
+-                if (!func_uses_sgm_) return scan(c);
+-                // NIR scans have no cluster size. Other tiles contribute
+-                // only the identity. Inactive lanes remain inactive.
+-                auto id = nir_alu_binop_identity(rop, c->bit_size);
+-                auto *identity = nir_build_imm(&b_, 1, c->bit_size, &id);
+-                auto *tile = nir_ushr_imm(&b_, subgroup_lane(), 5);
+-                auto *result = identity;
+-                for (unsigned i = 0; i < 4; ++i) {
+-                    auto *here = nir_ieq_imm(&b_, tile, i);
+-                    auto *prefix = scan(nir_bcsel(&b_, here, c, identity));
+-                    result = nir_bcsel(&b_, here, prefix, result);
+-                }
+-                return result;
+-            });
++            out.ssa = apply_per_comp(v, scan);
+             return true;
+         }
+         // 3. Subgroup shuffles & broadcasts
+-        auto sgm_mask_lane = [&](nir_def *idx) -> nir_def * {
+-            nir_def *hw = subgroup_lane();
+-            return nir_ior(&b_, nir_iand_imm(&b_, hw, ~31), nir_iand_imm(&b_, idx, 31));
+-        };
+         if (starts_with(op, "air.simd_shuffle.") && a0() && a1()) {
+             meta_.uses_subgroups = true;
+             nir_def *lane = as_u32(a1());
+-            if (func_uses_sgm_) lane = sgm_mask_lane(lane);
++            if (func_uses_sgm_) lane = nir_iand_imm(&b_, lane, 31);
+             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
+             return true;
+         }
+@@ -8957,10 +8938,9 @@ private:
+             meta_.uses_subgroups = true;
+             nir_def *delta = as_u32(a1());
+             if (func_uses_sgm_) {
+-                nir_def *hw = subgroup_lane();
+-                nir_def *own = nir_iand_imm(&b_, hw, 31);
+-                nir_def *tgt = nir_bcsel(&b_, nir_ult(&b_, nir_iadd(&b_, own, delta), nir_imm_int(&b_, 32)), nir_iadd(&b_, hw, delta), hw);
+-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
++                nir_def *own = nir_iand_imm(&b_, subgroup_lane(), 31);
++                nir_def *inside = nir_ult_imm(&b_, nir_iadd(&b_, own, delta), 32);
++                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return nir_bcsel(&b_, inside, _nir_build_shuffle_down(&b_, c, delta), c); });
+             } else {
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_down(&b_, c, delta); });
+             }
+@@ -8970,10 +8950,9 @@ private:
+             meta_.uses_subgroups = true;
+             nir_def *delta = as_u32(a1());
+             if (func_uses_sgm_) {
+-                nir_def *hw = subgroup_lane();
+-                nir_def *own = nir_iand_imm(&b_, hw, 31);
+-                nir_def *tgt = nir_bcsel(&b_, nir_uge(&b_, own, delta), nir_isub(&b_, hw, delta), hw);
+-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
++                nir_def *own = nir_iand_imm(&b_, subgroup_lane(), 31);
++                nir_def *inside = nir_uge(&b_, own, delta);
++                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return nir_bcsel(&b_, inside, _nir_build_shuffle_up(&b_, c, delta), c); });
+             } else {
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_up(&b_, c, delta); });
+             }
+@@ -8992,26 +8971,25 @@ private:
+             const bool is_down = starts_with(op, "air.simd_shuffle_rotate_down.");
+             nir_def *inv = subgroup_lane();
+             nir_def *d = as_u32(a1());
+-            nir_def *target = nullptr;
+             if (func_uses_sgm_) {
+-                nir_def *sg = nir_iand_imm(&b_, inv, 31);
+-                target = sgm_mask_lane(is_down ? nir_iadd(&b_, sg, d) : nir_isub(&b_, sg, d));
+-            } else {
+-                nir_def *sz_m1 = nir_iadd_imm(&b_, nir_load_subgroup_size(&b_), -1);
+-                target = nir_iand(&b_, is_down ? nir_iadd(&b_, inv, d) : nir_isub(&b_, inv, d), sz_m1);
++                // Down by d, or up by the rest for the lanes that wrap around.
++                d = nir_iand_imm(&b_, is_down ? d : nir_ineg(&b_, d), 31);
++                nir_def *rest = nir_isub(&b_, nir_imm_int(&b_, 32), d), *inside = nir_ult(&b_, nir_iand_imm(&b_, inv, 31), rest);
++                out.ssa = apply_per_comp(a0(), [&](nir_def *c) {
++                    return nir_bcsel(&b_, inside, _nir_build_shuffle_down(&b_, c, d), _nir_build_shuffle_up(&b_, c, rest));
++                });
++                return true;
+             }
++            nir_def *sz_m1 = nir_iadd_imm(&b_, nir_load_subgroup_size(&b_), -1);
++            nir_def *target = nir_iand(&b_, is_down ? nir_iadd(&b_, inv, d) : nir_isub(&b_, inv, d), sz_m1);
+             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, target); });
+             return true;
+         }
+         if (starts_with(op, "air.simd_broadcast.") && a0() && a1()) {
+             meta_.uses_subgroups = true;
+             nir_def *lane = as_u32(a1());
+-            if (func_uses_sgm_) {
+-                nir_def *tgt = sgm_mask_lane(lane);
+-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
+-            } else {
+-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_invocation(&b_, c, lane); });
+-            }
++            if (func_uses_sgm_) lane = nir_iand_imm(&b_, lane, 31);
++            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_invocation(&b_, c, lane); });
+             return true;
+         }
+         if (starts_with(op, "air.simd_broadcast_first.") && a0()) {
+@@ -9051,7 +9029,7 @@ private:
+         }
+         if (op == "air.simd_is_first") {
+             meta_.uses_subgroups = true;
+-            out.ssa = func_uses_sgm_ ? nir_ieq(&b_, subgroup_lane(), first_lane()) : _nir_build_elect(&b_, 1);
++            out.ssa = _nir_build_elect(&b_, 1);
+             return true;
+         }
+         if (op == "air.simd_is_helper_thread") {
+@@ -9121,8 +9099,8 @@ private:
+         }
+         if (starts_with(op, "air.quad_broadcast_first.") && a0()) {
+             meta_.uses_subgroups = true;
+-            auto *lane = quad_first();
+-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
++            auto *lane = nir_find_lsb(&b_, quad_mask(nir_imm_true(&b_)));
++            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return from_quad(c, lane); });
+             return true;
+         }
+         if ((op == "air.quad_any" || op == "air.quad_all") && a0()) {
+@@ -9154,12 +9132,14 @@ private:
+             const bool down = contains(op, "_fill_down.");
+             auto *moved = down ? nir_iadd(&b_, lane, delta) : nir_isub(&b_, lane, delta);
+             auto *inside = down ? nir_uge(&b_, mask, moved) : nir_uge(&b_, lane, delta);
+-            auto *source = nir_ior(&b_, nir_iand(&b_, hw, nir_inot(&b_, mask)), nir_iand(&b_, moved, mask));
++            auto *rest = nir_isub(&b_, nir_iadd_imm(&b_, mask, 1), delta);
+             nir_def *lanes[16];
+             const unsigned n = std::min<unsigned>(args[0].ssa->num_components, 16u);
+             for (unsigned i = 0; i < n; ++i)
+-                lanes[i] = nir_bcsel(&b_, inside, _nir_build_shuffle(&b_, nir_channel(&b_, args[0].ssa, i), source),
+-                                     _nir_build_shuffle(&b_, nir_channel(&b_, args[1].ssa, i), source));
++                lanes[i] = down ? nir_bcsel(&b_, inside, _nir_build_shuffle_down(&b_, nir_channel(&b_, args[0].ssa, i), delta),
++                                            _nir_build_shuffle_up(&b_, nir_channel(&b_, args[1].ssa, i), rest))
++                                : nir_bcsel(&b_, inside, _nir_build_shuffle_up(&b_, nir_channel(&b_, args[0].ssa, i), delta),
++                                            _nir_build_shuffle_down(&b_, nir_channel(&b_, args[1].ssa, i), rest));
+             out.ssa = n == 1 ? lanes[0] : nir_vec(&b_, lanes, n);
+             return true;
+         }
+@@ -9177,9 +9157,7 @@ private:
+             if (eval_const_u64(a1(), kl)) {
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_quad_broadcast(&b_, c, qlane); });
+             } else {
+-                nir_def *inv = subgroup_lane();
+-                nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), qlane);
+-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
++                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return from_quad(c, qlane); });
+             }
+             return true;
+         }
+@@ -9205,8 +9183,8 @@ private:
+                 }
+             }
+             nir_def *inv = subgroup_lane();
+-            nir_def *sg_lane = nir_ixor(&b_, inv, nir_iand_imm(&b_, as_u32(a1()), 3));
+-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
++            nir_def *source = nir_ixor(&b_, inv, as_u32(a1()));
++            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return from_quad(c, source); });
+             return true;
+         }
+         const bool quad_rotate = starts_with(op, "air.quad_shuffle_rotate_down.") || starts_with(op, "air.quad_shuffle_rotate_up.");
+@@ -9221,8 +9199,7 @@ private:
+             if (!quad_rotate)
+                 target = nir_bcsel(&b_, is_down ? nir_ult(&b_, nir_iadd(&b_, ql, d), nir_imm_int(&b_, 4)) : nir_uge(&b_, ql, d),
+                                    target, ql);
+-            nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), target);
+-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
++            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return from_quad(c, target); });
+             return true;
+         }
+ 
+@@ -11526,6 +11503,7 @@ private:
+         }
+         out.status = NM_AIR_OK;
+         out.nir = b_.shader;
++        meta_.simd_groups = entry_.stage == AirStage::Compute && meta_.uses_subgroups;
+         out.meta = std::move(meta_);
+         return out;
+     }
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -21,7 +21,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v96-x1e-rt-long+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v97-x1e-simd+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_internal.hpp b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+--- a/cpp/air-to-nir/src/air_to_nir_internal.hpp
++++ b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+@@ -51,6 +51,12 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
+                                 const AirModule &mod,
+                                 const AirEntryPointMeta &entry,
+                                 const LoweringOptions &opts);
++
++// Compute kernels see SIMD-groups of 32 lanes (meta.simd_groups), while a wave has 64 or 128. For them lower_air_to_nir
++// writes NIR's subgroup operations as if a subgroup were 32 lanes: scans, votes, elect, one-word ballots, reads, and
++// shuffles with an index below 32. Reductions have a cluster size of 32. This pass turns them into operations on the
++// wave, for `count` groups at most. Relative shuffles, four-word ballots and quad operations mean the wave as usual.
++bool lower_simd_groups(nir_shader *nir, unsigned count);
+ #endif
+ 
+ } // namespace nm::air
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -4079,6 +4079,18 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         res.error_detail = std::move(budget_err);
+         return res;
+     }
++    static const bool s_small_tpg_single = []() {
++        const char *e = std::getenv("NM_AIR_SMALL_TPG_SINGLE");
++        return !e || !e[0] || e[0] != '0';
++    }();
++    const uint64_t override_tpg_total =
++        (entry.stage == AirStage::Compute && opts.local_size_override[0] > 0u)
++            ? (static_cast<uint64_t>(opts.local_size_override[0]) *
++               static_cast<uint64_t>(std::max(1u, opts.local_size_override[1])) *
++               static_cast<uint64_t>(std::max(1u, opts.local_size_override[2])))
++            : 0ULL;
++    const bool small_group = s_small_tpg_single && override_tpg_total > 0ULL && override_tpg_total <= 64ULL;
++    if (res.meta.simd_groups) lower_simd_groups(nir, small_group ? 2u : 4u);
+     narrow_readonly_buffer_bindings(nir, res.meta);
+     promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
+     lower_float_atomics_to_cas(nir);
+@@ -4195,19 +4207,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         res.nir_text = nir_to_string(nir);
+     }
+ 
+-    static const bool s_small_tpg_single = []() {
+-        const char *e = std::getenv("NM_AIR_SMALL_TPG_SINGLE");
+-        return !e || !e[0] || e[0] != '0';
+-    }();
+-    const uint64_t override_tpg_total =
+-        (entry.stage == AirStage::Compute && opts.local_size_override[0] > 0u)
+-            ? (static_cast<uint64_t>(opts.local_size_override[0]) *
+-               static_cast<uint64_t>(std::max(1u, opts.local_size_override[1])) *
+-               static_cast<uint64_t>(std::max(1u, opts.local_size_override[2])))
+-            : 0ULL;
+     struct ir3_shader_options sh_opts{};
+-    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+-        (s_small_tpg_single && override_tpg_total > 0ULL && override_tpg_total <= 64ULL)) {
++    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) || small_group) {
+         // Force single wavesize (64) for FS subgroup shaders and <=64-thread specialized compute
+         // dispatches (doubles workgroup occupancy per SP and halves subgroup reduction steps).
+         sh_opts.api_wavesize = IR3_SINGLE_ONLY;
+diff --git a/cpp/air-to-nir/src/x1e_simd_groups.cpp b/cpp/air-to-nir/src/x1e_simd_groups.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/src/x1e_simd_groups.cpp
+@@ -0,0 +1,353 @@
++// SPDX-License-Identifier: MIT
++// SIMD-groups of 32 lanes on waves of 64 or 128. See lower_simd_groups in air_to_nir_internal.hpp.
++#include "air_to_nir_internal.hpp"
++
++#ifdef NM_AIR_HAS_MESA
++#include <functional>
++#include <vector>
++
++namespace nm::air {
++namespace {
++
++// What the hardware offers, with the time that a wave of 64 took on an X1-85:
++//   read    1   one lane's value for the whole wave: `br` on a predicate and a move to a shared register
++//   quad    1   quad swaps and broadcasts
++//   brcst   2   brcst.active.w2/w4/w8 give the upper half of each cluster the value of the last running lane in the
++//               lower half. A cluster of 16 can be encoded but gives wrong values.
++//   shfl    4   moves by an exclusive or or a rotation that is the same for the whole wave
++//   scan   24   ir3's loop over the eight clusters of 8 lanes
++// Hence no loops as long as the running lanes of a group are the usual ones. The wave tests that once, on shared
++// registers. Selecting between values on shared registers costs as much as the reads.
++class Groups {
++public:
++    Groups(nir_shader *nir, unsigned count) : nir_(nir), count_(count) {}
++
++    bool run() {
++        nir_function_impl *impl = nir_shader_get_entrypoint(nir_);
++        struct Work {
++            nir_intrinsic_instr *op;
++            bool one_value, one_index;
++            unsigned mask; // operations with the same number see the same running lanes
++        };
++        std::vector<Work> work;
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                auto *op = nir_instr_as_intrinsic(instr);
++                if (!ours(op)) continue;
++                // One value for each group means for the analysis what one value for the wave does.
++                if (op->intrinsic == nir_intrinsic_reduce && nir_intrinsic_cluster_size(op) == 32) nir_intrinsic_set_cluster_size(op, 0);
++                work.push_back({op, false, false, 0});
++            }
++        }
++        if (work.empty()) return false;
++        nir_metadata_require(impl, nir_metadata_block_index);
++        nir_divergence_analysis(nir_);
++        for (auto &w : work) {
++            const unsigned sources = nir_intrinsic_infos[w.op->intrinsic].num_srcs;
++            w.one_value = sources > 0 && !nir_src_is_divergent(&w.op->src[0]);
++            w.one_index = sources > 1 && !nir_src_is_divergent(&w.op->src[1]);
++            w.mask = together(w.op->instr.block) ? 0 : w.op->instr.block->index + 1;
++        }
++
++        b_ = nir_builder_at(nir_before_impl(impl));
++        find_lanes();
++        unsigned have = ~0u;
++        for (auto &w : work) {
++            b_.cursor = nir_before_instr(&w.op->instr);
++            if (w.mask != have) {
++                // The first block runs before everything else, so its mask also serves later blocks.
++                if (w.mask == 0 && entry_.words[0] == nullptr) {
++                    const auto here = b_.cursor;
++                    b_.cursor = nir_after_def(own_);
++                    entry_ = running(nir_imm_true(&b_));
++                    b_.cursor = here;
++                }
++                now_ = w.mask == 0 ? entry_ : running(nir_imm_true(&b_));
++                have = w.mask;
++            }
++            nir_def *result = lower(w.op, w.one_value, w.one_index);
++            nir_def_replace(&w.op->def, result);
++        }
++        nir_progress(true, impl, nir_metadata_none);
++        return true;
++    }
++
++private:
++    struct Running {
++        nir_def *words[4]{}; // one for each group, the same on all lanes
++        nir_def *mine = nullptr;
++    };
++
++    nir_shader *nir_;
++    const unsigned count_;
++    nir_builder b_{};
++    nir_def *lane_ = nullptr, *own_ = nullptr, *group_ = nullptr, *wide_ = nullptr;
++    Running entry_, now_;
++
++    static bool ours(const nir_intrinsic_instr *op) {
++        switch (op->intrinsic) {
++            case nir_intrinsic_reduce: return nir_intrinsic_cluster_size(op) == 32 || nir_intrinsic_cluster_size(op) == 4;
++            case nir_intrinsic_inclusive_scan:
++            case nir_intrinsic_exclusive_scan:
++            case nir_intrinsic_read_invocation:
++            case nir_intrinsic_read_first_invocation:
++            case nir_intrinsic_shuffle:
++            case nir_intrinsic_vote_any:
++            case nir_intrinsic_vote_all:
++            case nir_intrinsic_elect: return true;
++            case nir_intrinsic_ballot: return op->def.num_components == 1;
++            default: return false;
++        }
++    }
++
++    // Whether the lanes of a group reach the block all or not at all.
++    static bool together(nir_block *block) {
++        for (nir_cf_node *n = block->cf_node.parent; n && n->type != nir_cf_node_function; n = n->parent) {
++            if (n->type == nir_cf_node_if && nir_src_is_divergent(&nir_cf_node_as_if(n)->condition)) return false;
++            if (n->type == nir_cf_node_loop && nir_loop_is_divergent(nir_cf_node_as_loop(n))) return false;
++        }
++        return true;
++    }
++
++    // The threads of a partial threadgroup are packed into the wave. nir_load_subgroup_invocation goes by the
++    // nominal size instead when ir3 lowers it, and so does nir_shuffle, which is why neither is used here.
++    void find_lanes() {
++        auto *id = nir_load_local_invocation_id(&b_);
++        nir_def *size = nullptr;
++        if (nir_->info.workgroup_size_variable) {
++            size = nir_load_workgroup_size(&b_);
++        } else {
++            size = nir_imm_ivec3(&b_, nir_->info.workgroup_size[0], nir_->info.workgroup_size[1], nir_->info.workgroup_size[2]);
++        }
++        nir_def *index = nir_channel(&b_, id, 0);
++        const bool line = !nir_->info.workgroup_size_variable && nir_->info.workgroup_size[1] == 1 && nir_->info.workgroup_size[2] == 1;
++        if (!line) {
++            auto *grid = nir_load_base_workgroup_id(&b_, 32);
++            auto *left = nir_isub(&b_, grid, nir_imul(&b_, nir_load_workgroup_id(&b_), size));
++            auto *real = nir_bcsel(&b_, nir_ieq_imm(&b_, grid, 0), size, nir_umin(&b_, size, left));
++            auto *row = nir_iadd(&b_, nir_channel(&b_, id, 1), nir_imul(&b_, nir_channel(&b_, id, 2), nir_channel(&b_, real, 1)));
++            index = nir_iadd(&b_, index, nir_imul(&b_, row, nir_channel(&b_, real, 0)));
++        }
++        if (count_ > 2) wide_ = nir_ugt_imm(&b_, nir_load_subgroup_size(&b_), 64);
++        lane_ = count_ > 2 ? nir_iand(&b_, index, nir_iadd_imm(&b_, nir_load_subgroup_size(&b_), -1)) : nir_iand_imm(&b_, index, 63);
++        group_ = nir_ushr_imm(&b_, lane_, 5);
++        own_ = nir_iand_imm(&b_, lane_, 31);
++    }
++
++    nir_def *pick(nir_def *const *values) { // the one of this lane's group
++        nir_def *v = values[0];
++        for (unsigned g = 1; g < count_; ++g) v = nir_bcsel(&b_, nir_ieq_imm(&b_, group_, g), values[g], v);
++        return v;
++    }
++
++    Running running(nir_def *predicate) {
++        Running r;
++        auto *all = nir_ballot(&b_, 4, 32, predicate);
++        for (unsigned g = 0; g < count_; ++g) r.words[g] = nir_channel(&b_, all, g);
++        r.mine = pick(r.words);
++        return r;
++    }
++
++    nir_def *quad_mask() {
++        return nir_iand_imm(&b_, nir_ushr(&b_, now_.mine, nir_iand_imm(&b_, own_, 28)), 15);
++    }
++
++    nir_def *groups_are(const std::function<nir_def *(nir_def *)> &test) { // all groups of the wave
++        auto *yes = test(now_.words[0]);
++        for (unsigned g = 1; g < count_; ++g) yes = nir_iand(&b_, yes, test(now_.words[g]));
++        return yes;
++    }
++
++    // Runs `make` for each group with the lanes of the others switched off. The results meet in selections rather than
++    // in phis, and not in a loop with a break: where the branch out of ir3's scan over clusters also leaves the
++    // enclosing block (to pass by the copy of a phi in the other branch, or to end a loop), lanes get lost.
++    nir_def *one_by_one(const std::function<nir_def *()> &make) {
++        nir_def *result = nullptr;
++        for (unsigned g = 0; g < count_; ++g) {
++            auto *turn = nir_push_if(&b_, nir_ieq_imm(&b_, group_, g));
++            auto *here = make();
++            nir_pop_if(&b_, turn);
++            here = nir_if_phi(&b_, here, nir_undef(&b_, 1, here->bit_size));
++            result = result ? nir_bcsel(&b_, nir_ieq_imm(&b_, group_, g), here, result) : here;
++        }
++        return result;
++    }
++
++    // The value of the lane on which key == n, for the whole wave.
++    nir_def *read(nir_def *value, nir_def *key, unsigned n) {
++        const unsigned bits = value->bit_size;
++        auto *word = bits == 1 ? nir_b2i32(&b_, value) : nir_u2u32(&b_, value);
++        word = nir_read_invocation_cond_ir3(&b_, 32, word, nir_ieq_imm(&b_, key, n));
++        return bits == 1 ? nir_ine_imm(&b_, word, 0) : nir_u2uN(&b_, word, bits);
++    }
++
++    // make(first group) for groups 0 and 1, and for 2 and 3 on waves that have them.
++    nir_def *halves(const std::function<nir_def *(unsigned)> &make) {
++        auto *low = make(0);
++        if (count_ <= 2) return low;
++        auto *more = nir_push_if(&b_, wide_);
++        auto *high = nir_bcsel(&b_, nir_ult_imm(&b_, group_, 2), low, make(2));
++        nir_pop_if(&b_, more);
++        return nir_if_phi(&b_, high, low);
++    }
++
++    nir_def *from_lane(nir_def *value, nir_def *index) { // index is one value for the group
++        auto *key = nir_bcsel(&b_, nir_ieq(&b_, own_, index), group_, nir_imm_int(&b_, 255));
++        return halves([&](unsigned g) {
++            auto *a = read(value, key, g), *b = read(value, key, g + 1);
++            return nir_bcsel(&b_, nir_ieq_imm(&b_, group_, g), a, b);
++        });
++    }
++
++    nir_def *from_first(nir_def *value) { return from_lane(value, nir_find_lsb(&b_, now_.mine)); }
++
++    // Whether the lanes read from a constant distance rather than from anywhere.
++    static bool steady_distance(nir_def *index) {
++        for (int i = 0; i < 8; ++i) {
++            auto *alu = nir_def_as_alu_or_null(index);
++            if (!alu) return false;
++            switch (alu->op) {
++                case nir_op_iand:
++                case nir_op_umod:
++                    if (!nir_src_is_const(alu->src[1].src)) return false;
++                    [[fallthrough]];
++                case nir_op_u2u32:
++                case nir_op_u2u16:
++                case nir_op_i2i32:
++                case nir_op_mov:
++                    index = alu->src[0].src.ssa;
++                    continue;
++                case nir_op_iadd:
++                case nir_op_isub: {
++                    const bool a = nir_src_is_divergent(&alu->src[0].src), b = nir_src_is_divergent(&alu->src[1].src);
++                    if (a == b || (alu->op == nir_op_isub && b)) return false;
++                    auto *moving = nir_def_as_alu_or_null(alu->src[b].src.ssa);
++                    return !moving || moving->op != nir_op_ineg;
++                }
++                default: return false;
++            }
++        }
++        return false;
++    }
++
++    nir_def *lower(nir_intrinsic_instr *op, bool one_value, bool one_index) {
++        nir_def *value = nir_intrinsic_infos[op->intrinsic].num_srcs ? op->src[0].ssa : nullptr;
++        switch (op->intrinsic) {
++            case nir_intrinsic_ballot:
++                return nir_u2uN(&b_, nir_src_is_const(op->src[0]) && nir_src_as_bool(op->src[0]) ? now_.mine : running(value).mine,
++                                op->def.bit_size);
++            case nir_intrinsic_vote_any: return one_value ? value : nir_ine_imm(&b_, running(value).mine, 0);
++            case nir_intrinsic_vote_all:
++                return one_value ? value : nir_ieq_imm(&b_, running(nir_inot(&b_, value)).mine, 0);
++            case nir_intrinsic_elect: return nir_ieq(&b_, own_, nir_find_lsb(&b_, now_.mine));
++            case nir_intrinsic_read_first_invocation: return one_value ? value : from_first(value);
++            case nir_intrinsic_read_invocation: return one_value ? value : from_lane(value, op->src[1].ssa);
++            case nir_intrinsic_shuffle: {
++                if (one_value) return value;
++                auto *index = op->src[1].ssa;
++                if (one_index) return from_lane(value, index);
++                // ir3 makes a loop with one shfl for every different distance. With an exclusive or there are at
++                // most 32, all of them inside the group.
++                return steady_distance(index) ? nir_shuffle_down(&b_, value, nir_isub(&b_, index, own_))
++                                              : nir_shuffle_xor(&b_, value, nir_ixor(&b_, index, own_));
++            }
++            case nir_intrinsic_reduce:
++            case nir_intrinsic_inclusive_scan:
++            case nir_intrinsic_exclusive_scan: return fold(op, value, one_value);
++            default: return value;
++        }
++    }
++
++    nir_def *fold(nir_intrinsic_instr *op, nir_def *value, bool one_value) {
++        const auto f = static_cast<nir_op>(nir_intrinsic_reduction_op(op));
++        const bool reduce = op->intrinsic == nir_intrinsic_reduce, quad = reduce && nir_intrinsic_cluster_size(op) == 4;
++        const bool exclusive = op->intrinsic == nir_intrinsic_exclusive_scan;
++        if (one_value) {
++            if (!exclusive && f != nir_op_iadd && f != nir_op_fadd && f != nir_op_ixor && f != nir_op_imul && f != nir_op_fmul)
++                return value;
++            if (f == nir_op_iadd || f == nir_op_fadd || f == nir_op_ixor) {
++                auto *mask = quad ? quad_mask() : now_.mine;
++                if (!reduce) { // two shifts, because a shift by 32 is one by 0
++                    auto *through = nir_ushr(&b_, nir_imm_int(&b_, -1), nir_isub_imm(&b_, 31, own_));
++                    mask = nir_iand(&b_, mask, exclusive ? nir_ushr_imm(&b_, through, 1) : through);
++                }
++                auto *n = nir_bit_count(&b_, mask);
++                if (f == nir_op_fadd) return nir_fmul(&b_, value, nir_u2fN(&b_, n, value->bit_size));
++                if (f == nir_op_ixor) n = nir_iand_imm(&b_, n, 1);
++                return nir_imul(&b_, value, nir_u2uN(&b_, n, value->bit_size));
++            }
++        }
++        // Registers and brcst have at least 16 bits.
++        const unsigned bits = value->bit_size;
++        if (bits == 8) value = f == nir_op_imin || f == nir_op_imax ? nir_i2i16(&b_, value) : nir_u2u16(&b_, value);
++        const nir_const_value constant = nir_alu_binop_identity(f, value->bit_size);
++        auto *none = nir_build_imm(&b_, 1, value->bit_size, &constant);
++        auto both = [&](nir_def *x, nir_def *y) { return nir_build_alu2(&b_, f, x, y); };
++        // Leaves the result of each block of 8 on its last running lane, and that of the lanes before in `before`.
++        auto blocks_of_8 = [&](nir_def *&v, nir_def **before) {
++            for (unsigned width : {2, 4, 8}) {
++                auto *lower_half = nir_brcst_active_ir3(&b_, none, v, width);
++                v = both(v, lower_half);
++                if (before) *before = both(*before, lower_half);
++            }
++        };
++
++        nir_def *result = nullptr;
++        if (quad) {
++            // Whole quads, or none of their lanes.
++            auto *whole = nir_push_if(&b_, groups_are([&](nir_def *word) {
++                return nir_ieq_imm(&b_, nir_iand_imm(&b_, nir_ixor(&b_, word, nir_ushr_imm(&b_, word, 1)), 0x77777777), 0);
++            }));
++            auto *fast = both(value, nir_quad_swap_horizontal(&b_, value));
++            fast = both(fast, nir_quad_swap_vertical(&b_, fast));
++            nir_push_else(&b_, whole);
++            auto *mask = quad_mask(), *slow = none;
++            for (unsigned i = 0; i < 4; ++i)
++                slow = both(slow, nir_bcsel(&b_, nir_test_mask(&b_, mask, 1u << i), nir_quad_broadcast(&b_, value, nir_imm_int(&b_, i)), none));
++            nir_pop_if(&b_, whole);
++            result = nir_if_phi(&b_, fast, slow);
++        } else if (reduce) {
++            auto *whole = nir_push_if(&b_, groups_are([&](nir_def *word) { return nir_ult_imm(&b_, nir_iadd_imm(&b_, word, 1), 2); }));
++            auto *fast = both(value, nir_quad_swap_horizontal(&b_, value));
++            fast = both(fast, nir_quad_swap_vertical(&b_, fast));
++            for (unsigned bit : {4, 8, 16}) fast = both(fast, nir_shuffle_xor(&b_, fast, nir_imm_int(&b_, bit)));
++            nir_push_else(&b_, whole);
++            blocks_of_8(value, nullptr);
++            auto *slow = one_by_one([&] { return nir_reduce_clusters_ir3(&b_, value, f); });
++            nir_pop_if(&b_, whole);
++            result = nir_if_phi(&b_, fast, slow);
++        } else {
++            auto *before = none;
++            blocks_of_8(value, exclusive ? &before : nullptr);
++            // Where the running lanes are the first ones, the blocks before that of a running lane are complete.
++            auto *packed = nir_push_if(&b_, groups_are([&](nir_def *word) { return nir_ieq_imm(&b_, nir_iand(&b_, word, nir_iadd_imm(&b_, word, 1)), 0); }));
++            auto *at = nir_ushr_imm(&b_, own_, 3);
++            auto *fast = halves([&](unsigned g) {
++                nir_def *total[2];
++                for (unsigned k = 0; k < 2; ++k) {
++                    const unsigned lane = (g + k) * 32;
++                    auto *one = read(value, lane_, lane + 7), *two = both(one, read(value, lane_, lane + 15)),
++                         *three = both(two, read(value, lane_, lane + 23));
++                    total[k] = nir_bcsel(&b_, nir_ieq_imm(&b_, at, 1), one, nir_bcsel(&b_, nir_ieq_imm(&b_, at, 2), two, three));
++                }
++                return nir_bcsel(&b_, nir_ieq_imm(&b_, group_, g), total[0], total[1]);
++            });
++            fast = both(nir_bcsel(&b_, nir_ieq_imm(&b_, at, 0), none, fast), exclusive ? before : value);
++            nir_push_else(&b_, packed);
++            auto *slow = one_by_one([&] {
++                return exclusive ? nir_exclusive_scan_clusters_ir3(&b_, value, before, f) : nir_inclusive_scan_clusters_ir3(&b_, value, f);
++            });
++            nir_pop_if(&b_, packed);
++            result = nir_if_phi(&b_, fast, slow);
++        }
++        return bits == 8 ? nir_u2u8(&b_, result) : result;
++    }
++};
++
++} // namespace
++
++bool lower_simd_groups(nir_shader *nir, unsigned count) { return Groups(nir, count).run(); }
++
++} // namespace nm::air
++#endif

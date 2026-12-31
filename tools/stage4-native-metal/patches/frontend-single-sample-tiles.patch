@@ -1,0 +1,64 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -39259,12 +39259,19 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_layout_err", desc, fmt, (int32_t)tst);
+             return nil;
+         }
++        // Room for the compression flags of the depth plane, for the passes that do not keep the depth.
++        uint64_t allocBytes = tiled.total_bo_bytes;
++        NmA740Ubwc4Layout depthFlags{};
++        if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 && sampleCount == 1 && layers == 1 &&
++            nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, NM_FMT_DEPTH32_FLOAT, 1u, 1u, 1u, &depthFlags) == NM_EMIT_OK) {
++            allocBytes += depthFlags.flag_total_bytes;
++        }
+         NmV2ResourceInfo info{};
+         uint64_t poolEpoch = 0ULL;
+         const BOOL poolEligible = (layers == 1 &&
+-            tiled.total_bo_bytes >= kNMV2OwnedPoolMinBytes && tiled.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
++            allocBytes >= kNMV2OwnedPoolMinBytes && allocBytes <= nm_v2_owned_tex_pool_max_single_bytes());
+         BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+-                                                 allocBytes:tiled.total_bo_bytes
++                                                 allocBytes:allocBytes
+                                                      layout:NM_LAYOUT_TILED_6_3
+                                                 pixelFormat:fmt
+                                                       width:(uint32_t)desc.width
+@@ -39282,7 +39289,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         }
+         if (!gotBo) {
+             poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+-            int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
++            int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, allocBytes, 4096,
+                                                            fmt, NM_LAYOUT_TILED_6_3,
+                                                            (uint32_t)desc.width, (uint32_t)desc.height,
+                                                            tiled.pixel_pitch, 0, &info);
+@@ -39290,7 +39297,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                 [st _reclaimGpuMemoryForAllocFailure];
+                 poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+                 info = NmV2ResourceInfo{};
+-                arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
++                arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, allocBytes, 4096,
+                                                        fmt, NM_LAYOUT_TILED_6_3,
+                                                        (uint32_t)desc.width, (uint32_t)desc.height,
+                                                        tiled.pixel_pitch, 0, &info);
+@@ -39307,9 +39314,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                 (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+                 ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+             if (!skipPoolZero) {
+-                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
++                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < allocBytes)
+                     ? info.size_bytes
+-                    : tiled.total_bo_bytes;
++                    : allocBytes;
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+                 nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                 info.token_kind, info.token_flags);
+@@ -39338,7 +39345,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         tex->_hwSampleCount = (uint32_t)sampleCount;
+         if (poolEligible && poolEpoch != 0ULL) {
+             tex->_ownedPoolEpoch = poolEpoch;
+-            tex->_ownedPoolAllocBytes = tiled.total_bo_bytes;
++            tex->_ownedPoolAllocBytes = allocBytes;
+         }
+         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+         return tex;

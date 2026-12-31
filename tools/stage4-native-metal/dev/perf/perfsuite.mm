@@ -344,6 +344,12 @@ static void copies() {
     }
     id<MTLBuffer> a = [dev newBufferWithLength:64 << 20 options:MTLResourceStorageModeShared], b = [dev newBufferWithLength:64 << 20 options:MTLResourceStorageModeShared];
     memset(a.contents, 1, a.length); memset(b.contents, 0, b.length);
+    // The first copy of 4 KiB or more starts the compiler for the copy kernel, which takes about 0.3 s without a cache.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        [e copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:1 << 20];
+        [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; usleep(600000);
+    }
     bench("copy_buf_2000x256B", 10, ^(id<MTLCommandBuffer> cb, int) {
         id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
         for (int i = 0; i < 2000; i++) [e copyFromBuffer:a sourceOffset:i * 512 toBuffer:b destinationOffset:i * 512 size:256];

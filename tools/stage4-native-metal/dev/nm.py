@@ -541,7 +541,7 @@ def register(script, pattern, name):
 
 
 def publish(name, commits='HEAD'):
-    if not re.fullmatch(r'[a-z0-9-]+', name):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', name):
         fail('bad patch name')
     base, head = commits.split('..') if '..' in commits else (commits + '^', commits)
     git = ['git', '-C', MAIN]

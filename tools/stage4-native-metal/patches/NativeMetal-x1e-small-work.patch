@@ -1,0 +1,448 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -264,6 +264,9 @@ public:
+     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                       uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints = 0u);
+     NmEmitStatus emit_a740_submit_end_sync();
++    // After the last CP_MEMCPY of a run: its writes are in memory and visible to shaders.
++    NmEmitStatus emit_a740_cp_copy_end();
++    [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
+ 
+     // X1E_SYSMEM_TURBO_DECL: lightweight SYSMEM RB->TPL1 barrier keeping 3 MiB CCU hot
+     // (CCU_CLEAN_COLOR [+DEPTH/+RESOLVE] + WAIT_MEM_WRITES + WFI + CACHE_INVALIDATE7 + WFI).
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -962,6 +962,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         // reads the colour attachment still need per-overlap flushing to stay in primitive order.
+         bool fb_order_toggle = false;
+         a6xx_single_prim_mode fb_order_mode = NO_FLUSH;
++        a6xx_single_prim_mode fb_order_pipeline = NO_FLUSH; // what the bound pipeline needs within a draw
++        bool fb_order_barrier = false;                      // a barrier follows the last draw
+         NmSysmemLrzState lrz{};
+         bool binning_only = false; // no fragment state: the binning pass must not load any
+         bool pipe_late_in_query = false; // sample shading or a fixed sample mask
+@@ -1289,10 +1291,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_SET_GRAPHICS_BINDLESS: return 8u;
+             case NM_CMD_SET_SHADER_UBO: return 8u;
+             case NM_CMD_SET_FS_PREFETCH: return 16u;
+-            case NM_CMD_DRAW_PRIMITIVES: return 34u;
+-            case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 42u;
+-            case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 32u;
+-            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 38u;
++            case NM_CMD_DRAW_PRIMITIVES: return 36u;
++            case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 44u;
++            case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 34u;
++            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 40u;
+             case NM_CMD_WAIT_FENCE:
+             case NM_CMD_SIGNAL_FENCE:
+             case NM_CMD_BARRIER: return 32u;
+@@ -1347,6 +1349,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             return os;
+         };
+ 
++        // A single triangle behind a barrier has nothing to be ordered against, and FLUSH_PER_OVERLAP costs 0.6 us
++        // even then. Raster order groups cover buffers and textures too and have no barrier, so they always keep it.
++        const auto order_draw = [&](uint32_t prim_type, uint32_t vertices, uint32_t instances) -> NmEmitStatus {
++            const bool alone = pstate.fb_order_barrier && instances <= 1u && vertices <= 3u &&
++                               (prim_type == NM_PRIM_TRIANGLE_LIST || prim_type == NM_PRIM_TRIANGLE_STRIP);
++            pstate.fb_order_barrier = false;
++            return set_fb_order(dst_writer, pstate, alone && pstate.fb_order_pipeline == FLUSH_PER_OVERLAP
++                                                        ? NO_FLUSH : pstate.fb_order_pipeline);
++        };
++
+         switch (c.opcode) {
+             case NM_CMD_NOP: {
+                 if (!record_only) {
+@@ -1497,9 +1509,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     written = 1u;
+                 }
+                 const bool feedback = (((rp_pl.fs_flags >> 8u) & 0xFFu) & written) != 0u;
+-                rs = set_fb_order(dst_writer, pstate,
+-                                  ordered ? FLUSH_PER_OVERLAP_AND_OVERWRITE : feedback ? FLUSH_PER_OVERLAP : NO_FLUSH);
+-                if (rs != NM_EMIT_OK) return rs;
++                pstate.fb_order_pipeline =
++                    ordered ? FLUSH_PER_OVERLAP_AND_OVERWRITE : feedback ? FLUSH_PER_OVERLAP : NO_FLUSH;
+                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
+                 // full path) dropped any earlier SB6_FS_TEX load, so reload it after this bind.
+                 if (reads_fb) {
+@@ -1886,7 +1897,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(40u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1902,6 +1913,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                rs = order_draw(prim_type, vcount, icount);
++                if (rs != NM_EMIT_OK) return rs;
+                 const bool emit_pr = !pstate.last_pr_valid || pstate.last_pr_en;
+                 pstate.last_pr_valid = true;
+                 pstate.last_pr_en = false;
+@@ -1936,7 +1949,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(46u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(48u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1952,6 +1965,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                rs = order_draw(prim_type, icount, inst_cnt);
++                if (rs != NM_EMIT_OK) return rs;
+                 const bool is_u32 = (idx_type == NM_INDEX_TYPE_UINT32);
+                 const uint32_t eff_pr_idx = pr_enable
+                     ? (pr_has_custom
+@@ -1977,7 +1992,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(36u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1993,6 +2008,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                rs = order_draw(prim_type, UINT32_MAX, UINT32_MAX);
++                if (rs != NM_EMIT_OK) return rs;
+                 const uint32_t dst_off = pstate.vs_dp_dwords > 0u ? pstate.vs_dp_offset : 0u;
+                 const bool need_wfm = !pstate.indirect_wfm_done;
+                 pstate.indirect_wfm_done = true;
+@@ -2028,7 +2045,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(42u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(44u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -2044,6 +2061,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                rs = order_draw(prim_type, UINT32_MAX, UINT32_MAX);
++                if (rs != NM_EMIT_OK) return rs;
+                 const uint32_t dst_off = pstate.vs_dp_dwords > 0u ? pstate.vs_dp_offset : 0u;
+                 const bool need_wfm = !pstate.indirect_wfm_done;
+                 pstate.indirect_wfm_done = true;
+@@ -2075,6 +2094,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             }
+             case NM_CMD_BARRIER: {
+                 pstate.indirect_wfm_done = false;
++                pstate.fb_order_barrier = true;
+                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
+                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL);
+@@ -6246,27 +6266,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                 }
+                 const uint64_t total_dwords = size_bytes / 4u;
+-                const bool non_overlapping =
+-                    (dst_va >= src_va + size_bytes) || (src_va >= dst_va + size_bytes);
+                 static const bool disable_cp_memcpy = []() {
+                     const char *v = getenv("NATIVE_METAL_DISABLE_CP_MEMCPY");
+                     return v && v[0] && v[0] != '0';
+                 }();
+-                if (!disable_cp_memcpy && non_overlapping && total_dwords >= 16u) {
++                // The short copies of a run take the other path and do not wait for anything.
++                const auto uses_memcpy = [](const NmCommandRecord &c) {
++                    if (c.opcode != NM_CMD_BLIT_COPY_BUFFER || disable_cp_memcpy) return false;
++                    const uint64_t s = c.inline_args[0], d = c.inline_args[1], n = c.inline_args[2];
++                    return n >= 64u && (d >= s + n || s >= d + n);
++                };
++                if (uses_memcpy(cmd)) {
+                     // Flush prior shader/A2D/CP writes to DRAM before the first CP_MEMCPY in a run
+                     // (consecutive non-barriered BLIT_COPY_BUFFERs are guaranteed hazard-free by metal-plan).
+-                    const bool prev_is_cp_copy =
+-                        (ci > 0u) && (commands[ci - 1u].opcode == NM_CMD_BLIT_COPY_BUFFER);
+-                    const bool next_is_cp_copy =
+-                        (ci + 1u < hdr.command_count) &&
+-                        (commands[ci + 1u].opcode == NM_CMD_BLIT_COPY_BUFFER);
++                    const bool prev_is_cp_copy = ci > 0u && uses_memcpy(commands[ci - 1u]);
++                    const bool next_is_cp_copy = ci + 1u < hdr.command_count && uses_memcpy(commands[ci + 1u]);
+                     if (!prev_is_cp_copy) {
+                         st = writer.ensure_budget(5, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                         if (st != NM_EMIT_OK) return st;
+                         st = attach_cmd_refs();
+                         if (st != NM_EMIT_OK) return st;
+-                        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
++                        if (!writer.barrier_wfi_done()) {
++                            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++                            if (st != NM_EMIT_OK) return st;
++                        }
+                         st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                         if (st != NM_EMIT_OK) return st;
+                         // WAIT_FOR_IDLE drains shader work, but the CP read queue can
+@@ -6303,17 +6326,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     }
+                     // Wait for CP writes to land and invalidate UCHE once at the end of a CP_MEMCPY run.
+                     if (!next_is_cp_copy) {
+-                        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
+-                        const auto ev_inv = CP_EVENT_WRITE7_0(
+-                            .event = CACHE_INVALIDATE7,
+-                            .write_src = EV_WRITE_USER_32B,
+-                            .write_dst = EV_DST_RAM,
+-                        );
+-                        const uint32_t inv_w0 = static_cast<uint32_t>(ev_inv.value);
+-                        st = writer.emit_pkt7(CP_EVENT_WRITE7, &inv_w0, 1);
+-                        if (st != NM_EMIT_OK) return st;
+-                        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++                        st = writer.emit_a740_cp_copy_end();
+                         if (st != NM_EMIT_OK) return st;
+                     }
+                     break;
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -955,6 +955,27 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
+     return NM_EMIT_OK;
+ }
+ 
++NmEmitStatus IbWriter::emit_a740_cp_copy_end() {
++    NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    const auto ev = CP_EVENT_WRITE7_0(
++        .event = CACHE_INVALIDATE7,
++        .write_src = EV_WRITE_USER_32B,
++        .write_dst = EV_DST_RAM,
++    );
++    const uint32_t w0 = static_cast<uint32_t>(ev.value);
++    st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    // The barrier in front of the next user of the copied data has nothing left to do, unless other caches are dirty.
++    barrier_uche_flushed_ = !dirty_uche_writes_ && !dirty_blit_;
++    barrier_uche_invalidated_ = true;
++    barrier_cche_invalidated_ = true;
++    barrier_wfi_done_ = true;
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+     // SYSMEM RB-color -> TPL1 framebuffer-fetch barrier (Mesa tu_cmd_buffer.cc:374-398, 10283-10310):
+     // 1. Clean color CCU + A7XX blit/resolve cache (+ A750 CACHE_CLEAN for ubwc_coherency_quirk).
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -40,7 +40,7 @@ use crate::render_pass::{
+ };
+ use crate::resource::{AliasDomain, ResourceError, ResourceLeaseSet, ResourceRegistry};
+ use crate::sync::{
+-    validate_fence_dependency, CacheAction, CacheOwnershipTracker, HazardTracker, ACCESS_EXEC,
++    validate_fence_dependency, CacheAction, CacheOwnershipTracker, CopyRun, HazardTracker, ACCESS_EXEC,
+     ACCESS_READ, ACCESS_WRITE,
+ };
+ 
+@@ -3201,6 +3201,8 @@ impl CommandPlan {
+         let mut payload = vecs.payload;
+         let hazards = &mut scratch.hazards;
+         let mut telemetry = BatchTelemetryStats::default();
++        let copy_run = &mut scratch.copy_run;
++        copy_run.clear();
+ 
+         // Register all explicitly leased resources first (Rule 3).
+         // C1-P1.2: Defer cache_tracker.prepare_for_gpu until AFTER serialize_command_batch succeeds
+@@ -6209,24 +6211,35 @@ impl CommandPlan {
+                         .va
+                         .checked_add(dst_offset)
+                         .ok_or(EmitStatus::BoundsOverflow)?;
+-                    emit_barrier_if_needed(
+-                        hazards,
+-                        &mut commands,
+-                        cur_pass_id,
+-                        cur_pass_unsplittable,
+-                        src,
+-                        stage_mask::BLIT,
+-                        ACCESS_READ,
+-                    );
+-                    emit_barrier_if_needed(
+-                        hazards,
+-                        &mut commands,
+-                        cur_pass_id,
+-                        cur_pass_unsplittable,
+-                        dst,
+-                        stage_mask::BLIT,
+-                        ACCESS_WRITE,
+-                    );
++                    // The tracker sees whole buffers, so many small copies into one buffer would wait for each other.
++                    if commands.last().map_or(true, |c| c.opcode != CommandOpcode::BlitCopyBuffer as u16) {
++                        copy_run.clear();
++                    }
++                    if !copy_run.covers(src, src_va, dst, dst_va, size_bytes) {
++                        let before = commands.len();
++                        emit_barrier_if_needed(
++                            hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            src,
++                            stage_mask::BLIT,
++                            ACCESS_READ,
++                        );
++                        emit_barrier_if_needed(
++                            hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            dst,
++                            stage_mask::BLIT,
++                            ACCESS_WRITE,
++                        );
++                        if commands.len() != before {
++                            copy_run.clear();
++                        }
++                    }
++                    copy_run.add(src, src_va, dst, dst_va, size_bytes);
+                     let cmd_idx = commands.len() as u32;
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::BlitCopyBuffer as u16,
+@@ -7278,6 +7291,7 @@ fn has_pass_flag(flags: &[u8], pass_id: u32, bit: u8) -> bool {
+ pub struct PrepareScratch {
+     res_index_by_id: crate::FxHashMap<(u64, u32), u32>,
+     hazards: HazardTracker,
++    copy_run: CopyRun,
+     pass_flags: Vec<u8>,
+     pass_draw_counts: Vec<u32>,
+     scan_targets: Vec<(u64, u64, u64)>,
+diff --git a/rust/metal-plan/src/sync.rs b/rust/metal-plan/src/sync.rs
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -563,6 +563,87 @@ impl HeapHazardState {
+     }
+ }
+ 
++/// Disjoint address ranges in order. Copies mostly go upwards, so a range is usually appended.
++#[derive(Debug, Default)]
++struct SpanSet(Vec<(u64, u64)>);
++
++impl SpanSet {
++    /// The first span that ends after `start`.
++    fn find(&self, start: u64) -> usize {
++        match self.0.last() {
++            Some(last) if last.1 > start => self.0.partition_point(|s| s.1 <= start),
++            _ => self.0.len(),
++        }
++    }
++
++    fn overlaps(&self, start: u64, end: u64) -> bool {
++        self.0.get(self.find(start)).is_some_and(|s| s.0 < end)
++    }
++
++    fn add(&mut self, mut start: u64, mut end: u64) {
++        let from = self.find(start);
++        let mut to = from;
++        while let Some(s) = self.0.get(to).filter(|s| s.0 < end) {
++            start = start.min(s.0);
++            end = end.max(s.1);
++            to += 1;
++        }
++        if from > 0 && self.0[from - 1].1 == start {
++            self.0[from - 1].1 = end;
++            self.0.drain(from..to);
++        } else if to == from {
++            self.0.insert(from, (start, end));
++        } else {
++            self.0[from] = (start, end);
++            self.0.drain(from + 1..to);
++        }
++    }
++}
++
++/// Buffer copies in a row with no barrier between them, by address range. `HazardTracker` knows whole buffers
++/// only. Once a buffer has been synchronized for its use in this run, the only accesses left to wait for are
++/// those of the run itself, and these matter only where the ranges overlap.
++#[derive(Debug, Default)]
++pub(crate) struct CopyRun {
++    read: SpanSet,
++    written: SpanSet,
++    /// Buffers that the run uses, and whether it writes them.
++    buffers: Vec<(NmResourceToken, bool)>,
++}
++
++impl CopyRun {
++    /// Keeps the list short to search, and the cost of inserting in the middle low.
++    const MAX_BUFFERS: usize = 8;
++    const MAX_SPANS: usize = 4096;
++
++    pub(crate) fn clear(&mut self) {
++        self.read.0.clear();
++        self.written.0.clear();
++        self.buffers.clear();
++    }
++
++    /// True if the copy needs neither a barrier nor a new entry in the tracker.
++    pub(crate) fn covers(&self, src: NmResourceToken, src_va: u64, dst: NmResourceToken, dst_va: u64, size: u64) -> bool {
++        self.written.0.len() < Self::MAX_SPANS
++            && self.read.0.len() < Self::MAX_SPANS
++            && self.buffers.contains(&(src, false))
++            && self.buffers.contains(&(dst, true))
++            && !self.written.overlaps(src_va, src_va + size)
++            && !self.written.overlaps(dst_va, dst_va + size)
++            && !self.read.overlaps(dst_va, dst_va + size)
++    }
++
++    pub(crate) fn add(&mut self, src: NmResourceToken, src_va: u64, dst: NmResourceToken, dst_va: u64, size: u64) {
++        self.read.add(src_va, src_va + size);
++        self.written.add(dst_va, dst_va + size);
++        for entry in [(src, false), (dst, true)] {
++            if self.buffers.len() < Self::MAX_BUFFERS && !self.buffers.contains(&entry) {
++                self.buffers.push(entry);
++            }
++        }
++    }
++}
++
+ /// Tracks RAW, WAR, WAW, and aliased-heap hazards inside a command buffer and emits minimal barriers.
+ ///
+ /// Uses O(1) root-token hash maps for standalone resources and views (eliminating O(N^2) linear
+@@ -1348,3 +1429,33 @@ impl HazardTracker {
+         self.heap_states.values().map(|s| s.written_ranges.len()).sum()
+     }
+ }
++
++#[cfg(test)]
++mod copy_run_tests {
++    use super::*;
++
++    #[test]
++    fn spans_match_a_map_of_words() {
++        let mut rng = 0x2545_f491_4f6c_dd1du64;
++        let mut next = |n: u64| {
++            rng ^= rng << 13;
++            rng ^= rng >> 7;
++            rng ^= rng << 17;
++            rng % n
++        };
++        for _ in 0..300 {
++            let (mut spans, mut map) = (SpanSet::default(), [false; 400]);
++            for _ in 0..80 {
++                let start = next(360);
++                let end = start + 1 + next(39);
++                let words = start as usize..end as usize;
++                assert_eq!(spans.overlaps(start, end), map[words.clone()].contains(&true));
++                if next(3) != 0 {
++                    spans.add(start, end);
++                    map[words].fill(true);
++                }
++                assert!(spans.0.windows(2).all(|w| w[0].1 <= w[1].0));
++            }
++        }
++    }
++}

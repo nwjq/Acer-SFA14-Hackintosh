@@ -1,0 +1,1720 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -122,6 +122,9 @@ typedef struct NmA740TextureDescParams {
+     uint32_t chroma_midpoint_x;  /* 1 for YCbCr midpoint X */
+     uint32_t chroma_midpoint_y;  /* 1 for YCbCr midpoint Y */
+     uint32_t tiled_swap;         /* 1 for a view of a tiled surface that was made with R and B the other way round */
++    uint32_t ubwc_level;         /* NM_UBWC_LEVEL_* word of the first level of a UBWC mip chain, else 0 */
++    uint32_t ubwc_flag_log;      /* log2 size of the flags of that level: width | height << 8; 0 derives it */
++    uint32_t ubwc_flag_layer;    /* with ubwc_level and several layers: bytes from the flags of one to those of the next */
+ } NmA740TextureDescParams;
+ 
+ typedef struct NmA740SamplerDescParams {
+diff --git a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+--- a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+@@ -27,7 +27,7 @@ extern "C" {
+ #define NM_A740_UBWC_FLAG_HEIGHT_ALIGN   UINT32_C(16)
+ #define NM_A740_UBWC_FLAG_MIP_H_ALIGN    UINT32_C(64)
+ #define NM_A740_UBWC_FLAG_PLANE_ALIGN    UINT32_C(4096)
+-#define NM_A740_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0xFF)
++#define NM_A740_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0x1F)
+ 
+ typedef struct NmA740Ubwc4Layout {
+     uint32_t block_width;
+@@ -72,6 +72,69 @@ NmEmitStatus nm_a740_validate_ubwc4_surface(uint64_t bo_va,
+                                             uint32_t layers,
+                                             NmA740Ubwc4Layout *out_layout);
+ 
++#define NM_A740_UBWC_MAX_LEVELS          UINT32_C(15)
++
++/* A UBWC mip chain as in Mesa fd6_layout.c:232-330: the flags of all levels, then the pixels of all levels. Every
++ * level stays tiled and compressed (TILE_ALL). Offsets are from the start of the layer's flags or pixels. */
++typedef struct NmA740UbwcMipLayout {
++    uint32_t mip_levels;
++    uint32_t pixel_offset[NM_A740_UBWC_MAX_LEVELS];
++    uint32_t pixel_pitch[NM_A740_UBWC_MAX_LEVELS];
++    uint32_t pixel_size[NM_A740_UBWC_MAX_LEVELS];
++    uint32_t flag_offset[NM_A740_UBWC_MAX_LEVELS];
++    uint32_t flag_pitch[NM_A740_UBWC_MAX_LEVELS];
++    uint32_t pixel_layer_size;
++    uint32_t flag_layer_size;
++    uint32_t flag_logw;             /* of level 0 */
++    uint32_t flag_logh;
++    uint64_t flag_total_bytes;      /* the pixels start here */
++    uint64_t total_bo_bytes;
++} NmA740UbwcMipLayout;
++
++NmEmitStatus nm_a740_compute_ubwc4_mip_layout(uint32_t width,
++                                              uint32_t height,
++                                              uint16_t pixel_format,
++                                              uint32_t mip_levels,
++                                              uint32_t layers,
++                                              NmA740UbwcMipLayout *out_layout);
++
++/* Where the flags of one level of one layer start, and its level word (NM_UBWC_LEVEL_*). */
++static inline uint64_t nm_a740_ubwc_flag_offset(const NmA740UbwcMipLayout *l, uint32_t level, uint32_t layer) {
++    return (uint64_t)layer * l->flag_layer_size + l->flag_offset[level];
++}
++static inline uint32_t nm_a740_ubwc_level_word(const NmA740UbwcMipLayout *l, uint32_t level, uint32_t layer) {
++    const uint64_t delta = l->flag_total_bytes + (uint64_t)layer * l->pixel_layer_size + l->pixel_offset[level] -
++                           nm_a740_ubwc_flag_offset(l, level, layer);
++    uint32_t pitch = 0u;
++    while ((NM_A740_UBWC_FLAG_PITCH_ALIGN << pitch) < l->flag_pitch[level]) ++pitch;
++    return ((uint32_t)(delta >> 12u) << NM_UBWC_LEVEL_DELTA_SHIFT) | pitch;
++}
++
++/* nm_a740_validate_ubwc4_surface for a single-level surface (level_word == 0) or one level of a mip chain. */
++NmEmitStatus nm_a740_resolve_ubwc4_surface(uint64_t flag_va,
++                                           uint64_t size_bytes,
++                                           uint32_t check_size,
++                                           uint32_t width,
++                                           uint32_t height,
++                                           uint32_t stride_bytes,
++                                           uint16_t pixel_format,
++                                           uint32_t sample_count,
++                                           uint32_t level_word,
++                                           NmA740Ubwc4Layout *out_layout);
++
++static inline uint32_t nm_a740_att_ubwc_level(const NmRenderPassAttachmentDesc *att) {
++    return (att->flags >> NM_ATT_FLAG_UBWC_LEVEL_SHIFT) & NM_UBWC_LEVEL_MASK;
++}
++/* Distances between the layers of a layered attachment. */
++static inline uint32_t nm_a740_att_pixel_layer(const NmRenderPassAttachmentDesc *att) {
++    return att->layout == NM_LAYOUT_UBWC_4 ? att->array_pitch_bytes & ~0xFFFu : att->array_pitch_bytes;
++}
++static inline uint32_t nm_a740_att_flag_layer(const NmRenderPassAttachmentDesc *att) {
++    return att->layout == NM_LAYOUT_UBWC_4 ? (att->array_pitch_bytes & 0xFFFu) << 12u : 0u;
++}
++/* Gives the layout of one level the distances to the same level of the next layer. */
++void nm_a740_ubwc4_set_layers(NmA740Ubwc4Layout *layout, uint32_t pixel_layer, uint32_t flag_layer);
++
+ typedef struct NmA740Tiled63Layout {
+     uint32_t cpp;
+     uint32_t pitchalign_rel;
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -924,13 +924,26 @@ NmEmitStatus nm_a740_pack_texture_descriptor_with_min_slice(const NmA740TextureD
+             params->tex_type == NM_A740_TEX_BUFFER) {
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+-        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+-            params->gpu_va, 0u, 0u /* check_size=0 */,
+-            params->width, params->height, params->stride_bytes,
+-            params->pixel_format, samples, mips, total_layers, &ubwc);
++        if (params->ubwc_level != 0u && total_layers > 1u &&
++            (params->ubwc_flag_layer == 0u || (params->ubwc_flag_layer & 0xFFFu) != 0u ||
++             params->array_pitch_bytes == 0u || (params->array_pitch_bytes & 0xFFFu) != 0u)) {
++            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        }
++        NmEmitStatus ust = params->ubwc_level != 0u
++            ? nm_a740_resolve_ubwc4_surface(
++                  params->gpu_va, 0u, 0u /* check_size=0 */,
++                  params->width, params->height, params->stride_bytes,
++                  params->pixel_format, samples, params->ubwc_level, &ubwc)
++            : nm_a740_validate_ubwc4_surface(
++                  params->gpu_va, 0u, 0u /* check_size=0 */,
++                  params->width, params->height, params->stride_bytes,
++                  params->pixel_format, samples, mips, total_layers, &ubwc);
+         if (ust != NM_EMIT_OK) {
+             return ust;
+         }
++        if (params->ubwc_level != 0u && total_layers > 1u) {
++            nm_a740_ubwc4_set_layers(&ubwc, params->array_pitch_bytes, params->ubwc_flag_layer);
++        }
+         // The descriptor always uses ubwc.pixel_layer_size. A caller's array pitch only has to agree
+         // when there is a second layer to address: render-pass attachments carry stride * height,
+         // and rejecting that for a single-layer framebuffer-fetch view (the SYSMEM fb-fetch path in
+@@ -939,15 +952,16 @@ NmEmitStatus nm_a740_pack_texture_descriptor_with_min_slice(const NmA740TextureD
+             params->array_pitch_bytes != ubwc.pixel_layer_size) {
+             return NM_EMIT_ERR_INVALID_ALIGNMENT;
+         }
++        if (params->ubwc_flag_log != 0u) {
++            ubwc.flag_logw = params->ubwc_flag_log & 0xFFu;
++            ubwc.flag_logh = params->ubwc_flag_log >> 8u;
++        }
+         pitchalign_rel = ubwc.pitchalign_rel;
+         pixel_va = params->gpu_va + ubwc.pixel_offset;
+     } else if (is_tiled63) {
+         if (params->tex_type == NM_A740_TEX_1D ||
+             params->tex_type == NM_A740_TEX_3D ||
+-            params->tex_type == NM_A740_TEX_BUFFER ||
+-            // Only the depth/stencil mip chains exist: every level stays TILE6_3 (TILE_ALL below), which is
+-            // what nm_v2_compute_tiled63_mip_layout lays out and the texture unit steps through.
+-            (mips > 1u && !is_depth_stencil_fmt)) {
++            params->tex_type == NM_A740_TEX_BUFFER) {
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+@@ -1058,9 +1072,11 @@ NmEmitStatus nm_a740_pack_texture_descriptor_with_min_slice(const NmA740TextureD
+         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
+     }
+     // Mesa fd6_layout.c:163-165 & fd6_view.cc:278-279 (#240.5):
+-    // Set TILE_ALL on all tiled/UBWC depth/stencil surfaces (D16, D32F, S8, D32FS8).
+-    if ((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) ||
+-        (is_bc && is_tiled63 && params->width < 16u)) {
++    // Set TILE_ALL on all tiled/UBWC depth/stencil surfaces (D16, D32F, S8, D32FS8), and on every mip chain and
++    // narrow surface: without it the texture unit takes levels under 16 texels or blocks wide as linear, while
++    // nm_v2_compute_tiled63_mip_layout and nm_a740_compute_ubwc4_mip_layout keep all levels tiled.
++    if ((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) || params->ubwc_level != 0u ||
++        (is_tiled63 && (mips > 1u || params->width < 16u * bw))) {
+         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
+     }
+     out_dwords[4] = static_cast<uint32_t>(pixel_va & 0xFFFFFFFFULL);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -230,11 +230,13 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+             tp.height = att.height ? att.height : rp.render_height;
+             tp.depth_or_layers = layered ? rp.reserved : 1u;
+             tp.stride_bytes = att.stride_bytes;
+-            tp.array_pitch_bytes = layered ? att.array_pitch_bytes : 0u;
++            tp.array_pitch_bytes = layered ? nm_a740_att_pixel_layer(&att) : 0u;
++            tp.ubwc_flag_layer = layered ? nm_a740_att_flag_layer(&att) : 0u;
+             tp.mip_levels = 1u;
+             tp.sample_count = samples;
+             tp.pixel_format = att.pixel_format;
+             tp.layout = att.layout;
++            tp.ubwc_level = nm_a740_att_ubwc_level(&att);
+             tp.tex_type = layered ? NM_A740_TEX_2D_ARRAY :
+                           (samples > 1u ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D);
+         }
+@@ -1094,6 +1096,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     // Tile clears and 2D resolves take one address, without a layer selector.
+     auto select_layer = [](NmRenderPassAttachmentDesc &att, uint32_t layer) -> bool {
+         if (!layer || att.pixel_format == NM_FMT_NONE) return true;
++        if (att.layout == NM_LAYOUT_UBWC_4) {
++            // The flags and the pixels advance by different distances, so the one between them changes.
++            const uint64_t flags = uint64_t(layer) * nm_a740_att_flag_layer(&att);
++            const uint64_t pixels = uint64_t(layer) * nm_a740_att_pixel_layer(&att);
++            const uint32_t word = nm_a740_att_ubwc_level(&att);
++            const uint64_t moved = (word >> NM_UBWC_LEVEL_DELTA_SHIFT) + ((pixels - flags) >> 12u);
++            if (!flags || !word || pixels <= flags || flags >= att.size_bytes || moved >= (1u << 20u)) return false;
++            att.flags = (att.flags & ((1u << NM_ATT_FLAG_UBWC_LEVEL_SHIFT) - 1u)) |
++                        ((static_cast<uint32_t>(moved) << NM_UBWC_LEVEL_DELTA_SHIFT) | (word & NM_UBWC_LEVEL_PITCH_MASK))
++                            << NM_ATT_FLAG_UBWC_LEVEL_SHIFT;
++            att.va += flags;
++            att.size_bytes -= flags;
++            return true;
++        }
+         const uint64_t offset = uint64_t(layer) * att.array_pitch_bytes;
+         if (!offset || offset >= att.size_bytes || offset > UINT64_MAX - att.va) return false;
+         att.va += offset;
+@@ -3997,8 +4013,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if ((loads || store_act != NM_STORE_ACTION_DONT_CARE) &&
+                                     att.layout == NM_LAYOUT_UBWC_4) {
+                                     NmA740Ubwc4Layout ubwc{};
+-                                    if (nm_a740_compute_ubwc4_layout(att.width, att.height, att.pixel_format,
+-                                                                     samples, 1u, 1u, &ubwc) != NM_EMIT_OK ||
++                                    if (nm_a740_resolve_ubwc4_surface(att.va, 0u, 0u, att.width, att.height,
++                                                                      att.stride_bytes, att.pixel_format, samples,
++                                                                      nm_a740_att_ubwc_level(&att), &ubwc) != NM_EMIT_OK ||
+                                         ubwc.block_width == 0u || ubwc.block_height == 0u ||
+                                         !std::has_single_bit(ubwc.block_width) ||
+                                         !std::has_single_bit(ubwc.block_height)) {
+@@ -6367,8 +6384,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const enum a6xx_tile_mode tile_mode = map_tile_mode(layout, ubwc_flags);
+                 NmA740Ubwc4Layout dst_ubwc{};
+                 if (ubwc_flags) {
+-                    st = nm_a740_validate_ubwc4_surface(
+-                        dst_va, 0u, 0u /* check_size=0 */, width, height, stride, fmt, 1u, 1u, 1u, &dst_ubwc);
++                    st = nm_a740_resolve_ubwc4_surface(
++                        dst_va, 0u, 0u /* check_size=0 */, width, height, stride, fmt, 1u,
++                        cmd.resource_count ? resources[cmd.resource_start].gpu_addr.flags : 0u, &dst_ubwc);
+                     if (st != NM_EMIT_OK) return st;
+                     for (uint32_t r = 0; r < cmd.resource_count; ++r) {
+                         const auto &res = resources[cmd.resource_start + r];
+@@ -6647,10 +6665,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const enum a6xx_tile_mode tex_tile = map_tile_mode(cp.tex_layout, tex_ubwc);
+                 NmA740Ubwc4Layout tex_ubwc_layout{};
+                 if (tex_ubwc) {
+-                    st = nm_a740_validate_ubwc4_surface(
++                    st = nm_a740_resolve_ubwc4_surface(
+                         cp.tex_va, cp.tex_size_bytes, cp.tex_size_bytes != 0 ? 1u : 0u,
+                         cp.tex_width, cp.tex_height, cp.tex_bytes_per_row,
+-                        cp.pixel_format, 1u, 1u, 1u, &tex_ubwc_layout);
++                        cp.pixel_format, 1u, cp.flags, &tex_ubwc_layout);
+                     if (st != NM_EMIT_OK) return st;
+                 } else if (cp.tex_layout == NM_LAYOUT_TILED_6_3) {
+                     NmA740Tiled63Layout tiled{};
+@@ -6886,9 +6904,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const auto dst_tile = map_tile_mode(dst_layout, dst_ubwc);
+                 NmA740Ubwc4Layout src_ubwc_layout{};
+                 NmA740Ubwc4Layout dst_ubwc_layout{};
++                uint32_t ubwc_levels[2] = {0u, 0u};
++                if (cmd.payload_bytes >= sizeof(ubwc_levels)) {
++                    std::memcpy(ubwc_levels, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(ubwc_levels));
++                }
+                 if (src_ubwc) {
+-                    st = nm_a740_validate_ubwc4_surface(
+-                        src_va, 0u, 0u, width, height, src_stride, src_fmt, 1u, 1u, 1u, &src_ubwc_layout);
++                    st = nm_a740_resolve_ubwc4_surface(
++                        src_va, 0u, 0u, width, height, src_stride, src_fmt, 1u, ubwc_levels[0], &src_ubwc_layout);
+                     if (st != NM_EMIT_OK) return st;
+                     for (uint32_t r = 0; r < cmd.resource_count; ++r) {
+                         const auto &res = resources[cmd.resource_start + r];
+@@ -6899,8 +6921,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     }
+                 }
+                 if (dst_ubwc) {
+-                    st = nm_a740_validate_ubwc4_surface(
+-                        dst_va, 0u, 0u, width, height, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc_layout);
++                    st = nm_a740_resolve_ubwc4_surface(
++                        dst_va, 0u, 0u, width, height, dst_stride, dst_fmt, 1u, ubwc_levels[1], &dst_ubwc_layout);
+                     if (st != NM_EMIT_OK) return st;
+                     for (uint32_t r = 0; r < cmd.resource_count; ++r) {
+                         const auto &res = resources[cmd.resource_start + r];
+@@ -7070,13 +7092,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 invalidate_lrz_cmd_resources(cmd);
+                 // Phase 3 Layer 6: Hardware A2D bilinear mipmap downsample chain (lvl -> lvl+1)
+                 // across all array layers (Mesa tu_clear_blit.cc:497 TPL1_A2D_SRC_TEXTURE_INFO.FILTER).
+-                // Contract 7: honestly reject UBWC_4 partial mipmaps and non-linear/depth formats.
+                 if (cmd.payload_bytes < sizeof(NmMipmapGenPayload)) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 NmMipmapGenPayload mp{};
+                 std::memcpy(&mp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(mp));
+-                if (mp.layout != NM_LAYOUT_LINEAR) {
++                const bool mp_ubwc = mp.layout == NM_LAYOUT_UBWC_4, mp_tiled = mp.layout == NM_LAYOUT_TILED_6_3;
++                if ((mp.layout != NM_LAYOUT_LINEAR && !mp_ubwc && !mp_tiled) ||
++                    ((mp_ubwc || mp_tiled) && (mp.flags >> 16u) + mp.array_layers > mp.layer_size_bytes)) {
+                     return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
+                 if (mp.mip_levels < 2u || mp.mip_levels > 15u || mp.array_layers == 0u ||
+@@ -7093,27 +7116,82 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (hw_dst_fmt == FMT6_NONE) {
+                     return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
++                const enum a6xx_tile_mode mip_tile = (mp_ubwc || mp_tiled) ? TILE6_3 : TILE6_LINEAR;
++                if (mip_tile != TILE6_LINEAR) sw = WZYX;
+                 enum a3xx_color_swap src_sw = sw;
+                 const enum a6xx_format hw_src_fmt =
+-                    map_a2d_src_fmt(mp.pixel_format, TILE6_LINEAR, hw_dst_fmt, src_sw);
++                    map_a2d_src_fmt(mp.pixel_format, mip_tile, hw_dst_fmt, src_sw);
+                 const enum a6xx_format hw_sp_fmt = (hw_dst_fmt == FMT6_10_10_10_2_UNORM_DEST)
+                     ? FMT6_16_16_16_16_FLOAT
+                     : hw_dst_fmt;
+ 
+                 NmA740LinearMipLayout mip_layout{};
+-                st = nm_a740_compute_linear_mip_layout_ex(
+-                    mp.width0, mp.height0, mp.pixel_format,
+-                    mp.mip_levels, mp.array_layers, mp.pitch0, &mip_layout);
+-                if (st != NM_EMIT_OK) return st;
++                NmA740UbwcMipLayout ubwc_mips{};
++                const uint32_t first_level = mip_tile != TILE6_LINEAR ? (mp.flags & 0xFFu) : 0u;
++                const uint32_t first_layer = mip_tile != TILE6_LINEAR ? mp.flags >> 16u : 0u;
++                if (mp_ubwc) {
++                    st = nm_a740_compute_ubwc4_mip_layout(mp.width0, mp.height0, mp.pixel_format,
++                                                          (mp.flags >> 8u) & 0xFFu, mp.layer_size_bytes, &ubwc_mips);
++                    if (st != NM_EMIT_OK) return st;
++                    std::memcpy(mip_layout.level_offset, ubwc_mips.pixel_offset, sizeof(mip_layout.level_offset));
++                    std::memcpy(mip_layout.level_pitch, ubwc_mips.pixel_pitch, sizeof(mip_layout.level_pitch));
++                    for (uint32_t &offset : mip_layout.level_offset) offset += static_cast<uint32_t>(ubwc_mips.flag_total_bytes);
++                    mip_layout.layer_size_bytes = ubwc_mips.pixel_layer_size;
++                    mip_layout.total_bo_bytes = ubwc_mips.total_bo_bytes;
++                } else if (mp_tiled) {
++                    for (uint32_t l = 0u; l < ((mp.flags >> 8u) & 0xFFu); ++l) {
++                        NmA740Tiled63Layout level{};
++                        st = nm_a740_compute_tiled63_layout(std::max(1u, mp.width0 >> l), std::max(1u, mp.height0 >> l),
++                                                            mp.pixel_format, 1u, 1u, &level);
++                        if (st != NM_EMIT_OK || l >= NM_A740_MAX_MIP_LEVELS) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        mip_layout.level_offset[l] = static_cast<uint32_t>(mip_layout.total_bo_bytes);
++                        mip_layout.level_pitch[l] = (std::max(1u, mp.pitch0 >> l) + level.pitch_align_bytes - 1u) &
++                                                    ~(level.pitch_align_bytes - 1u);
++                        mip_layout.total_bo_bytes +=
++                            static_cast<uint64_t>(mip_layout.level_pitch[l]) * level.pixel_height_aligned;
++                    }
++                    mip_layout.total_bo_bytes = (mip_layout.total_bo_bytes + 4095u) & ~4095ULL;
++                    if (mip_layout.total_bo_bytes > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                    mip_layout.layer_size_bytes = static_cast<uint32_t>(mip_layout.total_bo_bytes);
++                    mip_layout.total_bo_bytes *= mp.layer_size_bytes;
++                } else {
++                    st = nm_a740_compute_linear_mip_layout_ex(
++                        mp.width0, mp.height0, mp.pixel_format,
++                        mp.mip_levels, mp.array_layers, mp.pitch0, &mip_layout);
++                    if (st != NM_EMIT_OK) return st;
++                }
++                if (first_level + mp.mip_levels > NM_A740_MAX_MIP_LEVELS ||
++                    (mip_tile != TILE6_LINEAR && first_level + mp.mip_levels > ((mp.flags >> 8u) & 0xFFu))) {
++                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                }
++                // Registers of the flags of one level, zero without compression.
++                auto level_flags = [&](uint32_t l, uint32_t layer, uint32_t (&words)[3]) -> NmEmitStatus {
++                    words[0] = words[1] = words[2] = 0u;
++                    if (!mp_ubwc) return NM_EMIT_OK;
++                    const uint64_t va = mp.base_va + nm_a740_ubwc_flag_offset(&ubwc_mips, l, layer);
++                    NmA740Ubwc4Layout level{};
++                    const NmEmitStatus lst = nm_a740_resolve_ubwc4_surface(
++                        va, 0u, 0u, std::max(1u, mp.width0 >> l), std::max(1u, mp.height0 >> l),
++                        ubwc_mips.pixel_pitch[l], mp.pixel_format, 1u, nm_a740_ubwc_level_word(&ubwc_mips, l, layer), &level);
++                    words[0] = static_cast<uint32_t>(va);
++                    words[1] = static_cast<uint32_t>(va >> 32u);
++                    words[2] = level.flag_pitch_reg_val;
++                    return lst;
++                };
++                if (mip_tile == TILE6_LINEAR) { // see the planner
++                    mip_layout.total_bo_bytes -= mip_layout.layer_size_bytes;
++                    mip_layout.total_bo_bytes += static_cast<uint64_t>(mip_layout.level_offset[mp.mip_levels - 1u]) +
++                                                 mip_layout.level_size[mp.mip_levels - 1u];
++                }
+                 if (mp.total_size_bytes < mip_layout.total_bo_bytes) {
+                     return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                 }
+ 
+                 bool attached_once = false;
+-                for (uint32_t layer = 0; layer < mp.array_layers; ++layer) {
++                for (uint32_t layer = first_layer; layer < first_layer + mp.array_layers; ++layer) {
+                     const uint64_t layer_base = mp.base_va +
+                         static_cast<uint64_t>(layer) * static_cast<uint64_t>(mip_layout.layer_size_bytes);
+-                    for (uint32_t lvl = 0; lvl + 1u < mp.mip_levels; ++lvl) {
++                    for (uint32_t lvl = first_level; lvl + 1u < first_level + mp.mip_levels; ++lvl) {
+                         const uint32_t seg_before = writer.segment_count();
+                         st = writer.ensure_budget(84, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                         if (st != NM_EMIT_OK) return st;
+@@ -7163,9 +7241,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+                             A7XX,
+                             .color_format = hw_src_fmt,
+-                            .tile_mode = TILE6_LINEAR,
++                            .tile_mode = mip_tile,
+                             .color_swap = src_sw,
+-                            .flags = false,
++                            .flags = mp_ubwc,
+                             .srgb = srgb,
+                             .samples = MSAA_ONE,
+                             .filter = true,
+@@ -7185,15 +7263,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         if (st != NM_EMIT_OK) return st;
+ 
+                         const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A7XX>({}).reg;
+-                        const uint32_t zero_flags[3] = {0u, 0u, 0u};
+-                        st = writer.emit_pkt4(src_flag_reg, zero_flags, 3);
++                        uint32_t src_flags[3], dst_flags[3];
++                        st = level_flags(lvl, layer, src_flags);
++                        if (st == NM_EMIT_OK) st = level_flags(lvl + 1u, layer, dst_flags);
++                        if (st != NM_EMIT_OK) return st;
++                        st = writer.emit_pkt4(src_flag_reg, src_flags, 3);
+                         if (st != NM_EMIT_OK) return st;
+ 
+                         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+                             .color_format = hw_dst_fmt,
+-                            .tile_mode = TILE6_LINEAR,
++                            .tile_mode = mip_tile,
+                             .color_swap = sw,
+-                            .flags = false,
++                            .flags = mp_ubwc,
+                             .srgb = srgb,
+                         );
+                         const auto dst_pitch_r = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_pitch);
+@@ -7206,7 +7287,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+                         if (st != NM_EMIT_OK) return st;
+ 
+-                        st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3);
++                        st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3);
+                         if (st != NM_EMIT_OK) return st;
+ 
+                         const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -706,10 +706,10 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
+             return (att.stride_bytes & 0x3Fu) == 0;
+         }
+         NmA740Ubwc4Layout ubwc{};
+-        if (nm_a740_validate_ubwc4_surface(
++        if (nm_a740_resolve_ubwc4_surface(
+                 att.va, att.size_bytes, 1u /* check_size */,
+                 att.width, att.height, att.stride_bytes,
+-                att.pixel_format, eff_samples, 1u, 1u, &ubwc) != NM_EMIT_OK) {
++                att.pixel_format, eff_samples, nm_a740_att_ubwc_level(&att), &ubwc) != NM_EMIT_OK) {
+             return false;
+         }
+         const uint32_t aligned_w = align_up_u32(render_w, NM_A740_GMEM_ALIGN_W);
+@@ -938,10 +938,10 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
+         }
+         is_ubwc = (att.layout == NM_LAYOUT_UBWC_4);
+         if (is_ubwc) {
+-            NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
++            NmEmitStatus ust = nm_a740_resolve_ubwc4_surface(
+                 att.va, att.size_bytes, 1u /* check_size */,
+                 att.width, att.height, att.stride_bytes,
+-                att.pixel_format, eff_sys_samples, 1u, 1u, &ubwc);
++                att.pixel_format, eff_sys_samples, nm_a740_att_ubwc_level(&att), &ubwc);
+             if (ust != NM_EMIT_OK) return ust;
+             pixel_va = att.va + ubwc.pixel_offset;
+         } else if (att.layout == NM_LAYOUT_TILED_6_3) {
+@@ -957,10 +957,10 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
+         if (hw_fmt == FMT6_NONE) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         is_ubwc = (att.layout == NM_LAYOUT_UBWC_4);
+         if (is_ubwc) {
+-            NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
++            NmEmitStatus ust = nm_a740_resolve_ubwc4_surface(
+                 att.va, att.size_bytes, 1u /* check_size */,
+                 att.width, att.height, att.stride_bytes,
+-                att.pixel_format, eff_sys_samples, 1u, 1u, &ubwc);
++                att.pixel_format, eff_sys_samples, nm_a740_att_ubwc_level(&att), &ubwc);
+             if (ust != NM_EMIT_OK) return ust;
+             pixel_va = att.va + ubwc.pixel_offset;
+         } else if (att.layout == NM_LAYOUT_TILED_6_3) {
+@@ -1146,10 +1146,10 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+     const bool dst_ubwc = (dst_1x.layout == NM_LAYOUT_UBWC_4);
+     NmA740Ubwc4Layout ubwc{};
+     if (dst_ubwc) {
+-        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
++        NmEmitStatus ust = nm_a740_resolve_ubwc4_surface(
+             dst_1x.va, dst_1x.size_bytes, 1u /* check_size */,
+             dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
+-            dst_1x.pixel_format, 1u, 1u, 1u, &ubwc);
++            dst_1x.pixel_format, 1u, nm_a740_att_ubwc_level(&dst_1x), &ubwc);
+         if (ust != NM_EMIT_OK) return ust;
+     } else if (dst_1x.layout == NM_LAYOUT_TILED_6_3) {
+         NmA740Tiled63Layout tiled{};
+@@ -1423,9 +1423,9 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+                 if (base_cpp > 0u && res.width >= rp->render_width && res.height >= rp->render_height) {
+                     if (res.layout == NM_LAYOUT_UBWC_4) {
+                         NmA740Ubwc4Layout ubwc{};
+-                        cp_blit_ok = (nm_a740_validate_ubwc4_surface(
++                        cp_blit_ok = (nm_a740_resolve_ubwc4_surface(
+                                           res.va, res.size_bytes, 1u, res.width, res.height,
+-                                          res.stride_bytes, res.pixel_format, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK);
++                                          res.stride_bytes, res.pixel_format, 1u, nm_a740_att_ubwc_level(&res), &ubwc) == NM_EMIT_OK);
+                     } else if (res.layout == NM_LAYOUT_TILED_6_3) {
+                         NmA740Tiled63Layout tiled{};
+                         cp_blit_ok = (nm_a740_validate_tiled63_surface(
+@@ -1814,10 +1814,10 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+             const bool is_ubwc = (att.layout == NM_LAYOUT_UBWC_4 && att.va != 0);
+             NmA740Ubwc4Layout ubwc{};
+             if (is_ubwc) {
+-                st = nm_a740_validate_ubwc4_surface(
++                st = nm_a740_resolve_ubwc4_surface(
+                     att.va, att.size_bytes, 1u /* check_size */,
+                     att.width, att.height, att.stride_bytes,
+-                    att.pixel_format, samples, 1u, 1u, &ubwc);
++                    att.pixel_format, samples, nm_a740_att_ubwc_level(&att), &ubwc);
+                 if (st != NM_EMIT_OK) return st;
+             }
+             const auto tile = (is_ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+@@ -1893,10 +1893,10 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+         NmA740Ubwc4Layout ubwc{};
+         NmA740Tiled63Layout tiled{};
+         if (is_ubwc) {
+-            st = nm_a740_validate_ubwc4_surface(
++            st = nm_a740_resolve_ubwc4_surface(
+                 ds.va, ds.size_bytes, 1u /* check_size */,
+                 ds.width, ds.height, ds.stride_bytes,
+-                ds.pixel_format, samples, 1u, 1u, &ubwc);
++                ds.pixel_format, samples, nm_a740_att_ubwc_level(&ds), &ubwc);
+             if (st != NM_EMIT_OK) return st;
+         } else if (is_tiled63) {
+             st = nm_a740_validate_tiled63_surface(
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -698,14 +698,17 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         if (att.layout == NM_LAYOUT_UBWC_4) {
+-            NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
++            NmEmitStatus ust = nm_a740_resolve_ubwc4_surface(
+                 att.va, att.size_bytes, 1u /* check_size */,
+                 att.width, att.height, att.stride_bytes,
+-                att.pixel_format, samples, 1u, 1u, &color_ubwc[i]);
++                att.pixel_format, samples, nm_a740_att_ubwc_level(&att), &color_ubwc[i]);
+             if (ust != NM_EMIT_OK) {
+                 return ust;
+             }
+             color_is_ubwc[i] = true;
++            if (pl.reserved > 1u) {
++                nm_a740_ubwc4_set_layers(&color_ubwc[i], nm_a740_att_pixel_layer(&att), nm_a740_att_flag_layer(&att));
++            }
+         } else if (att.layout == NM_LAYOUT_TILED_6_3) {
+             NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+                 att.va, att.size_bytes, 1u /* check_size */,
+@@ -746,10 +749,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+             }
+             if (res.layout == NM_LAYOUT_UBWC_4) {
+                 NmA740Ubwc4Layout res_ubwc{};
+-                NmEmitStatus rst = nm_a740_validate_ubwc4_surface(
++                NmEmitStatus rst = nm_a740_resolve_ubwc4_surface(
+                     res.va, res.size_bytes, 1u,
+                     res.width, res.height, res.stride_bytes,
+-                    res.pixel_format, 1u, 1u, 1u, &res_ubwc);
++                    res.pixel_format, 1u, nm_a740_att_ubwc_level(&res), &res_ubwc);
+                 if (rst != NM_EMIT_OK) return rst;
+             } else if (res.layout == NM_LAYOUT_TILED_6_3) {
+                 NmA740Tiled63Layout res_tiled{};
+@@ -828,10 +831,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         if (ds.layout == NM_LAYOUT_UBWC_4) {
+-            NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
++            NmEmitStatus ust = nm_a740_resolve_ubwc4_surface(
+                 ds.va, ds.size_bytes, 1u /* check_size */,
+                 ds.width, ds.height, ds.stride_bytes,
+-                ds.pixel_format, samples, 1u, 1u, &ds_ubwc);
++                ds.pixel_format, samples, nm_a740_att_ubwc_level(&ds), &ds_ubwc);
+             if (ust != NM_EMIT_OK) {
+                 return ust;
+             }
+@@ -912,8 +915,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (pl.reserved > 2048u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+         auto valid_layers = [&](const NmRenderPassAttachmentDesc &att) {
+             return att.pixel_format == NM_FMT_NONE ||
+-                   (att.layout != NM_LAYOUT_UBWC_4 && att.array_pitch_bytes &&
+-                    (uint64_t(pl.reserved) - 1) * att.array_pitch_bytes < att.size_bytes);
++                   (nm_a740_att_pixel_layer(&att) &&
++                    (att.layout != NM_LAYOUT_UBWC_4 || nm_a740_att_flag_layer(&att)) &&
++                    (uint64_t(pl.reserved) - 1) * nm_a740_att_pixel_layer(&att) < att.size_bytes);
+         };
+         for (uint32_t i = 0; i < pl.color_count; ++i)
+             if (!valid_layers(pl.colors[i])) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+@@ -930,13 +934,20 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     //    (exact pattern from golden 07_api_boundary__pid2909__sub1.txt:775-890 & 07_api_boundary__pid2909__sub9.txt:1958-2026).
+     // A2D clears address a single surface. Advance the destination base,
+     // retaining the same pitch and scissor for the other array layers.
+-    auto clear_layers = [&](uint32_t reg, uint64_t base, uint32_t pitch, uint32_t word) {
++    auto clear_layers = [&](uint32_t reg, uint64_t base, uint32_t pitch, uint32_t word,
++                            uint64_t flags = 0u, uint32_t flag_pitch = 0u) {
+         for (uint32_t layer = 0; layer < std::max(1u, pl.reserved); ++layer) {
+             if (layer) {
+                 const uint64_t va = base + uint64_t(layer) * pitch;
+                 const uint32_t addr[2] = {uint32_t(va), uint32_t(va >> 32)};
+-                const NmEmitStatus st = writer.emit_pkt4(reg + 1, addr, 2);
++                NmEmitStatus st = writer.emit_pkt4(reg + 1, addr, 2);
+                 if (st != NM_EMIT_OK) return st;
++                if (flags) {
++                    const uint64_t flag_va = flags + uint64_t(layer) * flag_pitch;
++                    const uint32_t words[2] = {uint32_t(flag_va), uint32_t(flag_va >> 32)};
++                    st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, words, 2);
++                    if (st != NM_EMIT_OK) return st;
++                }
+             }
+             const NmEmitStatus st = writer.emit_pkt7(CP_BLIT, &word, 1);
+             if (st != NM_EMIT_OK) return st;
+@@ -1046,7 +1057,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (st != NM_EMIT_OK) return st;
+ 
+         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+-        st = clear_layers(dst_info.reg, pixel_va, att.array_pitch_bytes, blit_w);
++        st = clear_layers(dst_info.reg, pixel_va, nm_a740_att_pixel_layer(&att), blit_w,
++                          ubwc ? att.va : 0u, nm_a740_att_flag_layer(&att));
+         if (st != NM_EMIT_OK) return st;
+     }
+     bool emitted_ds_clear = false;
+@@ -1723,10 +1735,10 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+     NmA740Ubwc4Layout src_ubwc_layout{};
+     NmA740Ubwc4Layout dst_ubwc_layout{};
+     if (src_ubwc) {
+-        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
++        NmEmitStatus ust = nm_a740_resolve_ubwc4_surface(
+             src_msaa.va, src_msaa.size_bytes, 1u,
+             src_msaa.width, src_msaa.height, src_msaa.stride_bytes,
+-            src_msaa.pixel_format, sample_count, 1u, 1u, &src_ubwc_layout);
++            src_msaa.pixel_format, sample_count, nm_a740_att_ubwc_level(&src_msaa), &src_ubwc_layout);
+         if (ust != NM_EMIT_OK) return ust;
+     } else if (src_msaa.layout == NM_LAYOUT_TILED_6_3) {
+         NmA740Tiled63Layout src_tiled{};
+@@ -1753,10 +1765,10 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     if (dst_ubwc) {
+-        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
++        NmEmitStatus ust = nm_a740_resolve_ubwc4_surface(
+             dst_1x.va, dst_1x.size_bytes, 1u,
+             dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
+-            dst_1x.pixel_format, 1u, 1u, 1u, &dst_ubwc_layout);
++            dst_1x.pixel_format, 1u, nm_a740_att_ubwc_level(&dst_1x), &dst_ubwc_layout);
+         if (ust != NM_EMIT_OK) return ust;
+     } else if (dst_1x.layout == NM_LAYOUT_TILED_6_3) {
+         NmA740Tiled63Layout dst_tiled{};
+diff --git a/cpp/pm4-a740/src/ubwc_a740.cpp b/cpp/pm4-a740/src/ubwc_a740.cpp
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -224,6 +224,18 @@ bool get_ubwc_blocksize(uint16_t fmt, uint32_t base_cpp, uint32_t samples,
+     }
+ }
+ 
++void tile_alignment(uint16_t fmt, uint32_t cpp, uint32_t samples, uint32_t &pitchalign_rel, uint32_t &height_align) {
++    // Mesa fd6_layout.c fdl6_tile_alignment.
++    pitchalign_rel = static_cast<uint32_t>(__builtin_ctz(cpp));
++    height_align = 16u;
++    if ((is_r8g8_2comp_format(fmt) && samples == 1u) || cpp == 1u) {
++        pitchalign_rel = 1u;
++        height_align = 32u;
++    } else if (cpp == 2u) {
++        pitchalign_rel = 2u;
++    }
++}
++
+ uint32_t ctz_u32(uint32_t v) {
+     uint32_t s = 0u;
+     while ((v & 1u) == 0u && s < 32u) {
+@@ -403,6 +415,121 @@ NmEmitStatus nm_a740_validate_ubwc4_surface(uint64_t bo_va,
+     return NM_EMIT_OK;
+ }
+ 
++NmEmitStatus nm_a740_compute_ubwc4_mip_layout(uint32_t width, uint32_t height, uint16_t pixel_format,
++                                              uint32_t mip_levels, uint32_t layers,
++                                              NmA740UbwcMipLayout *out) {
++    if (!out) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    std::memset(out, 0, sizeof(*out));
++    const uint32_t nlayers = layers ? layers : 1u;
++    if (width == 0u || height == 0u || width > 16384u || height > 16384u || mip_levels == 0u ||
++        mip_levels > NM_A740_UBWC_MAX_LEVELS || nlayers > 2048u) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    const uint32_t cpp = base_cpp_ubwc(pixel_format);
++    uint32_t bw = 0u, bh = 0u;
++    if (width < NM_A740_UBWC_MIN_WIDTH || cpp == 0u || !get_ubwc_blocksize(pixel_format, cpp, 1u, bw, bh)) {
++        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    }
++    uint32_t pitchalign_rel = 0u, height_align = 0u;
++    tile_alignment(pixel_format, cpp, 1u, pitchalign_rel, height_align);
++    const uint32_t pitch_align = 64u << pitchalign_rel;
++    const uint32_t pitch0 = align_up_u32(width * cpp, pitch_align);
++    if (pitch0 > 0x3FFFC0u) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    // With several levels the flags are laid out for sizes rounded up to powers of two.
++    const uint32_t flag_w0 = align_up_u32(ceil_div_u32(next_pow2_u32(width), bw), NM_A740_UBWC_FLAG_PITCH_ALIGN);
++    const uint32_t flag_h0 = align_up_u32(ceil_div_u32(next_pow2_u32(height), bh), NM_A740_UBWC_FLAG_MIP_H_ALIGN);
++    uint64_t pixels = 0u, flags = 0u;
++    for (uint32_t l = 0u; l < mip_levels; ++l) {
++        const uint32_t pitch = align_up_u32(std::max(1u, pitch0 >> l), pitch_align);
++        const uint32_t rows = align_up_u32(std::max(1u, height >> l), height_align);
++        const uint64_t size = align_up_u64(static_cast<uint64_t>(pitch) * rows, NM_A740_UBWC_BASE_ALIGN);
++        const uint32_t flag_pitch = align_up_u32(std::max(1u, flag_w0 >> l), NM_A740_UBWC_FLAG_PITCH_ALIGN);
++        const uint32_t flag_rows = align_up_u32(std::max(1u, flag_h0 >> l), NM_A740_UBWC_FLAG_MIP_H_ALIGN);
++        if (pixels + size > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        out->pixel_offset[l] = static_cast<uint32_t>(pixels);
++        out->pixel_pitch[l] = pitch;
++        out->pixel_size[l] = static_cast<uint32_t>(size);
++        out->flag_offset[l] = static_cast<uint32_t>(flags);
++        out->flag_pitch[l] = flag_pitch;
++        pixels += size;
++        flags += align_up_u64(static_cast<uint64_t>(flag_pitch) * flag_rows, NM_A740_UBWC_FLAG_PLANE_ALIGN);
++    }
++    // TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH: ((flags >> 2) >> 4) in 17 bits.
++    if ((flags >> 6u) > 0x1FFFFu) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    out->mip_levels = mip_levels;
++    out->pixel_layer_size = static_cast<uint32_t>(pixels);
++    out->flag_layer_size = static_cast<uint32_t>(flags);
++    out->flag_logw = ceil_log2_u32(ceil_div_u32(width, bw));
++    out->flag_logh = ceil_log2_u32(ceil_div_u32(height, bh));
++    out->flag_total_bytes = flags * nlayers;
++    out->total_bo_bytes = out->flag_total_bytes + pixels * nlayers;
++    // The level word has 20 bits for the distance between flags and pixels, a layered attachment 12 for the flags of a layer.
++    if (out->total_bo_bytes > (UINT64_C(1) << 32u) || (nlayers > 1u && (flags >> 12u) > 0xFFFu)) {
++        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    }
++    return NM_EMIT_OK;
++}
++
++void nm_a740_ubwc4_set_layers(NmA740Ubwc4Layout *layout, uint32_t pixel_layer, uint32_t flag_layer) {
++    layout->pixel_layer_size = pixel_layer;
++    layout->flag_layer_size = flag_layer;
++    const auto pitch_reg = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
++        .pitch = layout->flag_pitch,
++        .array_pitch = flag_layer >> 2u,
++    );
++    layout->flag_pitch_reg_val = static_cast<uint32_t>(pitch_reg.value);
++}
++
++NmEmitStatus nm_a740_resolve_ubwc4_surface(uint64_t flag_va, uint64_t size_bytes, uint32_t check_size,
++                                           uint32_t width, uint32_t height, uint32_t stride_bytes,
++                                           uint16_t pixel_format, uint32_t sample_count, uint32_t level_word,
++                                           NmA740Ubwc4Layout *out) {
++    if (level_word == 0u) {
++        return nm_a740_validate_ubwc4_surface(flag_va, size_bytes, check_size, width, height, stride_bytes,
++                                              pixel_format, sample_count, 1u, 1u, out);
++    }
++    if (!out || width == 0u || height == 0u || width > 16384u || height > 16384u || sample_count > 1u) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    std::memset(out, 0, sizeof(*out));
++    const uint32_t cpp = base_cpp_ubwc(pixel_format);
++    uint32_t bw = 0u, bh = 0u;
++    if (cpp == 0u || !get_ubwc_blocksize(pixel_format, cpp, 1u, bw, bh)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    uint32_t pitchalign_rel = 0u, height_align = 0u;
++    tile_alignment(pixel_format, cpp, 1u, pitchalign_rel, height_align);
++    const uint64_t delta = static_cast<uint64_t>(level_word >> NM_UBWC_LEVEL_DELTA_SHIFT) << 12u;
++    if (flag_va == 0ULL || (flag_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0ULL || delta == 0ULL ||
++        stride_bytes < width * cpp || (stride_bytes & ((64u << pitchalign_rel) - 1u)) != 0u || stride_bytes > 0x3FFFC0u) {
++        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++    }
++    out->block_width = bw;
++    out->block_height = bh;
++    out->cpp = cpp;
++    out->pitchalign_rel = pitchalign_rel;
++    out->pixel_pitch = stride_bytes;
++    out->pixel_height_aligned = align_up_u32(height, height_align);
++    const uint64_t pixels = align_up_u64(static_cast<uint64_t>(stride_bytes) * out->pixel_height_aligned,
++                                         NM_A740_UBWC_BASE_ALIGN);
++    if (pixels > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    out->pixel_layer_size = static_cast<uint32_t>(pixels);
++    out->pixel_offset = delta;
++    out->flag_pitch = NM_A740_UBWC_FLAG_PITCH_ALIGN << (level_word & NM_UBWC_LEVEL_PITCH_MASK);
++    out->flag_height_aligned = align_up_u32(ceil_div_u32(height, bh), NM_A740_UBWC_FLAG_MIP_H_ALIGN);
++    out->flag_layer_size = align_up_u32(out->flag_pitch * out->flag_height_aligned, NM_A740_UBWC_FLAG_PLANE_ALIGN);
++    out->flag_total_bytes = out->flag_layer_size;
++    if (out->flag_pitch * bw < width || (out->flag_layer_size >> 6u) > 0x1FFFFu) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    out->flag_logw = ceil_log2_u32(ceil_div_u32(width, bw));
++    out->flag_logh = ceil_log2_u32(ceil_div_u32(height, bh));
++    const auto pitch_reg = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
++        .pitch = out->flag_pitch,
++        .array_pitch = out->flag_layer_size >> 2u,
++    );
++    out->flag_pitch_reg_val = static_cast<uint32_t>(pitch_reg.value);
++    out->total_bo_bytes = delta + pixels;
++    if (check_size && size_bytes < out->total_bo_bytes) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
+                                             uint32_t height,
+                                             uint16_t pixel_format,
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -116,6 +116,9 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
+                                 uint32_t gpu_access_mask,
+                                 uint32_t *out_gpu_access_mask,
+                                 NmV2ResourceInfo *out_res);
++/* A private UBWC texture with several levels or layers, see nm_a740_compute_ubwc4_mip_layout. */
++int32_t nm_v2_resource_alloc_ubwc_mips(NmV2Device *dev, uint16_t pixel_format, uint32_t width, uint32_t height,
++                                       uint32_t mip_levels, uint32_t layers, NmV2ResourceInfo *out_res);
+ int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
+ int32_t nm_v2_resource_create_view(NmV2Device *dev,
+                                    uint64_t parent_id, uint32_t parent_gen,
+@@ -629,6 +632,12 @@ int32_t nm_v2_batch_draw_indexed_primitives_indirect_ex(NmV2CommandBatch *batch,
+ int32_t nm_v2_batch_blit_generate_mipmaps(NmV2CommandBatch *batch, uint64_t tex_id,
+                                           uint32_t tex_gen, uint16_t tex_kind, uint16_t tex_flags,
+                                           uint32_t mip_levels, uint32_t array_layers);
++/* A tiled chain: the token of the whole texture, the levels and layers that take part, and the format to filter in. */
++int32_t nm_v2_batch_blit_generate_mipmaps_tiled(NmV2CommandBatch *batch, uint64_t tex_id,
++                                                uint32_t tex_gen, uint16_t tex_kind, uint16_t tex_flags,
++                                                uint32_t first_level, uint32_t mip_levels,
++                                                uint32_t total_levels, uint32_t first_layer, uint32_t layers,
++                                                uint32_t total_layers, uint16_t filter_format);
+ int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
+                                  uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
+                                  uint64_t value);
+diff --git a/rust/backend-linux-msm/src/lib.rs b/rust/backend-linux-msm/src/lib.rs
+--- a/rust/backend-linux-msm/src/lib.rs
++++ b/rust/backend-linux-msm/src/lib.rs
+@@ -623,7 +623,7 @@ impl GpuBackendPrimitives for LinuxMsmBackend {
+                     unsafe {
+                         core::ptr::write_bytes(
+                             ptr,
+-                            metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
++                            metal_plan::ubwc_uncompressed_byte(),
+                             flag_len,
+                         );
+                     }
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -1493,7 +1493,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             unsafe {
+                 core::ptr::write_bytes(
+                     ptr,
+-                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
++                    metal_plan::ubwc_uncompressed_byte(),
+                     flag_len,
+                 );
+                 if total_len > flag_len {
+@@ -2924,14 +2924,14 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                     ));
+                 }
+                 if let Some(u) = ubwc_layout {
+-                    // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
++                    // Initialize UBWC 4.0 flag plane to say that no block is compressed so even an
+                     // uncleared texture never decodes stale metadata garbage.
+                     let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+                     if !ptr.is_null() && flag_len > 0 {
+                         unsafe {
+                             core::ptr::write_bytes(
+                                 ptr,
+-                                metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
++                                metal_plan::ubwc_uncompressed_byte(),
+                                 flag_len,
+                             );
+                         }
+@@ -4384,12 +4384,12 @@ mod tests {
+             .unwrap();
+         let first_flag = unsafe { *ptr };
+         let last_flag = unsafe { *ptr.add(4095) };
+-        assert_eq!(first_flag, 0xFF, "UBWC4 flag plane must reset to 0xFF uncompressed sentinel");
+-        assert_eq!(last_flag, 0xFF);
++        assert_eq!(first_flag, 0x1F, "UBWC4 flag plane must reset to the uncompressed sentinel");
++        assert_eq!(last_flag, 0x1F);
+         backend.free_bo(bo.token).unwrap();
+     }
+ 
+-    /// A recycled UBWC4 texture must look exactly like a freshly allocated one (flag plane 0xFF,
++    /// A recycled UBWC4 texture must look exactly like a freshly allocated one (flag plane 0x1F,
+     /// compressed pixel area zeroed), so the previous owner's compressed stream is never decoded as
+     /// raw pixels by the new owner.
+     #[test]
+@@ -4426,7 +4426,7 @@ mod tests {
+             .reset_ubwc_flag_plane(bo.token, 256, 256, PixelFormat::Bgra8Unorm as u16, 1, 256 * 4)
+             .unwrap();
+         let bytes = unsafe { core::slice::from_raw_parts(ptr, total) };
+-        assert!(bytes[..flag_len].iter().all(|&b| b == 0xFF), "flag plane must be 0xFF");
++        assert!(bytes[..flag_len].iter().all(|&b| b == 0x1F), "flag plane must be 0x1F");
+         assert!(
+             bytes[flag_len..].iter().all(|&b| b == 0),
+             "compressed pixel area must be zeroed like a fresh owned BO"
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -44,6 +44,26 @@ use crate::sync::{
+     ACCESS_READ, ACCESS_WRITE,
+ };
+ 
++/// Mipmap generation in a tiled texture, whose token is given as a whole.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct TiledMips {
++    pub first_level: u32,
++    pub first_layer: u32,
++    /// What the texture has.
++    pub levels: u32,
++    pub layers: u32,
++    pub filter_format: u16,
++}
++
++/// The attachment flags that name one level of a UBWC mip chain; 0 for any other texture.
++fn att_ubwc_level(desc: &NmResourceDescriptor) -> u32 {
++    if desc.layout == ImageLayout::Ubwc4 as u16 {
++        desc.gpu_addr.flags << native_metal_schema::attachment_flags::UBWC_LEVEL_SHIFT
++    } else {
++        0
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum PlanError {
+     Resource(ResourceError),
+@@ -492,6 +512,7 @@ enum PlannedOp {
+         texture: NmResourceToken,
+         mip_levels: u32,
+         array_layers: u32,
++        tiled: Option<TiledMips>,
+     },
+     SignalEvent {
+         event_buffer: Option<NmResourceToken>,
+@@ -2881,6 +2902,22 @@ impl CommandPlan {
+         mip_levels: u32,
+         array_layers: u32,
+     ) -> Result<(), PlanError> {
++        self.blit_generate_mipmaps_tiled(texture, mip_levels, array_layers, None)
++    }
++
++    /// `texture` is the whole mip chain, of which `mip_levels` levels from the first one take part.
++    pub fn blit_generate_mipmaps_tiled(
++        &mut self,
++        texture: NmResourceToken,
++        mip_levels: u32,
++        array_layers: u32,
++        tiled: Option<TiledMips>,
++    ) -> Result<(), PlanError> {
++        if tiled.is_some_and(|t| t.levels > 15 || t.first_level + mip_levels > t.levels
++            || t.layers > 2048 || t.first_layer + array_layers > t.layers)
++        {
++            return Err(EmitStatus::InvalidArgument.into());
++        }
+         if !(2..=15).contains(&mip_levels) || array_layers == 0 || array_layers > 2048 {
+             return Err(EmitStatus::InvalidArgument.into());
+         }
+@@ -2889,6 +2926,7 @@ impl CommandPlan {
+             texture,
+             mip_levels,
+             array_layers,
++            tiled,
+         });
+         Ok(())
+     }
+@@ -3549,15 +3587,18 @@ impl CommandPlan {
+                     } else {
+                         None
+                     };
+-                    let layer_pitch = |index: usize, fallback: u32, size: u64| -> Result<u32, PlanError> {
++                    let layer_pitch = |index: usize, fallback: u32, size: u64, layout: u16| -> Result<u32, PlanError> {
+                         let Some(pitches) = pitches else { return Ok(fallback) };
+-                        let pitch = pitches[index];
+-                        if pitch == 0 || pitch < fallback || pitch & 4095 != 0 ||
++                        let whole = pitches[index];
++                        // The low bits of a UBWC attachment's pitch are that of its flags, see command_batch.h.
++                        let ubwc = layout == ImageLayout::Ubwc4 as u16;
++                        let pitch = if ubwc { whole & !4095 } else { whole };
++                        if pitch == 0 || pitch < fallback || pitch & 4095 != 0 || (ubwc && whole & 4095 == 0) ||
+                             u64::from(array_len - 1) * u64::from(pitch) + u64::from(fallback) > size
+                         {
+                             return Err(EmitStatus::InvalidAlignment.into());
+                         }
+-                        Ok(pitch)
++                        Ok(whole)
+                     };
+                     let mut pay_off = 0u32;
+                     let mut pay_len = 0u32;
+@@ -3886,14 +3927,14 @@ impl CommandPlan {
+                                     width: res_desc.width,
+                                     height: res_desc.height,
+                                     stride_bytes: res_desc.stride_bytes,
+-                                    array_pitch_bytes: layer_pitch(10 + i, res_array_pitch, res_desc.gpu_addr.size_bytes)?,
++                                    array_pitch_bytes: layer_pitch(10 + i, res_array_pitch, res_desc.gpu_addr.size_bytes, res_desc.layout)?,
+                                     pixel_format: res_desc.pixel_format,
+                                     layout: res_desc.layout,
+                                     load_action: LoadAction::DontCare as u16,
+                                     store_action: StoreAction::Store as u16,
+                                     clear_value: [0; 4],
+                                     sample_count: 1,
+-                                    flags: 0,
++                                    flags: att_ubwc_level(&res_desc),
+                                 });
+                                 att_relocs.push((res_idx, res_desc.gpu_addr.va));
+                             }
+@@ -3919,14 +3960,14 @@ impl CommandPlan {
+                                 width: rdesc.width,
+                                 height: rdesc.height,
+                                 stride_bytes: rdesc.stride_bytes,
+-                                array_pitch_bytes: layer_pitch(i, color_array_pitch, rdesc.gpu_addr.size_bytes)?,
++                                array_pitch_bytes: layer_pitch(i, color_array_pitch, rdesc.gpu_addr.size_bytes, rdesc.layout)?,
+                                 pixel_format: rdesc.pixel_format,
+                                 layout: rdesc.layout,
+                                 load_action: att.load_action as u16,
+                                 store_action: att.store_action as u16,
+                                 clear_value: att.clear_value,
+                                 sample_count: samples,
+-                                flags: att_flags,
++                                flags: att_flags | att_ubwc_level(&rdesc),
+                             };
+                             att_relocs.push((ridx, rdesc.gpu_addr.va));
+                         }
+@@ -4036,7 +4077,7 @@ impl CommandPlan {
+                                 width: rdesc.width,
+                                 height: rdesc.height,
+                                 stride_bytes: rdesc.stride_bytes,
+-                                array_pitch_bytes: layer_pitch(8, ds_array_pitch, rdesc.gpu_addr.size_bytes)?,
++                                array_pitch_bytes: layer_pitch(8, ds_array_pitch, rdesc.gpu_addr.size_bytes, rdesc.layout)?,
+                                 pixel_format: rdesc.pixel_format,
+                                 layout: rdesc.layout,
+                                 load_action: ds.load_action as u16,
+@@ -4109,7 +4150,7 @@ impl CommandPlan {
+                                     width: st_rdesc.width,
+                                     height: st_rdesc.height,
+                                     stride_bytes: st_rdesc.stride_bytes,
+-                                    array_pitch_bytes: layer_pitch(9, st_array_pitch, st_rdesc.gpu_addr.size_bytes)?,
++                                    array_pitch_bytes: layer_pitch(9, st_array_pitch, st_rdesc.gpu_addr.size_bytes, st_rdesc.layout)?,
+                                     pixel_format: st_rdesc.pixel_format,
+                                     layout: st_rdesc.layout,
+                                     load_action: s_load as u16,
+@@ -6297,6 +6338,12 @@ impl CommandPlan {
+                         stage_mask::BLIT,
+                         ACCESS_WRITE,
+                     );
++                    while payload.len() % 8 != 0 {
++                        payload.push(0);
++                    }
++                    let pay_off = payload.len() as u32;
++                    payload.extend_from_slice(&src_desc.gpu_addr.flags.to_le_bytes());
++                    payload.extend_from_slice(&dst_desc.gpu_addr.flags.to_le_bytes());
+                     let cmd_idx = commands.len() as u32;
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::BlitCopyTexture as u16,
+@@ -6304,8 +6351,8 @@ impl CommandPlan {
+                         pass_id: cur_pass_id,
+                         resource_start: 0,
+                         resource_count: 0,
+-                        payload_offset: 0,
+-                        payload_bytes: 0,
++                        payload_offset: pay_off,
++                        payload_bytes: 8,
+                         inline_args: [
+                             src_desc.gpu_addr.va,
+                             dst_desc.gpu_addr.va,
+@@ -6476,7 +6523,7 @@ impl CommandPlan {
+                         copy_height,
+                         pixel_format: dst_desc.pixel_format,
+                         tex_layout: dst_desc.layout,
+-                        flags: 0,
++                        flags: dst_desc.gpu_addr.flags,
+                     };
+                     while payload.len() % 8 != 0 {
+                         payload.push(0);
+@@ -6654,7 +6701,7 @@ impl CommandPlan {
+                         copy_height,
+                         pixel_format: src_desc.pixel_format,
+                         tex_layout: src_desc.layout,
+-                        flags: 0,
++                        flags: src_desc.gpu_addr.flags,
+                     };
+                     while payload.len() % 8 != 0 {
+                         payload.push(0);
+@@ -6699,11 +6746,13 @@ impl CommandPlan {
+                     texture,
+                     mip_levels,
+                     array_layers,
++                    tiled,
+                 } => {
+                     let tex_idx = ensure_res(texture, &mut resources, res_index_by_id)?;
+                     let desc = resources[tex_idx as usize];
+-                    // Contract 7: reject UBWC/tiled/depth/compressed mipmap generation honestly.
+-                    if desc.layout != ImageLayout::Linear as u16
++                    // Contract 7: reject depth/compressed mipmap generation honestly.
++                    if tiled.is_some() != (desc.layout != ImageLayout::Linear as u16)
++                        || (desc.layout == ImageLayout::Ubwc4 as u16 && desc.gpu_addr.flags == 0)
+                         || crate::layout::is_compressed_format(desc.pixel_format)
+                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
+                         || desc.pixel_format == PixelFormat::Depth32Float as u16
+@@ -6712,18 +6761,35 @@ impl CommandPlan {
+                     {
+                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                     }
+-                    // C1-P0.3: Honor registered linear texture's actual stride_bytes as pitch0.
+-                    let Some(mip_layout) = compute_linear_mip_layout_with_pitch0(
+-                        desc.width,
+-                        desc.height,
+-                        desc.pixel_format,
+-                        mip_levels,
+-                        array_layers,
+-                        desc.stride_bytes,
+-                    ) else {
++                    // C1-P0.3: Honor registered linear texture's actual stride_bytes as pitch0. The emitter lays
++                    // out a tiled chain itself and checks its size.
++                    let Some(mip_layout) = (if let Some(t) = tiled {
++                        crate::layout::compute_tiled63_mip_layout_with_pitch0(
++                            desc.width,
++                            desc.height,
++                            desc.pixel_format,
++                            t.first_level + mip_levels,
++                            1,
++                            desc.stride_bytes,
++                        )
++                    } else {
++                        compute_linear_mip_layout_with_pitch0(
++                            desc.width,
++                            desc.height,
++                            desc.pixel_format,
++                            mip_levels,
++                            array_layers,
++                            desc.stride_bytes,
++                        )
++                    }) else {
+                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                     };
+-                    if desc.gpu_addr.size_bytes < mip_layout.total_bo_bytes {
++                    // A view of the last levels ends with them, not at the page the whole texture is rounded up to.
++                    let last = mip_layout.mip_levels as usize - 1;
++                    let end = mip_layout.total_bo_bytes - u64::from(mip_layout.layer_size_bytes)
++                        + u64::from(mip_layout.level_offset[last])
++                        + u64::from(mip_layout.level_size[last]);
++                    if desc.gpu_addr.size_bytes < end {
+                         return Err(EmitStatus::BoundsOverflow.into());
+                     }
+                     emit_barrier_if_needed(
+@@ -6741,13 +6807,13 @@ impl CommandPlan {
+                         width0: desc.width,
+                         height0: desc.height,
+                         pitch0: mip_layout.level_pitch[0],
+-                        layer_size_bytes: mip_layout.layer_size_bytes,
+-                        pixel_format: desc.pixel_format,
++                        layer_size_bytes: tiled.map_or(mip_layout.layer_size_bytes, |t| t.layers),
++                        pixel_format: tiled.map_or(desc.pixel_format, |t| t.filter_format),
+                         layout: desc.layout,
+                         mip_levels: mip_levels as u16,
+                         array_layers: array_layers as u16,
+                         pitchalign_shift: mip_layout.pitchalign_shift,
+-                        flags: 0,
++                        flags: tiled.map_or(0, |t| t.first_level | (t.levels << 8) | (t.first_layer << 16)),
+                     };
+                     while payload.len() % 8 != 0 {
+                         payload.push(0);
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -35,7 +35,18 @@ pub const ADRENO740_UBWC_BASE_ALIGN: u64 = 4096;
+ pub const ADRENO740_UBWC_FLAG_PITCH_ALIGN: u32 = 64;
+ pub const ADRENO740_UBWC_FLAG_HEIGHT_ALIGN: u32 = 16;
+ pub const ADRENO740_UBWC_FLAG_PLANE_ALIGN: u64 = 4096;
+-pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0xFF;
++/// Flags of a block that is not compressed. The upper bits must be zero (upstream ade6b0b): with 0xFF a partial write
++/// leaves bits in the texels next to it.
++pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0x1F;
++
++/// What new and recycled surfaces get. `NATIVE_METAL_UBWC_CLEAN_FLAGS=0` returns to 0xFF.
++pub fn ubwc_uncompressed_byte() -> u8 {
++    static BYTE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *BYTE.get_or_init(|| match std::env::var("NATIVE_METAL_UBWC_CLEAN_FLAGS").as_deref() {
++        Ok("0") => 0xFF,
++        _ => ADRENO740_UBWC_UNCOMPRESSED_BYTE,
++    })
++}
+ 
+ /// Bit-exact Rust mirror of `NmA740Ubwc4Layout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -255,6 +266,61 @@ pub fn compute_ubwc4_layout(
+     })
+ }
+ 
++/// `nm_a740_resolve_ubwc4_surface` for one level of a mip chain, whose distance between flags and pixels is
++/// in `gpu_addr.flags`.
++fn validate_ubwc4_level(desc: &NmResourceDescriptor, sample_count: u32) -> Option<Ubwc4Layout> {
++    use native_metal_schema::ubwc_level;
++    let word = desc.gpu_addr.flags;
++    let cpp = base_cpp_ubwc(desc.pixel_format);
++    if cpp == 0 || sample_count > 1 || desc.width == 0 || desc.height == 0 {
++        return None;
++    }
++    let (bw, bh) = ubwc_blocksize(desc.pixel_format, cpp, 1)?;
++    let (pitchalign_rel, height_align) = if is_r8g8_2comp_format(desc.pixel_format) {
++        (1u32, 32u32)
++    } else if cpp == 2 {
++        (2, 16)
++    } else {
++        (cpp.trailing_zeros(), 16)
++    };
++    let pixel_height_aligned = align_up_u32(desc.height, height_align);
++    let pixels = align_up_u64(
++        u64::from(desc.stride_bytes) * u64::from(pixel_height_aligned),
++        ADRENO740_UBWC_BASE_ALIGN,
++    );
++    let pixel_offset = u64::from(word >> ubwc_level::DELTA_SHIFT) << 12;
++    let total_bo_bytes = pixel_offset + pixels;
++    if pixel_offset == 0
++        || u64::from(desc.stride_bytes) < u64::from(desc.width) * u64::from(cpp)
++        || (desc.stride_bytes & ((64 << pitchalign_rel) - 1)) != 0
++        || pixels > u64::from(u32::MAX)
++        || desc.gpu_addr.size_bytes < total_bo_bytes
++    {
++        return None;
++    }
++    let flag_pitch = ADRENO740_UBWC_FLAG_PITCH_ALIGN << (word & ubwc_level::PITCH_MASK);
++    let flag_height_aligned = align_up_u32(ceil_div_u32(desc.height, bh), 64);
++    let flag_layer_size = align_up_u32(flag_pitch * flag_height_aligned, 4096);
++    Some(Ubwc4Layout {
++        block_width: bw,
++        block_height: bh,
++        cpp,
++        pitchalign_rel,
++        pixel_pitch: desc.stride_bytes,
++        pixel_height_aligned,
++        pixel_layer_size: pixels as u32,
++        pixel_offset,
++        flag_pitch,
++        flag_height_aligned,
++        flag_layer_size,
++        flag_total_bytes: u64::from(flag_layer_size),
++        flag_logw: ceil_log2_u32(ceil_div_u32(desc.width, bw)),
++        flag_logh: ceil_log2_u32(ceil_div_u32(desc.height, bh)),
++        flag_pitch_reg_val: (flag_pitch >> 6) | (((flag_layer_size >> 2) >> 7) << 11),
++        total_bo_bytes,
++    })
++}
++
+ /// Validates an allocated UBWC 4.0 surface descriptor (4 KiB base VA, exact macrotile pitch,
+ /// and sufficient backing BO size).
+ pub fn validate_ubwc4_surface(
+@@ -264,6 +330,9 @@ pub fn validate_ubwc4_surface(
+     if desc.gpu_addr.va == 0 || (desc.gpu_addr.va & (ADRENO740_UBWC_BASE_ALIGN - 1)) != 0 {
+         return None;
+     }
++    if desc.gpu_addr.flags != 0 {
++        return validate_ubwc4_level(desc, sample_count);
++    }
+     let ubwc = compute_ubwc4_layout(
+         desc.width,
+         desc.height,
+@@ -1199,7 +1268,8 @@ pub fn ubwc_eligible(desc: &NmResourceDescriptor, allow_ubwc_flag: bool) -> bool
+     if (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0 {
+         return false;
+     }
+-    if desc.width < ADRENO740_UBWC_MIN_WIDTH {
++    // The narrow levels of a mip chain stay compressed.
++    if desc.width < ADRENO740_UBWC_MIN_WIDTH && desc.gpu_addr.flags == 0 {
+         return false;
+     }
+     base_cpp_ubwc(desc.pixel_format) != 0
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -739,6 +739,15 @@ impl ResourceRegistry {
+     }
+ 
+     #[inline]
++    /// Marks a texture as a UBWC mip chain by the level word of its first level.
++    pub fn set_ubwc_level(&mut self, token: NmResourceToken, word: u32) -> Result<(), ResourceError> {
++        self.get_live(token)?;
++        if let Some(entry) = self.resources.get_mut(&token.id) {
++            entry.descriptor.gpu_addr.flags = word;
++        }
++        Ok(())
++    }
++
+     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
+         let res = self
+             .resources
+diff --git a/rust/metal-plan/src/sync.rs b/rust/metal-plan/src/sync.rs
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -177,6 +177,18 @@ impl AccessSummary {
+         }
+     }
+ 
++    /// The same after an access to one level or slice. A write there says nothing about the rest: a barrier between two
++    /// compute writes leaves the first one in a cache that render targets do not see, so it is still to be synced.
++    #[inline]
++    fn clear_synced_by_part(&mut self, cur_writes: bool) {
++        if cur_writes {
++            self.read_stages = 0;
++            self.has_read = false;
++        } else {
++            self.clear_synced(false);
++        }
++    }
++
+     #[inline]
+     fn record(&mut self, stage_mask: u32, cur_reads: bool, cur_writes: bool) {
+         if cur_reads {
+@@ -1135,7 +1147,7 @@ impl HazardTracker {
+                     if let Some(whole_root_entry) =
+                         self.root_states.get_mut(&Self::root_key(hr.heap_token))
+                     {
+-                        whole_root_entry.clear_synced(cur_writes);
++                        whole_root_entry.clear_synced_by_part(cur_writes);
+                     }
+                     state.whole.clear_synced(cur_writes);
+                     if !state.unranged_children.is_empty() {
+@@ -1212,7 +1224,7 @@ impl HazardTracker {
+                     if let Some(whole_root_entry) =
+                         self.root_states.get_mut(&Self::root_key(hr.heap_token))
+                     {
+-                        whole_root_entry.clear_synced(cur_writes);
++                        whole_root_entry.clear_synced_by_part(cur_writes);
+                     }
+                 }
+             }
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -264,7 +264,78 @@ fn emit_failure_detail(rc: i32, batch: &[u8], as_gen: u64, cfg: &NmPm4EmitConfig
+ }
+ 
+ #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++/// `NmA740UbwcMipLayout` in `ubwc_a740.h`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct UbwcMipLayout {
++    pub mip_levels: u32,
++    pub pixel_offset: [u32; 15],
++    pub pixel_pitch: [u32; 15],
++    pub pixel_size: [u32; 15],
++    pub flag_offset: [u32; 15],
++    pub flag_pitch: [u32; 15],
++    pub pixel_layer_size: u32,
++    pub flag_layer_size: u32,
++    pub flag_logw: u32,
++    pub flag_logh: u32,
++    pub flag_total_bytes: u64,
++    pub total_bo_bytes: u64,
++}
++
++/// The same with the size it was made for.
++#[derive(Clone, Copy, Debug)]
++struct UbwcMips {
++    width: u32,
++    height: u32,
++    layers: u32,
++    layout: UbwcMipLayout,
++}
++
++impl UbwcMips {
++    fn flag_offset(&self, layer: u32, level: usize) -> u64 {
++        u64::from(layer) * u64::from(self.layout.flag_layer_size) + u64::from(self.layout.flag_offset[level])
++    }
++
++    fn pixel_offset(&self, layer: u32, level: usize) -> u64 {
++        self.layout.flag_total_bytes
++            + u64::from(layer) * u64::from(self.layout.pixel_layer_size)
++            + u64::from(self.layout.pixel_offset[level])
++    }
++
++    fn level_word(&self, layer: u32, level: usize) -> u32 {
++        let delta = self.pixel_offset(layer, level) - self.flag_offset(layer, level);
++        ((delta >> 12) as u32) << native_metal_schema::ubwc_level::DELTA_SHIFT
++            | (self.layout.flag_pitch[level] / 64).trailing_zeros()
++    }
++
++    /// The layer and level a view of `bytes` at `offset` of the texture starts with. Such a view reaches from the flags
++    /// there to the end of the pixels of its last level in its last layer.
++    fn view_start(&self, offset: u64, bytes: u64, width: u32, height: u32, stride: u32) -> Option<(u32, usize)> {
++        let l = &self.layout;
++        let count = l.mip_levels as usize;
++        let layer = u32::try_from(offset / u64::from(l.flag_layer_size)).ok().filter(|&n| n < self.layers)?;
++        let first = (0..count).find(|&i| self.flag_offset(layer, i) == offset)?;
++        let end = offset.checked_add(bytes)?;
++        let last = end.checked_sub(l.flag_total_bytes + 1)? / u64::from(l.pixel_layer_size);
++        let fits = last >= u64::from(layer) && last < u64::from(self.layers)
++            && (first..count).any(|i| self.pixel_offset(last as u32, i) + u64::from(l.pixel_size[i]) == end);
++        (fits
++            && (self.width >> first).max(1) == width
++            && (self.height >> first).max(1) == height
++            && l.pixel_pitch[first] == stride)
++            .then_some((layer, first))
++    }
++}
++
+ unsafe extern "C" {
++    fn nm_a740_compute_ubwc4_mip_layout(
++        width: u32,
++        height: u32,
++        pixel_format: u16,
++        mip_levels: u32,
++        layers: u32,
++        out_layout: *mut UbwcMipLayout,
++    ) -> i32;
+     fn nm_pm4_a740_emit_batch_inprocess_borrowed(
+         batch_bytes: *const u8,
+         batch_len: usize,
+@@ -442,6 +513,8 @@ struct DeviceInner {
+     view_to_root: metal_plan::FxHashMap<u64, NmResourceToken>,
+     /// Tracks explicit MSAA sample count for tiled resources (default 1 when absent).
+     tiled_sample_counts: metal_plan::FxHashMap<u64, u32>,
++    /// UBWC textures with several levels, by the token id of the texture.
++    ubwc_mips: metal_plan::FxHashMap<u64, Box<UbwcMips>>,
+     /// Exact submitted fence tokens keyed by fence value so address-space generation bumps never
+     /// strand older-generation leases or `pending_ex_roots` receipts on subsequent waits.
+     submitted_fences: BTreeMap<u64, NmFenceToken>,
+@@ -623,6 +696,7 @@ impl DeviceInner {
+                     }
+                 }
+                 self.tiled_sample_counts.remove(&tok.id);
++                self.ubwc_mips.remove(&tok.id);
+                 self.root_cpu_write_gen.remove(&tok.id);
+                 self.root_cleaned_cpu_gen.remove(&tok.id);
+                 self.root_dirty_byte_range.remove(&tok.id);
+@@ -646,6 +720,7 @@ impl DeviceInner {
+             self.note_lrz_bo_freed(tok);
+             if self.backend.free_bo(tok).is_ok() {
+                 self.tiled_sample_counts.remove(&tok.id);
++                self.ubwc_mips.remove(&tok.id);
+                 self.root_cpu_write_gen.remove(&tok.id);
+                 self.root_cleaned_cpu_gen.remove(&tok.id);
+                 self.root_dirty_byte_range.remove(&tok.id);
+@@ -684,6 +759,7 @@ impl DeviceInner {
+             if self.is_view_token(tok.id) {
+                 self.view_to_root.remove(&tok.id);
+                 self.tiled_sample_counts.remove(&tok.id);
++                self.ubwc_mips.remove(&tok.id);
+                 self.cache.remove(tok);
+                 let key = ex_root_key(tok);
+                 if self.pending_ex_roots.remove(&key) {
+@@ -704,6 +780,7 @@ impl DeviceInner {
+                         }
+                     }
+                     self.tiled_sample_counts.remove(&tok.id);
++                    self.ubwc_mips.remove(&tok.id);
+                     self.root_cpu_write_gen.remove(&tok.id);
+                 self.root_cleaned_cpu_gen.remove(&tok.id);
+                 self.root_dirty_byte_range.remove(&tok.id);
+@@ -962,6 +1039,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             telemetry: DeviceTelemetry::default(),
+             view_to_root: metal_plan::FxHashMap::default(),
+             tiled_sample_counts: metal_plan::FxHashMap::default(),
++            ubwc_mips: metal_plan::FxHashMap::default(),
+             submitted_fences: BTreeMap::new(),
+             pending_bo_free_retries: Vec::new(),
+             pending_ex_roots: BTreeSet::new(),
+@@ -1680,7 +1758,7 @@ fn resource_alloc_impl(
+         g.cache.mark_cpu_written(desc.token);
+     }
+     if layout == ImageLayout::Ubwc4 as u16 {
+-        // Backend initialized the 0xFF uncompressed UBWC flag plane via CPU view; mark dirty
++        // Backend initialized the UBWC flag plane via CPU view; mark dirty
+         // so non-coherent backends clean it before first GPU access.
+         g.cache.mark_cpu_written(desc.token);
+         g.telemetry.ubwc_alloc_count = g.telemetry.ubwc_alloc_count.saturating_add(1);
+@@ -1821,6 +1899,57 @@ pub extern "C" fn nm_v2_resource_alloc_ex(
+     })
+ }
+ 
++/// Allocates a private UBWC texture with several levels or layers. All flags say that nothing is compressed.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_resource_alloc_ubwc_mips(
++    dev: *mut NmV2Device,
++    pixel_format: u16,
++    width: u32,
++    height: u32,
++    mip_levels: u32,
++    layers: u32,
++    out_res: *mut NmV2ResourceInfo,
++) -> i32 {
++    let mut mips = UbwcMips { width, height, layers, layout: UbwcMipLayout::default() };
++    let st = unsafe { nm_a740_compute_ubwc4_mip_layout(width, height, pixel_format, mip_levels, layers, &mut mips.layout) };
++    if st != 0 {
++        return NM_V2_ERR_UNSUPPORTED;
++    }
++    let l = mips.layout;
++    let rc = nm_v2_resource_alloc_with_layout(
++        dev, ResourceKind::Texture2D as u16, l.total_bo_bytes, 4096, pixel_format, ImageLayout::Ubwc4 as u16,
++        width, height, l.pixel_pitch[0], 0, out_res,
++    );
++    if rc != NM_V2_OK {
++        return rc;
++    }
++    let info = unsafe { *out_res };
++    let done = guard_ffi(|| {
++        if info.cpu_ptr.is_null() || info.size_bytes < l.total_bo_bytes {
++            return NM_V2_ERR_BACKEND;
++        }
++        // The backend set the flags of a single level.
++        unsafe {
++            core::ptr::write_bytes(info.cpu_ptr.cast::<u8>(), metal_plan::ubwc_uncompressed_byte(), l.flag_total_bytes as usize);
++        }
++        let Ok(mut g) = unsafe { &*dev }.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let tok = token_from_raw(info.token_id, info.token_generation, info.token_kind, info.token_flags);
++        if g.registry.set_ubwc_level(tok, mips.level_word(0, 0)).is_err() {
++            return NM_V2_ERR_PLAN;
++        }
++        g.ubwc_mips.insert(tok.id, Box::new(mips));
++        g.cache.mark_cpu_written(tok);
++        NM_V2_OK
++    });
++    if done != NM_V2_OK {
++        nm_v2_resource_destroy(dev, info.token_id, info.token_generation, info.token_kind, info.token_flags);
++        unsafe { *out_res = NmV2ResourceInfo::default() };
++    }
++    done
++}
++
+ // A combined TILE6_3 mip pyramid stores every depth layer, then every
+ // stencil layer. A generic packed-layout calculation cannot describe these
+ // subviews. Validate the pitches, level boundaries and the exact parent size
+@@ -1835,8 +1964,9 @@ fn matches_tiled_depth_view(
+     let pair = parent.pixel_format == ds;
+     if offset & 4095 != 0 || bytes == 0 || width == 0 || height == 0 ||
+         (pair && fmt != d32 && fmt != s8 && fmt != ds) ||
+-        (!pair && (parent.pixel_format != fmt ||
+-                   (fmt != d32 && fmt != s8 && fmt != PixelFormat::Depth16Unorm as u16))) {
++        (!pair && parent.pixel_format != fmt &&
++            ([d32, s8, ds, PixelFormat::Depth16Unorm as u16].iter().any(|&f| f == fmt || f == parent.pixel_format) ||
++             metal_plan::format_block_info(parent.pixel_format) != metal_plan::format_block_info(fmt))) {
+         return false;
+     }
+     let size = parent.gpu_addr.size_bytes;
+@@ -1848,7 +1978,9 @@ fn matches_tiled_depth_view(
+     if offset.checked_add(bytes).is_none_or(|e| e > size) { return false; }
+     for mips in (level + 1).max(2)..=limit {
+         let Some(depth) = metal_plan::compute_tiled63_mip_layout_with_pitch0(
+-            parent.width, parent.height, if pair { d32 } else { fmt }, mips, 1, 0,
++            // The first level of a view can be wider than its size asks for.
++            parent.width, parent.height, if pair { d32 } else { parent.pixel_format }, mips, 1,
++            if pair { 0 } else { parent.stride_bytes },
+         ) else { return false };
+         if parent.stride_bytes != depth.level_pitch[0] { return false; }
+         let mut active = depth;
+@@ -1924,6 +2056,31 @@ fn resource_create_view_impl(
+         );
+         return NM_V2_ERR_FAULT;
+     }
++    // A view of some levels of a UBWC mip chain. Its place in the hazard tracker is that of its pixels, so passes over
++    // different levels stay independent.
++    let mut ubwc_word = 0u32;
++    let mut ubwc_pixels = None;
++    if parent_desc.gpu_addr.flags != 0 && parent_desc.layout == ImageLayout::Ubwc4 as u16 {
++        let root_tok = g.root_bo_token(parent_tok);
++        let found = g.backend.bo_descriptor(root_tok).and_then(|root| {
++            let offset = parent_desc.gpu_addr.va.checked_sub(root.gpu_addr.va)?.checked_add(byte_offset)?;
++            let mips = g.ubwc_mips.get(&root_tok.id)?;
++            let (layer, level) = mips.view_start(offset, view_size_bytes, width, height, stride_bytes)?;
++            Some((mips.level_word(layer, level), mips.pixel_offset(layer, level) - mips.flag_offset(layer, level)))
++        });
++        let Some((word, delta)) = found.filter(|_| {
++            view_layout == parent_desc.layout
++                && metal_plan::format_block_info(pixel_format) == metal_plan::format_block_info(parent_desc.pixel_format)
++        }) else {
++            g.last_error = format!(
++                "not a view of UBWC levels: off={} sz={} {}x{} stride={}",
++                byte_offset, view_size_bytes, width, height, stride_bytes
++            );
++            return NM_V2_ERR_UNSUPPORTED;
++        };
++        ubwc_word = word;
++        ubwc_pixels = Some((byte_offset + delta, view_size_bytes - delta));
++    } else
+     // Contract 7: UBWC_4 parents only allow full-surface same-layout views (format/swizzle
+     // reinterpret); TILE6_3 parents allow full-surface views OR level-0 slice views aligned to
+     // the A740 macrotile `layer_size` (e.g. RenderBox/QuartzCore multi-slice Stencil8/D32S8).
+@@ -2079,7 +2236,7 @@ fn resource_create_view_impl(
+             address_space_generation: parent_desc.gpu_addr.address_space_generation,
+             size_bytes: view_size_bytes,
+             align_bytes: view_align,
+-            flags: 0,
++            flags: ubwc_word,
+         },
+         visibility: parent_desc.visibility,
+         layout: view_layout,
+@@ -2091,7 +2248,9 @@ fn resource_create_view_impl(
+     // Sub-range mip/slice/buffer views on non-UBWC parents retain their exact `(offset, size)`
+     // byte range in `ResourceRegistry` / `HazardTracker` so disjoint mip-chain/slice passes
+     // (Hi-Z pyramid, Bloom, FSR2 mip downsamples) never trigger false whole-texture WFI barriers.
+-    let sub_range = if parent_desc.layout != ImageLayout::Ubwc4 as u16
++    let sub_range = if let Some((offset, size)) = ubwc_pixels {
++        Some(metal_plan::HeapSubRange { heap_token: root_tok, offset, size })
++    } else if parent_desc.layout != ImageLayout::Ubwc4 as u16
+         && view_size_bytes > 0
+         && view_size_bytes < parent_desc.gpu_addr.size_bytes
+     {
+@@ -2485,6 +2644,7 @@ fn resource_destroy_impl(
+         if g.backend.free_bo(tok).is_ok() {
+             g.pending_bo_free_retries.remove(pos);
+             g.tiled_sample_counts.remove(&token_id);
++            g.ubwc_mips.remove(&token_id);
+             g.root_cpu_write_gen.remove(&token_id);
+             g.root_cleaned_cpu_gen.remove(&token_id);
+             g.root_dirty_byte_range.remove(&token_id);
+@@ -2526,6 +2686,7 @@ fn resource_destroy_impl(
+                 }
+                 g.view_to_root.remove(&token_id);
+                 g.tiled_sample_counts.remove(&token_id);
++                g.ubwc_mips.remove(&token_id);
+                 g.cache.remove(tok);
+                 (NM_V2_OK, NM_V2_DESTROY_FREED)
+             } else {
+@@ -2550,6 +2711,7 @@ fn resource_destroy_impl(
+                         g.retired_freed_ex_roots.insert(key);
+                     }
+                     g.tiled_sample_counts.remove(&token_id);
++                    g.ubwc_mips.remove(&token_id);
+                     g.root_cpu_write_gen.remove(&token_id);
+             g.root_cleaned_cpu_gen.remove(&token_id);
+             g.root_dirty_byte_range.remove(&token_id);
+@@ -2577,6 +2739,7 @@ fn resource_destroy_impl(
+                         g.retired_freed_ex_roots.insert(key);
+                     }
+                     g.tiled_sample_counts.remove(&token_id);
++                    g.ubwc_mips.remove(&token_id);
+                     g.root_cpu_write_gen.remove(&token_id);
+             g.root_cleaned_cpu_gen.remove(&token_id);
+             g.root_dirty_byte_range.remove(&token_id);
+@@ -6105,6 +6268,49 @@ pub extern "C" fn nm_v2_batch_draw_indexed_primitives_indirect(
+     )
+ }
+ 
++/// Mipmaps of a tiled texture. The token is that of the whole texture with `total_levels` levels, of which
++/// `mip_levels` from `first_level` take part. `filter_format` may differ from the texture's in sRGB.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_blit_generate_mipmaps_tiled(
++    batch: *mut NmV2CommandBatch,
++    tex_id: u64,
++    tex_gen: u32,
++    tex_kind: u16,
++    tex_flags: u16,
++    first_level: u32,
++    mip_levels: u32,
++    total_levels: u32,
++    first_layer: u32,
++    layers: u32,
++    total_layers: u32,
++    filter_format: u16,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || tex_id == 0 || first_level > 15 || mip_levels > 15 || first_layer > 2047 || layers > 2048 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        match p.blit_generate_mipmaps_tiled(
++            token_from_raw(tex_id, tex_gen, tex_kind, tex_flags),
++            mip_levels,
++            layers,
++            Some(metal_plan::TiledMips {
++                first_level,
++                first_layer,
++                levels: total_levels,
++                layers: total_layers,
++                filter_format,
++            }),
++        ) {
++            Ok(()) => NM_V2_OK,
++            Err(_) => NM_V2_ERR_PLAN,
++        }
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_blit_generate_mipmaps(
+     batch: *mut NmV2CommandBatch,
+@@ -10113,12 +10319,12 @@ mod tests {
+             NM_V2_OK
+         );
+         assert!(rt_ubwc.token_id != 0 && (rt_ubwc.gpu_va & 4095) == 0);
+-        // Verify backend initialized UBWC flag plane to 0xFF (all uncompressed blocks)
++        // Verify backend initialized UBWC flag plane (all uncompressed blocks)
+         assert!(!rt_ubwc.cpu_ptr.is_null());
+         let flag_slice = unsafe {
+             core::slice::from_raw_parts(rt_ubwc.cpu_ptr.cast::<u8>(), ubwc_c.flag_total_bytes as usize)
+         };
+-        assert!(flag_slice.iter().all(|&b| b == 0xFF));
++        assert!(flag_slice.iter().all(|&b| b == metal_plan::ubwc_uncompressed_byte()));
+ 
+         // Verify capability flags: UBWC_APPROVED_BY_BACKEND + GMEM_APPROVED_BY_BACKEND, NOT SCANOUT_COMPATIBLE
+         {
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -250,6 +250,19 @@ enum NmIbSegmentFlags {
+ #define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
+ #define NM_ATT_FLAG_HAS_SEPARATE_STENCIL (1u << 6)
+ 
++/* One level of a UBWC mip chain. The flags and the pixels of a level are apart by an amount that its size does not
++ * tell, so descriptors carry it: 0 for a surface with a single level, else
++ *   bits 0..2   log2(pitch of the flags / 64)
++ *   bits 3..22  distance from the flags to the pixels, in 4 KiB units (never 0)
++ * It is found in NmGpuAddress.flags of a texture, in the bits below of an attachment, in
++ * NmBufferTextureCopyPayload.flags, and in the two words of payload of NM_CMD_BLIT_COPY_TEXTURE (source, target).
++ * The layers of a layered attachment repeat at one distance for the flags and another for the pixels. Both are whole
++ * pages: array_pitch_bytes of a UBWC attachment is the pixels' distance plus the flags' distance in pages. */
++#define NM_UBWC_LEVEL_PITCH_MASK   0x7u
++#define NM_UBWC_LEVEL_DELTA_SHIFT  3u
++#define NM_UBWC_LEVEL_MASK         0x7FFFFFu
++#define NM_ATT_FLAG_UBWC_LEVEL_SHIFT 7u
++
+ /* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
+ #define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
+ #define NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE (1u << 1)
+@@ -613,7 +626,10 @@ typedef struct NmRenderPipelineExt2Payload {
+     uint32_t reserved1;
+ } NmRenderPipelineExt2Payload;
+ 
+-/* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
++/* Phase 3 Layer 6: Hardware A2D mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS.
++ * width0, height0 and base_va are those of the whole texture. For a tiled one, flags has the first level to read in
++ * bits 0..7, the number of levels of the texture in bits 8..15 and the first layer from bit 16 on, mip_levels and
++ * array_layers count from there, and layer_size_bytes is the number of layers of the texture. */
+ typedef struct NmMipmapGenPayload {
+     uint64_t base_va;
+     uint64_t total_size_bytes;
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -248,6 +248,14 @@ pub mod attachment_flags {
+     pub const HAS_STENCIL_ACTIONS: u32 = 1 << 4;
+     pub const HAS_RESOLVE_TARGET: u32 = 1 << 5;
+     pub const HAS_SEPARATE_STENCIL: u32 = 1 << 6;
++    /// Level word of a UBWC mip chain, see `ubwc_level`.
++    pub const UBWC_LEVEL_SHIFT: u32 = 7;
++}
++
++/// One level of a UBWC mip chain (`NM_UBWC_LEVEL_*` in `command_batch.h`), kept in `NmGpuAddress::flags`.
++pub mod ubwc_level {
++    pub const PITCH_MASK: u32 = 0x7;
++    pub const DELTA_SHIFT: u32 = 3;
+ }
+ 
+ /// Inline flag bits for `CommandOpcode::SetDepthBias` (`inline_args[2]`).
