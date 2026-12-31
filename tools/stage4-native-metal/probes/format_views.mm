@@ -3,8 +3,7 @@
 // newTextureViewWithPixelFormat: keeps the bytes and changes only how they are read. Every expected value is
 // packed or unpacked here from the bit layout of the format, for each way to read or write the base or the view.
 //   format_views [speed | all [name of a pair, a storage or a path, as shown in the output]]
-// Without arguments it tests eight pairs in about 10 seconds. Known gap of the X1-85 driver in the full test: compute writes
-// to B5G6R5, BGR5A1 and A1BGR5 textures of any storage.
+// Without arguments it tests eight pairs in about 10 seconds.
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
 #include <algorithm>
@@ -49,6 +48,7 @@ static const Fmt kFmts[] = {
     {MTLPixelFormatRG8Unorm, "rg8", 2, {8, 8, 0, 0}, {0, 8, 0, 0}},
     {MTLPixelFormatB5G6R5Unorm, "b5g6r5", 2, {5, 6, 5, 0}, {11, 5, 0, 0}}, {MTLPixelFormatBGR5A1Unorm, "bgr5a1", 2, {5, 5, 5, 1}, {10, 5, 0, 15}},
     {MTLPixelFormatA1BGR5Unorm, "a1bgr5", 2, {5, 5, 5, 1}, {11, 6, 1, 0}}, {MTLPixelFormatABGR4Unorm, "abgr4", 2, {4, 4, 4, 4}, {12, 8, 4, 0}},
+    {MTLPixelFormat(44), "bgra4", 2, {4, 4, 4, 4}, {8, 4, 0, 12}},
     {MTLPixelFormatR16Uint, "r16ui", 2, {16, 0, 0, 0}, {0, 0, 0, 0}, false, true}};
 static const Fmt &fmt(const char *n) { for (const Fmt &f : kFmts) if (!strcmp(f.name, n)) return f; abort(); }
 struct F4 { double v[4]; };
@@ -182,7 +182,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc > 1 && !strcmp(argv[1], "speed")) { speed(); return 0; } const bool everything = argc > 1; const char *only = argc > 2 ? argv[2] : nullptr;
     const char *const pairs[][2] = {{"bgra8", "rgba8"}, {"rgba8", "bgra8"}, {"bgra8", "bgra8s"}, {"bgra8s", "bgra8"}, {"bgra8", "rgba8s"}, {"bgra8s", "rgba8"}, {"rgba8", "bgra8s"}, {"rgba8s", "bgra8"}, {"bgr10a2", "rgb10a2"}, {"rgb10a2", "bgr10a2"},
         {"bgra8", "rgb10a2"}, {"rgb10a2", "bgra8"}, {"bgr10a2", "bgra8"}, {"rgba8", "rgb10a2"}, {"bgra8", "rgba8ui"}, {"rgba8", "rgba8ui"}, {"bgr10a2", "rgb10a2ui"}, {"rgb10a2", "rgb10a2ui"}, {"bgra8", "r32ui"}, {"rgba8", "r32ui"}, {"bgr10a2", "r32ui"}, {"r32ui", "bgra8"}, {"bgra8", "rg16"}, {"rg16", "bgra8"}, {"r32f", "r32ui"}, {"r32ui", "r32f"}, {"rg16f", "rg16ui"}, {"rg16", "rg16ui"}, {"rg16f", "rgba8"}, {"rgba16f", "rgba16ui"}, {"rgba16", "rgba16ui"}, {"rgba16f", "rgba16"}, {"rgba16f", "rg32ui"}, {"rg8", "r16ui"}, {"r16ui", "rg8"},
-        {"bgr5a1", "a1bgr5"}, {"a1bgr5", "bgr5a1"}, {"bgr5a1", "b5g6r5"}, {"abgr4", "bgr5a1"}, {"bgr5a1", "r16ui"}, {"a1bgr5", "r16ui"}, {"abgr4", "r16ui"}, {"b5g6r5", "r16ui"}};
+        {"bgr5a1", "a1bgr5"}, {"a1bgr5", "bgr5a1"}, {"bgr5a1", "b5g6r5"}, {"abgr4", "bgr5a1"}, {"bgr5a1", "r16ui"}, {"a1bgr5", "r16ui"}, {"abgr4", "r16ui"}, {"b5g6r5", "r16ui"},
+        {"b5g6r5", "b5g6r5"}, {"bgr5a1", "bgr5a1"}, {"a1bgr5", "a1bgr5"}, {"abgr4", "abgr4"}, {"bgra4", "bgra4"}, {"r16ui", "b5g6r5"}, {"r16ui", "abgr4"}, {"r16ui", "a1bgr5"}, {"r16ui", "r16ui"}, {"rg8", "rg8"}};
     const MTLStorageMode P = MTLStorageModePrivate, S = MTLStorageModeShared; const Kind kinds[] = {
         {"private", 120, 75, P, false, false, false, 1, 1, 0}, {"large", 1300, 700, P, false, false, false, 1, 1, 0}, {"no write", 120, 75, P, false, false, false, 1, 1, MTLTextureUsageShaderWrite}, {"no target", 120, 75, P, false, false, false, 1, 1, MTLTextureUsageRenderTarget}, {"narrow", 14, 40, P, false, false, false, 1, 1, 0}, {"level", 128, 96, P, false, false, false, 3, 1, 0}, {"slice", 128, 96, P, false, false, false, 1, 3, 0},
         {"heap", 120, 75, P, true, false, false, 1, 1, 0}, {"shared", 120, 75, S, false, false, false, 1, 1, 0}, {"buffer", 120, 75, S, false, true, false, 1, 1, 0}, {"surface", 128, 75, S, false, false, true, 1, 1, 0},

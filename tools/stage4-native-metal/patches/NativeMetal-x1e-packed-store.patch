@@ -1,0 +1,131 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EPackedStore.hpp b/cpp/air-to-nir/include/air_to_nir/X1EPackedStore.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/X1EPackedStore.hpp
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++
++// The X1-85 has no image store for the packed 16-bit formats (Mesa offers none either): the store leaves zero.
++// A compute kernel that writes such a texture is compiled again, packs the colour itself and stores it through
++// an R16Uint descriptor of the same memory. These formats are never compressed here, so the bytes are the same.
++namespace x1e_packed {
++constexpr uint32_t slots = 128;
++// The first five are the order of Metal, which linear memory has. Tiled memory has R in the lowest bits whatever
++// the format says, as for the 32-bit formats.
++enum Format : uint8_t { None, B5G6R5, A1BGR5, ABGR4, BGRA4, BGR5A1, Tiled565, Tiled5551, Tiled4444 };
++struct Layout { uint8_t shift[4], bits[4]; }; // of R, G, B and A
++inline constexpr Layout layouts[] = {
++    {{0, 0, 0, 0}, {0, 0, 0, 0}},     {{11, 5, 0, 0}, {5, 6, 5, 0}},  {{11, 6, 1, 0}, {5, 5, 5, 1}},
++    {{12, 8, 4, 0}, {4, 4, 4, 4}},    {{8, 4, 0, 12}, {4, 4, 4, 4}},  {{10, 5, 0, 15}, {5, 5, 5, 1}},
++    {{0, 5, 11, 0}, {5, 6, 5, 0}},    {{0, 5, 10, 15}, {5, 5, 5, 1}}, {{0, 4, 8, 12}, {4, 4, 4, 4}},
++};
++
++// What the kernel finds bound at each texture index. It reaches the compiler like x1e_tg::Request.
++struct Request {
++    uint8_t format[slots];
++};
++inline const Request *&current() {
++    static thread_local const Request *slot = nullptr;
++    return slot;
++}
++struct Scope {
++    const Request *saved;
++    explicit Scope(const Request &request) : saved(current()) { current() = &request; }
++    ~Scope() { current() = saved; }
++    Scope(const Scope &) = delete;
++    Scope &operator=(const Scope &) = delete;
++};
++} // namespace x1e_packed
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2,6 +2,7 @@
+ #include "air_to_nir_internal.hpp"
+ #include "x1e_raytracing.hpp"
+ #include "air_to_nir/X1EMipWrite.hpp"
++#include "air_to_nir/X1EPackedStore.hpp"
+ #include "air_to_nir/X1EThreadgroup.hpp"
+ #include "air_to_nir/X1EStageInput.hpp"
+ #include "air_to_nir/X1EPatchABI.hpp"
+@@ -1633,6 +1634,33 @@ private:
+         return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, mip, mipWrites_.base[t]));
+     }
+ 
++    // UNORM conversion of a colour into the bits of a packed 16-bit texel, for X1EPackedStore. An Apple GPU rounds
++    // the exact product to the nearest, ties to even: 1.5f/31 gives 1 and 2.5f/15 gives 3. The product in fp32 loses
++    // that, so the low bits of the value are multiplied on their own.
++    nir_def *pack_packed16(nir_def *color, const x1e_packed::Layout &layout) {
++        const auto math = b_.fp_math_ctrl;
++        b_.fp_math_ctrl = nir_fp_no_fast_math;
++        nir_def *word = nir_imm_int(&b_, 0);
++        for (unsigned c = 0; c < 4; ++c) {
++            if (!layout.bits[c]) continue;
++            const float top = static_cast<float>((1u << layout.bits[c]) - 1u);
++            nir_def *v = nir_fsat(&b_, nir_f2f32(&b_, nir_channel(&b_, color, c)));
++            nir_def *high = nir_iand_imm(&b_, v, 0xffffffc0u);
++            nir_def *a = nir_fmul_imm(&b_, high, top);
++            nir_def *low = nir_fmul_imm(&b_, nir_fsub(&b_, v, high), top);
++            nir_def *n = nir_ffloor(&b_, a);
++            nir_def *past = nir_fadd(&b_, nir_fadd_imm(&b_, nir_fsub(&b_, a, n), -0.5), low);
++            nir_def *u = nir_f2u32(&b_, n);
++            nir_def *up = nir_ior(&b_, nir_flt(&b_, nir_imm_float(&b_, 0), past),
++                                  nir_iand(&b_, nir_feq_imm(&b_, past, 0), nir_i2b(&b_, nir_iand_imm(&b_, u, 1))));
++            u = nir_iadd(&b_, u, nir_b2i32(&b_, up));
++            word = nir_ior(&b_, word, nir_ishl_imm(&b_, u, layout.shift[c]));
++        }
++        b_.fp_math_ctrl = math;
++        auto *zero = nir_imm_int(&b_, 0);
++        return nir_vec4(&b_, word, zero, zero, zero);
++    }
++
+     nir_def *make_tex_bindless_handle(const PointerRef &p) {
+         if (p.kind == PtrKind::GlobalAddr) {
+             return make_bindless_handle_dynamic(2u, texture_heap_slot(p));
+@@ -6014,6 +6042,13 @@ private:
+                 store_src_type = static_cast<nir_alu_type>(nir_type_int | color->bit_size);
+             }
+             if (slice_store_type_ != nir_type_invalid) store_src_type = slice_store_type_;
++            if (const auto *request = x1e_packed::current();
++                request && entry_.stage == AirStage::Compute && tex_ptr.kind == PtrKind::Texture &&
++                tex_ptr.desc_slot == 32u + tex_ptr.metal_index && tex_ptr.metal_index < x1e_packed::slots &&
++                request->format[tex_ptr.metal_index]) {
++                color = pack_packed16(color, x1e_packed::layouts[request->format[tex_ptr.metal_index]]);
++                store_src_type = nir_type_uint32;
++            }
+             const enum glsl_sampler_dim store_dim =
+                 (opts_.single_sample && (is_ms_write || dim == GLSL_SAMPLER_DIM_MS))
+                     ? GLSL_SAMPLER_DIM_2D
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -171,6 +171,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
+ 
+ /* Phase 3 Layer 6: Pack a 64B A740 texture descriptor with explicit channel swizzle
+  * (swizzle_rgba[4] of NmA740TexSwizzle; NULL => identity) and min_lod_clamp. */
++void nm_a740_descriptor_store_as_r16_uint(uint32_t *dwords); /* see X1EPackedStore.hpp */
+ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,
+                                                 const uint8_t swizzle_rgba[4],
+                                                 float min_lod_clamp,
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -567,6 +567,17 @@ bool map_swizzle_channel(uint8_t swiz, const enum a6xx_tex_swiz base[4], int ch_
+ 
+ extern "C" {
+ 
++// Image stores of the packed 16-bit formats go through the same memory as R16Uint. See X1EPackedStore.hpp.
++// Tiled surfaces keep WZYX and linear ones have nothing to reorder, so only dword 0 changes.
++void nm_a740_descriptor_store_as_r16_uint(uint32_t *dwords) {
++    constexpr uint32_t mask = A6XX_TEX_MEMOBJ_0_FMT__MASK | A6XX_TEX_MEMOBJ_0_SWAP__MASK |
++                              A6XX_TEX_MEMOBJ_0_SWIZ_X__MASK | A6XX_TEX_MEMOBJ_0_SWIZ_Y__MASK |
++                              A6XX_TEX_MEMOBJ_0_SWIZ_Z__MASK | A6XX_TEX_MEMOBJ_0_SWIZ_W__MASK;
++    dwords[0] = (dwords[0] & ~mask) | A6XX_TEX_MEMOBJ_0_FMT(FMT6_16_UINT) | A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
++                A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_X) | A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
++                A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) | A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ONE);
++}
++
+ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t height0,
+                                                   uint16_t pixel_format, uint32_t mip_levels,
+                                                   uint32_t array_layers, uint32_t pitch0_override,

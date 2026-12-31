@@ -1,0 +1,382 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -57,6 +57,7 @@
+ #include "air_to_nir/X1EMipWrite.hpp"
+ #include "air_to_nir/X1EMesh.hpp"
+ #include "air_to_nir/X1EThreadgroup.hpp"
++#include "air_to_nir/X1EPackedStore.hpp"
+ #include <optional>
+ #include "air_to_nir/X1EStageInput.hpp"
+ #include "air_to_nir/X1EVisible.hpp"
+@@ -9027,6 +9028,34 @@ static uint8_t nm_v2_format_family(uint16_t fmt, bool *outBgr) {
+         default: return 0;
+     }
+ }
++static uint8_t nm_v2_packed_store_format(uint16_t fmt, uint16_t layout) {
++    const bool tiled = layout != NM_LAYOUT_LINEAR;
++    switch (fmt) {
++        case NM_FMT_B5G6R5_UNORM: return tiled ? x1e_packed::Tiled565 : x1e_packed::B5G6R5;
++        case NM_FMT_A1BGR5_UNORM: return tiled ? x1e_packed::Tiled5551 : x1e_packed::A1BGR5;
++        case NM_FMT_ABGR4_UNORM: return tiled ? x1e_packed::Tiled4444 : x1e_packed::ABGR4;
++        case NM_FMT_BGRA4_UNORM: return tiled ? x1e_packed::Tiled4444 : x1e_packed::BGRA4;
++        case NM_FMT_BGR5A1_UNORM: return tiled ? x1e_packed::Tiled5551 : x1e_packed::BGR5A1;
++        default: return x1e_packed::None;
++    }
++}
++// The unorm format with the R and B order of a format of the 8-bit or 10-bit RGBA family.
++static MTLPixelFormat nm_v2_unorm_order(MTLPixelFormat format) {
++    switch (format) {
++        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: return MTLPixelFormatBGRA8Unorm;
++        case MTLPixelFormatBGR10A2Unorm: return MTLPixelFormatBGR10A2Unorm;
++        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint: return MTLPixelFormatRGB10A2Unorm;
++        default: return MTLPixelFormatRGBA8Unorm;
++    }
++}
++static MTLPixelFormat nm_v2_exchanged_order(MTLPixelFormat unorm) {
++    switch (unorm) {
++        case MTLPixelFormatBGRA8Unorm: return MTLPixelFormatRGBA8Unorm;
++        case MTLPixelFormatBGR10A2Unorm: return MTLPixelFormatRGB10A2Unorm;
++        case MTLPixelFormatRGB10A2Unorm: return MTLPixelFormatBGR10A2Unorm;
++        default: return MTLPixelFormatBGRA8Unorm;
++    }
++}
+ static bool nm_v2_is_packed16(uint16_t fmt) {
+     return fmt == NM_FMT_B5G6R5_UNORM || fmt == NM_FMT_A1BGR5_UNORM || fmt == NM_FMT_ABGR4_UNORM ||
+            fmt == NM_FMT_BGRA4_UNORM || fmt == NM_FMT_BGR5A1_UNORM;
+@@ -9801,6 +9830,8 @@ @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
+     NSData *_stageLayout;
+     BOOL _exactTgLayout;                    // compiled for one set of dynamic threadgroup lengths
+     NSCache<NSData *, id> *_tgVariants;     // exact-layout variants, keyed by x1e_tg::Key
++    NSData *_packedStores;                  // x1e_packed::Request this variant was compiled for
++    NSMutableDictionary<NSData *, id> *_packedVariants;
+     NSMutableDictionary<NSString *, id> *_tpgSpecCache;
+     NSMutableDictionary<NSString *, id> *_uboDivSpecCache;
+     NSMutableDictionary<NSString *, NSNumber *> *_uboDivSeenCounts;
+@@ -10663,6 +10694,8 @@ - (void)_deliverPresentsAndFinishCompletion:(NSArray<NMV2PendingPresent *> *)pre
+                                    waitCode:(int32_t)wrc
+                                fenceRetired:(BOOL)fenceRetired
+                                 deviceState:(NMV2DeviceState *)capturedState;
++- (BOOL)_copySwappedFrom:(NMV2Texture *)src to:(NMV2Texture *)dst swapped:(NMV2Texture *)swapped
++                   width:(NSUInteger)width height:(NSUInteger)height;
+ @end
+ 
+ static BOOL nm_v2_cb_data_arena_slice_fast(
+@@ -14385,13 +14418,23 @@ - (BOOL)_storeLinear {
+ - (NMV2Texture *)_imageForPass {
+     NMV2_LOCK_RAW(_purgeLock) { if (_passImage) return _passImage; }
+     id<MTLDevice> device = _device;
++    // Made in the view's channel order, so it is compressed like any render target and needs no swap itself. A
++    // multisample attachment gets a single-sample linear image in the order of the storage, as before.
++    const bool ms = nm_v2_tex_hw_sample_count(self) > 1u;
+     NMV2Texture *storage = nm_v2_copy_texture(self);
+-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:storage->_desc.pixelFormat
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
++        ms ? storage->_desc.pixelFormat : nm_v2_unorm_order(_desc.pixelFormat)
+         width:_desc.width height:_desc.height mipmapped:NO];
+     d.storageMode = MTLStorageModePrivate;
+     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+-    const uint32_t pitch = nm_v2_required_linear_bytes_per_row_msaa(storage->_nmPixelFormat, ((uint32_t)_desc.width + 15u) & ~15u, 1u);
+-    id<MTLTexture> memory = [(NMV2DeviceMethods *)device newLinearTextureWithDescriptor:d offset:0 bytesPerRow:pitch bytesPerImage:0];
++    id<MTLTexture> memory = nil;
++    if (ms) {
++        const uint32_t pitch = nm_v2_required_linear_bytes_per_row_msaa(storage->_nmPixelFormat, ((uint32_t)_desc.width + 15u) & ~15u, 1u);
++        memory = [(NMV2DeviceMethods *)device newLinearTextureWithDescriptor:d offset:0 bytesPerRow:pitch bytesPerImage:0];
++    } else {
++        d.usage &= ~MTLTextureUsageShaderWrite;
++        memory = [device newTextureWithDescriptor:d];
++    }
+     auto image = (NMV2Texture *)[memory newTextureViewWithPixelFormat:_desc.pixelFormat];
+     if (!image) return nil;
+     NMV2_LOCK_RAW(_purgeLock) {
+@@ -16994,7 +17037,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
+         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
+         if (!nm_archive::current && !constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u &&
+-            !x1e_stage::current() && !x1e_tg::current() && !hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
++            !x1e_stage::current() && !x1e_tg::current() && !x1e_packed::current() && !hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
+             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
+             return YES;
+         }
+@@ -17104,7 +17147,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         bool haveKey = false;
+         bool cacheHit = false;
+         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-        if (!fn->_tess && !x1e_stage::current() && !x1e_tg::current() && !captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {
++        if (!fn->_tess && !x1e_stage::current() && !x1e_tg::current() && !x1e_packed::current() && !captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+             }
+@@ -17112,7 +17155,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         auto *archive = nm_archive::current;
+         NSString *archiveKey = nil;
+         if (archive) {
+-            if (!captureDebug && !x1e_tg::current() &&
++            if (!captureDebug && !x1e_tg::current() && !x1e_packed::current() &&
+                 (haveKey || nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK))
+                 archiveKey = nm_archive::Session::key(cacheKey);
+             if (archive->lookup(fn->_device, archiveKey, cacheChipId, cacheKey, compiled)) {
+@@ -17189,7 +17232,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 // Threads that ask for the same shader at once compile it once.
+                 NmAirCacheKey flightKey = cacheKey;
+                 std::optional<NMV2SingleFlight> flight;
+-                if (!fn->_tess && !x1e_stage::current() && !x1e_tg::current() && !captureDebug &&
++                if (!fn->_tess && !x1e_stage::current() && !x1e_tg::current() && !x1e_packed::current() && !captureDebug &&
+                     (haveKey || nm_air_cache_compute_key(cacheChipId, &req, &flightKey) == NM_AIR_OK)) {
+                     flight.emplace((uint8_t)'A', flightKey.bytes);
+                     if (!flight->compiling()) {
+@@ -21917,6 +21960,8 @@ - (NSData *)resolveCounterRange:(NSRange)range {
+ }
+ @end
+ 
++static id<MTLRenderPipelineState> nm_v2_swap_copy_pipeline(id<MTLDevice> dev, MTLPixelFormat format);
++
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+ // Runs inside -commit, before the command buffer can be submitted, so that a caller which asks
+@@ -24989,6 +25034,42 @@ - (void)waitUntilCompleted {
+     }
+     [_waitCond unlock];
+ }
++// Between a view that orders R and B unlike its storage and the image that stands in for it during a pass (see
++// _imageForPass): a draw that exchanges them. The hardware samples either order but only renders into the one of
++// the storage, so the storage is addressed in that order.
++- (BOOL)_copySwappedFrom:(NMV2Texture *)src to:(NMV2Texture *)dst swapped:(NMV2Texture *)swapped
++                   width:(NSUInteger)width height:(NSUInteger)height {
++    // Uncompressed memory can hold another family, for instance RGB10A2 viewed as BGRA8. The bytes must arrive
++    // unchanged, so this takes its format from the view, not from the storage.
++    const MTLPixelFormat order = nm_v2_exchanged_order(nm_v2_unorm_order(swapped->_desc.pixelFormat));
++    auto partner = (NMV2Texture *)[swapped newTextureViewWithPixelFormat:order textureType:MTLTextureType2D
++        levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)
++        swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
++                                              MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha)];
++    if (src == swapped) src = partner;
++    if (dst == swapped) dst = partner;
++    id<MTLRenderPipelineState> pipe = partner && src && dst ? nm_v2_swap_copy_pipeline(_device, dst.pixelFormat) : nil;
++    id<MTLRenderCommandEncoder> enc = nil;
++    if (pipe) {
++        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++        pass.colorAttachments[0].texture = dst;
++        pass.colorAttachments[0].loadAction =
++            width >= dst.width && height >= dst.height ? MTLLoadActionDontCare : MTLLoadActionLoad;
++        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
++        enc = [self renderCommandEncoderWithDescriptor:pass];
++    }
++    if (!enc) {
++        NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot copy a view with R and B exchanged"); }
++        return NO;
++    }
++    [enc setRenderPipelineState:pipe];
++    [enc setFragmentTexture:src atIndex:0];
++    [enc setScissorRect:MTLScissorRect{0, 0, std::min<NSUInteger>(width, dst.width),
++                                       std::min<NSUInteger>(height, dst.height)}];
++    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [enc endEncoding];
++    return YES;
++}
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
+     enc->_cmdBuf = self;
+@@ -25452,11 +25533,16 @@ - (void)waitUntilCompleted {
+                 return nil;
+             }
+             if (att.loadAction == MTLLoadActionLoad) {
+-                id<MTLBlitCommandEncoder> blit = [self blitCommandEncoder];
+-                [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+-                           sourceSize:MTLSizeMake(tex->_desc.width, tex->_desc.height, 1) toTexture:image->_parentTexture
+-                     destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+-                [blit endEncoding];
++                if (nm_v2_tex_hw_sample_count(tex) == 1u) {
++                    if (![self _copySwappedFrom:tex to:image->_parentTexture swapped:tex
++                                          width:tex->_desc.width height:tex->_desc.height]) return nil;
++                } else {
++                    id<MTLBlitCommandEncoder> blit = [self blitCommandEncoder];
++                    [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++                               sourceSize:MTLSizeMake(tex->_desc.width, tex->_desc.height, 1) toTexture:image->_parentTexture
++                         destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++                    [blit endEncoding];
++                }
+             }
+             nm_v2_cb_retain_fast(self, tex);
+             imageCopies[imageCopyCount++] = NMV2SingleSampleResolveCopy{
+@@ -26626,6 +26712,37 @@ - (void)dealloc {
+ // A dispatch covers less than two chunks, which stays below the 128 MiB buffer descriptor limit.
+ static constexpr uint64_t kNMV2BulkCopyChunkBytes = 64ULL << 20;
+ 
++static id<MTLRenderPipelineState> nm_v2_swap_copy_pipeline(id<MTLDevice> dev, MTLPixelFormat format) {
++    NMV2DeviceState *st = nm_v2_state(dev);
++    if (!st) return nil;
++    NSString *key = [NSString stringWithFormat:@"nm-swap-copy-%lu", (unsigned long)format];
++    NMV2_LOCK(st) { if (id<MTLRenderPipelineState> pipe = st->_pipelineCache[key]) return pipe; }
++    NSString *source = @R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++vertex float4 nmSwapVertex(uint i [[vertex_id]]) {
++    return float4(float((i << 1) & 2) * 2 - 1, 1 - float(i & 2) * 2, 0, 1);
++}
++fragment float4 nmSwapFragment(float4 p [[position]], texture2d<float> src [[texture(0)]]) {
++    return src.read(uint2(p.xy)).bgra;
++}
++)MSL";
++    NSError *error = nil;
++    id<MTLLibrary> library = [dev newLibraryWithSource:source options:nil error:&error];
++    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++    d.vertexFunction = [library newFunctionWithName:@"nmSwapVertex"];
++    d.fragmentFunction = [library newFunctionWithName:@"nmSwapFragment"];
++    d.colorAttachments[0].pixelFormat = format;
++    id<MTLRenderPipelineState> pipe =
++        d.vertexFunction && d.fragmentFunction ? [dev newRenderPipelineStateWithDescriptor:d error:&error] : nil;
++    if (pipe) {
++        NMV2_LOCK(st) { st->_pipelineCache[key] = pipe; }
++    } else {
++        nm_v2_diag_logf("swap copy pipeline failed: %s", error.localizedDescription.UTF8String ?: "unknown");
++    }
++    return pipe;
++}
++
+ static id<MTLComputePipelineState> nm_v2_bulk_copy_pipeline(id<MTLDevice> dev) {
+     NMV2DeviceState *st = nm_v2_state(dev);
+     if (!st) return nil;
+@@ -29732,6 +29849,7 @@ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+         _lastCsBindlessPso->_globalAddrBufMask != pso->_globalAddrBufMask ||
+         ((_lastCsBindlessPso->_reflectedSlotMask[3] ^ pso->_reflectedSlotMask[3]) & x1e_stage::computeInternalMask) ||
+         !_lastCsBindlessPso->_mipWrites.matches(pso->_mipWrites) ||
++        _lastCsBindlessPso->_packedStores != pso->_packedStores ||
+         _lastCsBindlessPso->_hasBindingReflection != pso->_hasBindingReflection ||
+         _lastCsBindlessPso->_maxBindlessSlot < pso->_maxBindlessSlot ||
+         _lastCsBindlessPso->_usedBufSlotMask != pso->_usedBufSlotMask ||
+@@ -30594,6 +30712,54 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+     }
+     NMV2ComputePipelineState *targetPipe =
+         (activePipe != nil && activePipe != origPipe) ? activePipe : origPipe;
++    // Stores to packed 16-bit textures need code and descriptors of their own. See X1EPackedStore.hpp.
++    x1e_packed::Request packed{};
++    std::optional<x1e_packed::Scope> packedScope;
++    if (!_icbGrid && origPipe->_hasBindingReflection) {
++        static_assert(kNMV2MaxTextureSlots <= x1e_packed::slots);
++        bool any = false;
++        const uint64_t masks[2] = {_csTexMaskLo & origPipe->_rwTexSlotMaskLo, _csTexMaskHi & origPipe->_rwTexSlotMaskHi};
++        for (uint32_t half = 0; half < 2u; ++half) {
++            for (uint64_t m = masks[half]; m != 0ULL; m &= m - 1ULL) {
++                const uint32_t t = half * 64u + (uint32_t)__builtin_ctzll(m);
++                __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
++                if (tex && nm_v2_is_packed16(tex->_nmPixelFormat)) {
++                    packed.format[t] = nm_v2_packed_store_format(tex->_nmPixelFormat, tex->_layout);
++                    any = true;
++                }
++            }
++        }
++        if (any) {
++            packedScope.emplace(packed);
++            NSMutableData *key = [NSMutableData dataWithBytes:packed.format length:sizeof(packed.format)];
++            [key appendBytes:&wantGaMask length:sizeof(wantGaMask)];
++            NMV2ComputePipelineState *variant = nil;
++            NMV2_LOCK(origPipe) { variant = origPipe->_packedVariants[key]; }
++            if (!variant) {
++                NSError *err = nil;
++                const uint32_t dynamicSize[3] = {0u, 0u, 0u};
++                variant = (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)origPipe->_device
++                    _newComputePipelineStateWithFunction:origPipe->_function
++                    linkedFunctions:origPipe->_linkedFunctionsDescriptor preloadedLibraries:origPipe->_preloadedLibraries
++                    label:origPipe->_label localSizeOverride:dynamicSize globalAddrBufferMask:wantGaMask
++                    uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
++                    allowIndirect:origPipe->_allowsIndirect extendableDescriptor:origPipe->_extendableDescriptor error:&err];
++                if (!variant) {
++                    NMV2_LOCK(_cmdBuf) {
++                        if (!_cmdBuf->_error)
++                            _cmdBuf->_error = err ?: nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                                                  @"cannot compile packed 16-bit texture stores");
++                    }
++                    return;
++                }
++                NMV2_LOCK(origPipe) {
++                    if (!origPipe->_packedVariants) origPipe->_packedVariants = [NSMutableDictionary new];
++                    origPipe->_packedVariants[key] = variant;
++                }
++            }
++            targetPipe = variant;
++        }
++    }
+     // Several dynamic [[threadgroup(N)]] slots sit 4 KiB apart. Lengths that do not fit that
+     // (a non-last slot above 4 KiB, or the stride pushing the total past 32 KiB) get a variant
+     // compiled with exact offsets.
+@@ -30617,7 +30783,8 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             key.dims[1] = (uint32_t)threadsPerThreadgroup.height;
+             key.dims[2] = (uint32_t)threadsPerThreadgroup.depth;
+             key.globalMask = wantGaMask;
+-            NSData *variantKey = [NSData dataWithBytes:&key length:sizeof(key)];
++            NSMutableData *variantKey = [NSMutableData dataWithBytes:&key length:sizeof(key)];
++            if (packedScope) [variantKey appendBytes:packed.format length:sizeof(packed.format)];
+             NSCache<NSData *, id> *cache = nil;
+             NMV2_LOCK(origPipe) {
+                 if (!origPipe->_tgVariants) {
+@@ -30679,6 +30846,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             _lastCsBindlessPso->_globalAddrBufMask != targetPipe->_globalAddrBufMask ||
+             ((_lastCsBindlessPso->_reflectedSlotMask[3] ^ targetPipe->_reflectedSlotMask[3]) & x1e_stage::computeInternalMask) ||
+             !_lastCsBindlessPso->_mipWrites.matches(targetPipe->_mipWrites) ||
++            _lastCsBindlessPso->_packedStores != targetPipe->_packedStores ||
+             _lastCsBindlessPso->_hasBindingReflection != targetPipe->_hasBindingReflection ||
+             _lastCsBindlessPso->_maxBindlessSlot < targetPipe->_maxBindlessSlot ||
+             _lastCsBindlessPso->_usedBufSlotMask != targetPipe->_usedBufSlotMask ||
+@@ -31147,6 +31315,8 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
+             if (!tex) return YES;
+             anyBoundTex = YES;
++            const bool packedStore = _pipeline->_packedStores &&
++                static_cast<const uint8_t *>(_pipeline->_packedStores.bytes)[t] != x1e_packed::None;
+             if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
+                 nm_v2_oslog_err("cs.packTexDesc FAIL slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
+                                 t, (unsigned)tex->_nmPixelFormat, (unsigned long)tex->_desc.pixelFormat,
+@@ -31170,6 +31340,11 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 }
+                 return NO;
+             }
++            if (packedStore) {
++                nm_a740_descriptor_store_as_r16_uint(slotPtr(NM_A740_SLOT_TEXTURE_BASE + t));
++                for (uint32_t m = 0; baseSlot && m < x1e_mip::levels; ++m)
++                    nm_a740_descriptor_store_as_r16_uint(slotPtr(baseSlot + m));
++            }
+             BOOL texWritable = !_pipeline->_hasBindingReflection
+                 ? ((tex->_desc.usage == MTLTextureUsageUnknown) ||
+                    ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0))
+@@ -34679,6 +34854,13 @@ - (void)endEncoding {
+                         }
+                         _cmdBuf->_hasGpuCommands = YES;
+                     }
++                } else if ((c.slot & (kNMV2CopyColorImage | kNMV2CopyResolveImage)) &&
++                           nm_v2_tex_hw_sample_count(c.dst) == 1u) {
++                    if (blit) {
++                        [blit endEncoding];
++                        blit = nil;
++                    }
++                    if (![_cmdBuf _copySwappedFrom:c.src to:c.dst swapped:c.dst width:c.width height:c.height]) return;
+                 } else {
+                     if (!blit) {
+                         blit = [_cmdBuf blitCommandEncoder];
+@@ -42014,7 +42196,7 @@ static void nm_v2_hash_function_identity(CC_SHA256_CTX *ctx, NMV2Function *fn) {
+             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
+     }
+     const BOOL needsCloneCompile =
+-        hasAirSource && (nm_archive::current || x1e_stage::current() || x1e_tg::current() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||
++        hasAirSource && (nm_archive::current || x1e_stage::current() || x1e_tg::current() || x1e_packed::current() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||
+                          (resolvedLinked.count > 0 && missingLinked == 0));
+     if (needsCloneCompile) {
+         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
+@@ -42071,6 +42253,8 @@ static void nm_v2_hash_function_identity(CC_SHA256_CTX *ctx, NMV2Function *fn) {
+             CC_SHA256_Update(&lctx, layout, (CC_LONG)sizeof(*layout));
+         if (auto *request = x1e_tg::current())
+             CC_SHA256_Update(&lctx, &request->layout, (CC_LONG)sizeof(request->layout));
++        if (auto *request = x1e_packed::current())
++            CC_SHA256_Update(&lctx, request->format, (CC_LONG)sizeof(request->format));
+         if (uboSpecCount > 0u && uboSpecSlots && uboSpecOffsets && uboSpecValues) {
+             const uint32_t n = (uboSpecCount <= 8u) ? uboSpecCount : 8u;
+             CC_SHA256_Update(&lctx, uboSpecSlots, (CC_LONG)(n * sizeof(uint32_t)));
+@@ -42255,6 +42439,8 @@ static void nm_v2_hash_function_identity(CC_SHA256_CTX *ctx, NMV2Function *fn) {
+     if (auto *layout = x1e_stage::current())
+         pso->_stageLayout = [NSData dataWithBytes:layout length:sizeof(*layout)];
+     pso->_exactTgLayout = x1e_tg::current() && x1e_tg::current()->applied;
++    if (auto *request = x1e_packed::current())
++        pso->_packedStores = [NSData dataWithBytes:request->format length:sizeof(request->format)];
+     pso->_isTpgSpecialized = hasLocalOverride;
+     pso->_globalAddrBufMask = globalAddrBufferMask;
+     __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;

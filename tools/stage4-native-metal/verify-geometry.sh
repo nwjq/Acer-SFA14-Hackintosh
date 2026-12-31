@@ -322,7 +322,7 @@ if [ "$1" = check ]; then
 else
     run srgb 27
 fi
-run packed 70
+run packed 111
 run video420 20 "$1" video420.bin
 run video422 144
 run bc3d 192
