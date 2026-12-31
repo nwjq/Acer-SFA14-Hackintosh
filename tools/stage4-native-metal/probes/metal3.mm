@@ -2203,23 +2203,19 @@ static void noRayTracing() {
         if (f && !p) answer(x != nil, "a ray tracing kernel failed without an error");
     }
 }
-static void noRateMaps() {
-    for (NSUInteger n : {1, 2}) answer(![D supportsRasterizationRateMapWithLayerCount:n], "supportsRasterizationRateMapWithLayerCount");
-    auto layer = [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:S(4, 4)];
-    for (unsigned i = 0; i < 4; i++) layer.horizontal[i] = @(.5), layer.vertical[i] = @(1);
-    auto d = [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:S(64, 64) layer:layer];
-    id<MTLRasterizationRateMap> m = [D newRasterizationRateMapWithDescriptor:d];
-    answer(!m, "newRasterizationRateMapWithDescriptor");
-    auto t = texture(MTLPixelFormatR32Uint, 64, 64);
-    auto rp = pass(t, 4);
-    rp.rasterizationRateMap = m;
-    auto c = [Q commandBuffer];
-    auto e = [c renderCommandEncoderWithDescriptor:rp];
-    putPlain(e, pipeline(lib(@""), @"plain", @"vshow"), box(0, 0, 10, 10, 6));
-    [e endEncoding];
-    Image i(64, 64, 4);
-    i.rect(0, 0, 10, 10, 6);
-    if (finish(c)) compare(t, i);
+// One layer is supported and checked by rate_map.mm. More have to be refused.
+static void rateMapLayers() {
+    answer([D supportsRasterizationRateMapWithLayerCount:1], "supportsRasterizationRateMapWithLayerCount:1");
+    answer(![D supportsRasterizationRateMapWithLayerCount:2], "supportsRasterizationRateMapWithLayerCount:2");
+    auto d = [MTLRasterizationRateMapDescriptor new];
+    d.screenSize = S(64, 64);
+    for (unsigned n = 0; n < 2; n++) {
+        auto layer = [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:S(4, 4)];
+        for (unsigned i = 0; i < 4; i++) layer.horizontal[i] = @(.5), layer.vertical[i] = @(1);
+        [d setLayer:layer atIndex:n];
+        id<MTLRasterizationRateMap> m = [D newRasterizationRateMapWithDescriptor:d];
+        answer(!m == (n == 1), n ? "a map with two layers" : "a map with one layer");
+    }
 }
 static void noSparseTextures() {
     if ([D respondsToSelector:@selector(supportsSparseTextures)])
@@ -2356,7 +2352,7 @@ int main(int argc, char **argv) {
             {"mesh-archive", archives},
             {"fast-loading", fastLoading},
             {"no-ray-tracing", noRayTracing, true},
-            {"no-rate-maps", noRateMaps, true},
+            {"rate-map-layers", rateMapLayers, true},
             {"no-sparse-textures", noSparseTextures, true},
             {"no-mesh-lists", noMeshLists, true},
             {"metalfx", upscaler},

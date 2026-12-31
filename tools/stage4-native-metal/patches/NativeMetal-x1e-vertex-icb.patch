@@ -1,0 +1,55 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6904,8 +6904,11 @@ private:
+             using namespace x1e_icb;
+             const bool bind = vertex || fragment || kernel;
+             const bool strided = vertex || kernel;
+-            if (entry_.stage != AirStage::Compute ||
+-                args.size() != (patches ? (control ? 12 : 11) : indexed ? 8 : draw ? 7 : reset ? 2 : pipeline ? 3 : strided ? 5 : 4) ||
++            // Vertex functions may record draws too (indirect draw validation
++            // in WebGPU does). Compute commands stay kernel-only.
++            if (entry_.stage != AirStage::Compute && (compute || entry_.stage != AirStage::Vertex))
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported indirect command stage");
++            if (args.size() != (patches ? (control ? 12 : 11) : indexed ? 8 : draw ? 7 : reset ? 2 : pipeline ? 3 : strided ? 5 : 4) ||
+                 !args[0].is_ptr || args[0].ptr.kind != PtrKind::GlobalAddr)
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid indirect command handle");
+             for (size_t i = 1; i < args.size(); ++i) {
+@@ -9126,6 +9129,37 @@ private:
+             }
+             return true;
+         }
++        // x*y+z clamped to the type, from the exact double-width result. WebKit's
++        // indirect draw validation uses madsat.
++        if (starts_with(op, "air.mad_sat.") && a0() && a1() && a2() && a0()->bit_size <= 32) {
++            nir_def *x = a0(), *y = a1(), *z = a2();
++            const uint32_t bs = x->bit_size;
++            const bool is_signed = contains(op, ".s.");
++            if (bs < 32) {
++                auto wide = [&](nir_def *v) { return is_signed ? nir_i2i32(&b_, v) : nir_u2u32(&b_, v); };
++                nir_def *r = nir_iadd(&b_, nir_imul(&b_, wide(x), wide(y)), wide(z));
++                if (is_signed) {
++                    const int top = (1 << (bs - 1)) - 1;
++                    r = nir_imin(&b_, nir_imax(&b_, r, nir_imm_int(&b_, -top - 1)), nir_imm_int(&b_, top));
++                } else {
++                    r = nir_umin(&b_, r, nir_imm_int(&b_, int((1u << bs) - 1)));
++                }
++                out.ssa = nir_u2uN(&b_, r, bs);
++                return true;
++            }
++            nir_def *lo = nir_imul(&b_, x, y), *sum = nir_iadd(&b_, lo, z);
++            nir_def *carry = nir_b2i32(&b_, nir_ult(&b_, sum, lo));
++            if (is_signed) {
++                nir_def *high = nir_iadd(&b_, nir_iadd(&b_, nir_imul_high(&b_, x, y), nir_ishr_imm(&b_, z, 31)), carry);
++                nir_def *fits = nir_ieq(&b_, high, nir_ishr_imm(&b_, sum, 31));
++                nir_def *limit = nir_ixor(&b_, nir_ishr_imm(&b_, high, 31), nir_imm_int(&b_, INT32_MAX));
++                out.ssa = nir_bcsel(&b_, fits, sum, limit);
++            } else {
++                nir_def *over = nir_ior(&b_, nir_ine_imm(&b_, nir_umul_high(&b_, x, y), 0), nir_ine_imm(&b_, carry, 0));
++                out.ssa = nir_bcsel(&b_, over, nir_imm_int(&b_, -1), sum);
++            }
++            return true;
++        }
+         if ((starts_with(op, "air.hadd.") || starts_with(op, "air.rhadd.")) && a0() && a1()) {
+             nir_def *x = a0(), *y = a1(), *d = nir_ixor(&b_, x, y);
+             nir_def *half = contains(op, ".s.") ? nir_ishr_imm(&b_, d, 1) : nir_ushr_imm(&b_, d, 1);

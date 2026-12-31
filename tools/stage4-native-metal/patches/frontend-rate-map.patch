@@ -1,0 +1,388 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -59,6 +59,7 @@
+ #include "air_to_nir/X1EStageInput.hpp"
+ #include "air_to_nir/X1EVisible.hpp"
+ #include "air_to_nir/X1EPatchTable.hpp"
++#include "air_to_nir/X1ERateMap.hpp"
+ #include "X1EMetalPackCache.hpp"
+ #include <os/log.h>
+ extern "C" uint32_t x1e_ws_trackA_flags(void);
+@@ -1328,6 +1329,13 @@ @interface IOGPUMetalDevice : NSObject
+                                code:code
+                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"NativeAdrenoMetalV2 error"}];
+ }
++// The planner and the emitter say why they refused a pass.
++static NSError *nm_v2_commit_error(NmV2Device *dev, NSInteger code, NSString *msg) {
++    char text[512];
++    if ((code == NM_V2_ERR_PLAN || code == NM_V2_ERR_EMIT) && nm_v2_fetch_dev_err(dev, text, sizeof(text))[0])
++        msg = [msg stringByAppendingFormat:@": %s", text];
++    return nm_make_error(code, msg);
++}
+ 
+ // Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
+ static BOOL nm_check_publish_marker(void) {
+@@ -10208,6 +10216,15 @@ @interface NMV2Counter : NSObject <MTLCounter>
+ @end
+ @interface NMV2CounterSet : NSObject <MTLCounterSet>
+ @end
++// One layer. Zones of 1, 1/2 or 1/4 of the screen resolution, see X1ERateMap.hpp.
++@interface NMV2RasterizationRateMap : NMV2Object <MTLRasterizationRateMap> {
++@public
++    __weak id<MTLDevice> _device;
++    NSString *_label;
++    x1e_rate::Axis _x, _y;
++}
++- (BOOL)_build:(MTLRasterizationRateMapDescriptor *)descriptor;
++@end
+ @interface NMV2CounterSampleBuffer : NMV2Object <MTLCounterSampleBuffer> {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -10577,6 +10594,11 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     BOOL _viewportScissorDirty;
+     uint32_t _renderWidth;
+     uint32_t _renderHeight;
++    // Extent of viewports and scissors. Differs from the attachments with a rasterization rate map only.
++    uint32_t _screenWidth;
++    uint32_t _screenHeight;
++    BOOL _hasRateMap;
++    BOOL _rateMapScales;
+     uint32_t _cullMode;
+     uint32_t _frontFacingCw;
+     uint32_t _fillMode;
+@@ -21451,6 +21473,51 @@ - (NSString *)name { return MTLCommonCounterSetTimestamp; }
+ }
+ @end
+ 
++@implementation NMV2RasterizationRateMap
++- (BOOL)_build:(MTLRasterizationRateMapDescriptor *)descriptor {
++    const MTLSize size = descriptor.screenSize;
++    MTLRasterizationRateLayerDescriptor *layer = descriptor.layerCount == 1 ? [descriptor layerAtIndex:0] : nil;
++    const MTLSize samples = layer ? layer.sampleCount : MTLSizeMake(0, 0, 0);
++    if (!samples.width || !samples.height || !size.width || !size.height ||
++        size.width > x1e_rate::kMaxSize || size.height > x1e_rate::kMaxSize)
++        return NO;
++    _x = x1e_rate::build(layer.horizontalSampleStorage, samples.width, (uint32_t)size.width, x1e_rate::kCellWidth);
++    _y = x1e_rate::build(layer.verticalSampleStorage, samples.height, (uint32_t)size.height, x1e_rate::kCellHeight);
++    _label = [descriptor.label copy];
++    return YES;
++}
++- (id<MTLDevice>)device { return _device; }
++- (NSString *)label { return _label; }
++- (NSUInteger)layerCount { return 1; }
++- (MTLSize)screenSize { return MTLSizeMake(_x.screen, _y.screen, 0); }
++- (MTLSize)physicalGranularity { return MTLSizeMake(x1e_rate::kCellWidth, x1e_rate::kCellHeight, 0); }
++- (MTLSize)physicalSizeForLayer:(NSUInteger)layer {
++    return layer ? MTLSizeMake(0, 0, 0) : MTLSizeMake(_x.physical, _y.physical, 0);
++}
++- (MTLCoordinate2D)mapScreenToPhysicalCoordinates:(MTLCoordinate2D)p forLayer:(NSUInteger)layer {
++    (void)layer;
++    return MTLCoordinate2DMake((float)_x.toPhysical(p.x), (float)_y.toPhysical(p.y));
++}
++- (MTLCoordinate2D)mapPhysicalToScreenCoordinates:(MTLCoordinate2D)p forLayer:(NSUInteger)layer {
++    (void)layer;
++    return MTLCoordinate2DMake((float)_x.toScreen(p.x), (float)_y.toScreen(p.y));
++}
++- (MTLSizeAndAlign)parameterBufferSizeAndAlign {
++    return MTLSizeAndAlign{x1e_rate::kParameterBytes, x1e_rate::kParameterAlign};
++}
++- (void)copyParameterDataToBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
++    char *data = (char *)buffer.contents;
++    if (!data || offset % x1e_rate::kParameterAlign || offset > buffer.length ||
++        buffer.length - offset < x1e_rate::kParameterBytes) {
++        [NSException raise:NSInvalidArgumentException
++                    format:@"copyParameterDataToBuffer: needs a CPU-visible buffer with %u bytes at a multiple of %u",
++                           x1e_rate::kParameterBytes, x1e_rate::kParameterAlign];
++        return;
++    }
++    x1e_rate::fillParameters((float *)(data + offset), _x, _y);
++}
++@end
++
+ @implementation NMV2CounterSampleBuffer
+ - (id<MTLDevice>)device { return _device; }
+ - (NSString *)label { return _label; }
+@@ -23483,7 +23550,7 @@ - (void)_x1eExecuteCommit {
+                         commitRc = (segWaitRc == NM_V2_ERR_TIMEOUT) ? NM_V2_ERR_TIMEOUT : crc;
+                         hasExistingError = YES;
+                         NMV2_LOCK(self) {
+-                            if (!_error) _error = nm_make_error(commitRc, @"split segment nm_v2_batch_commit failed");
++                            if (!_error) _error = nm_v2_commit_error(st->_dev, commitRc, @"split segment nm_v2_batch_commit failed");
+                         }
+                         break;
+                     }
+@@ -23771,6 +23838,7 @@ - (void)_x1eExecuteCommit {
+             _kernelEndTime = tSched;
+             _gpuStartTime = tSched;
+             if (commitRc != NM_V2_OK) {
++                auto nm_make_error = [st](NSInteger code, NSString *msg) { return nm_v2_commit_error(st->_dev, code, msg); };
+                 _status = MTLCommandBufferStatusError;
+                 _error = nm_make_error(commitRc, @"nm_v2_batch_commit failed");
+             } else {
+@@ -25590,6 +25658,36 @@ - (void)waitUntilCompleted {
+     rp.render_width = derivedWidth;
+     rp.render_height = derivedHeight;
+     rp.sample_count = passSampleCount ? passSampleCount : 1u;
++    NMV2RasterizationRateMap *rateMap = nil;
++    if (id<MTLRasterizationRateMap> map = desc.rasterizationRateMap) {
++        NSString *refused = nil;
++        if (![(id)map isKindOfClass:[NMV2RasterizationRateMap class]]) {
++            refused = @"the map belongs to another device";
++        } else {
++            rateMap = (NMV2RasterizationRateMap *)map;
++            bool loads = ((rp.stencil_flags >> NM_V2_STENCIL_LOAD_SHIFT) & NM_V2_STENCIL_LOAD_MASK) == NM_LOAD_ACTION_LOAD &&
++                         (rp.stencil_flags & NM_V2_STENCIL_FLAG_HAS_ACTIONS);
++            loads |= rp.has_depth_stencil && rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD;
++            for (uint32_t i = 0; i < rp.color_count; ++i)
++                loads |= rp.colors[i].token_id && rp.colors[i].load_action == NM_LOAD_ACTION_LOAD;
++            if (renderArrayLen > 1) refused = @"layered rendering";
++            else if (rp.sample_count > 1 || resolveMask || ssResolveCount) refused = @"multisampling or resolve targets";
++            else if (loads) refused = @"MTLLoadActionLoad";
++            else if (!activeColorCount && !rp.has_depth_stencil) refused = @"a pass without attachments";
++            else if (derivedWidth < rateMap->_x.physical || derivedHeight < rateMap->_y.physical)
++                refused = @"render targets smaller than the physical size of the map";
++        }
++        if (refused) {
++            NMV2_LOCK(self) {
++                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                       [@"rasterizationRateMap is not supported with " stringByAppendingString:refused]);
++            }
++            return nil;
++        }
++        // The packed image occupies the top left corner of the attachments.
++        rp.render_width = derivedWidth = rateMap->_x.physical;
++        rp.render_height = derivedHeight = rateMap->_y.physical;
++    }
+     uint32_t samplePositions = 0;
+     bool customSamples = false;
+     if (rp.sample_count > 1) {
+@@ -25790,7 +25888,7 @@ - (void)waitUntilCompleted {
+         !hasVisDesc && !rp.has_depth_stencil && resolveMask == 0u &&
+         rp.sample_count == 1u && rp.color_count == 1u &&
+         rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR && colorTextures[0] != nil &&
+-        renderArrayLen <= 1u) {
++        renderArrayLen <= 1u && !rateMap) {
+         const MTLPixelFormat c0Fmt = colorTextures[0]->_desc ? colorTextures[0]->_desc.pixelFormat : MTLPixelFormatInvalid;
+         int fmtSlot = -1;
+         if (c0Fmt == MTLPixelFormatBGRA8Unorm) fmtSlot = 0;
+@@ -25911,6 +26009,20 @@ - (void)waitUntilCompleted {
+               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+     if (rc == NM_V2_OK && renderArrayLen > 1) rc = nm_v2_batch_set_layer_pitches(_batch, layerPitches);
+     if (rc == NM_V2_OK && customSamples) rc = nm_v2_batch_set_sample_positions(_batch, samplePositions);
++    if (rc == NM_V2_OK && rateMap) {
++        NmRasterRatePayload rate{};
++        auto copy = [](NmRasterRateAxis &to, const x1e_rate::Axis &from) {
++            static_assert(x1e_rate::kMaxZones == NM_RASTER_RATE_MAX_ZONES);
++            to.screen_size = from.screen;
++            to.physical_size = from.physical;
++            to.count = from.count;
++            for (uint32_t i = 0; i < from.count; ++i)
++                to.zones[i] = {from.zones[i].screen, from.zones[i].physical, from.zones[i].shift};
++        };
++        copy(rate.x, rateMap->_x);
++        copy(rate.y, rateMap->_y);
++        rc = nm_v2_batch_set_raster_rate(_batch, &rate);
++    }
+     if (rc != NM_V2_OK) {
+         [self _endActiveEncoderKind:0u];
+         nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+@@ -25979,8 +26091,13 @@ - (void)waitUntilCompleted {
+     enc->_tileHeight = desc.tileHeight ?: 32;
+     enc->_renderWidth = derivedWidth;
+     enc->_renderHeight = derivedHeight;
+-    enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
+-    enc->_slots->scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
++    enc->_hasRateMap = rateMap != nil;
++    enc->_rateMapScales = rateMap && (rateMap->_x.screen != rateMap->_x.physical ||
++                                      rateMap->_y.screen != rateMap->_y.physical);
++    enc->_screenWidth = rateMap ? rateMap->_x.screen : derivedWidth;
++    enc->_screenHeight = rateMap ? rateMap->_y.screen : derivedHeight;
++    enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)enc->_screenWidth, (double)enc->_screenHeight, 0.0, 1.0};
++    enc->_slots->scissors[0] = MTLScissorRect{0, 0, enc->_screenWidth, enc->_screenHeight};
+     enc->_viewportCount = 1u;
+     enc->_scissorCount = 1u;
+     // pm4-a740 `emit_metal_default_dynamic_state` already emits exact (0,0,W,H,0,1) default
+@@ -31303,10 +31420,24 @@ - (void)_recordError:(int32_t)code message:(NSString *)msg {
+     }
+ }
+ 
++// Tile work splits the pass and loads the attachments again.
++- (BOOL)_allowTiles {
++    if (!_hasRateMap) return YES;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"rasterizationRateMap is not supported with tile shaders or tile memory"];
++    return NO;
++}
++// Points keep their size in physical pixels here, while Metal scales them with the rate.
++- (BOOL)_allowPrimitive:(uint32_t)type {
++    if (!_rateMapScales || type != NM_PRIM_POINT_LIST) return YES;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"rasterizationRateMap is not supported with point primitives"];
++    return NO;
++}
++
+ // Render and tile encoders see one allocation for this Metal pass, even
+ // when the planner splits it into multiple hardware passes.
+ - (BOOL)_ensureImageblock:(uint32_t)bytes {
+     if (!bytes) return YES;
++    if (![self _allowTiles]) return NO;
+     if (!_tileWidth || !_tileHeight || _tileWidth > 32 || _tileHeight > 32 ||
+         !_renderWidth || !_renderHeight || _icbSamples > 1 || bytes > _imageblockStride) {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid explicit imageblock configuration"];
+@@ -31423,15 +31554,15 @@ - (void)_flushViewportsAndScissors {
+         uint64_t sy = (uint64_t)sc.y;
+         uint64_t sw = (uint64_t)sc.width;
+         uint64_t sh = (uint64_t)sc.height;
+-        if (_renderWidth > 0u && _renderHeight > 0u) {
+-            if (sx >= (uint64_t)_renderWidth || sy >= (uint64_t)_renderHeight || sw == 0u || sh == 0u) {
++        if (_screenWidth > 0u && _screenHeight > 0u) {
++            if (sx >= (uint64_t)_screenWidth || sy >= (uint64_t)_screenHeight || sw == 0u || sh == 0u) {
+                 sx = 0u;
+                 sy = 0u;
+                 sw = 0u;
+                 sh = 0u;
+             } else {
+-                const uint64_t maxW = (uint64_t)_renderWidth - sx;
+-                const uint64_t maxH = (uint64_t)_renderHeight - sy;
++                const uint64_t maxW = (uint64_t)_screenWidth - sx;
++                const uint64_t maxH = (uint64_t)_screenHeight - sy;
+                 if (sw > maxW) sw = maxW;
+                 if (sh > maxH) sh = maxH;
+             }
+@@ -31977,7 +32108,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+     if (((x1e_ws_trackA_flags() & 0x20u) != 0u) && nm_v2_is_window_server_proc()) {
+         const MTLScissorRect curSc = (_scissorCount == 1u)
+             ? _slots->scissors[0]
+-            : MTLScissorRect{0u, 0u, (NSUInteger)_renderWidth, (NSUInteger)_renderHeight};
++            : MTLScissorRect{0u, 0u, (NSUInteger)_screenWidth, (NSUInteger)_screenHeight};
+         if (_x1ePendingFbf) {
+             BOOL overlaps = (_scissorCount != 1u);
+             if (!overlaps) {
+@@ -32103,12 +32234,12 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+             uint64_t sy = (uint64_t)sc.y;
+             uint64_t sw = (uint64_t)sc.width;
+             uint64_t sh = (uint64_t)sc.height;
+-            if (_renderWidth > 0u && _renderHeight > 0u) {
+-                if (sx >= (uint64_t)_renderWidth || sy >= (uint64_t)_renderHeight || sw == 0u || sh == 0u) {
++            if (_screenWidth > 0u && _screenHeight > 0u) {
++                if (sx >= (uint64_t)_screenWidth || sy >= (uint64_t)_screenHeight || sw == 0u || sh == 0u) {
+                     sx = 0u; sy = 0u; sw = 0u; sh = 0u;
+                 } else {
+-                    const uint64_t maxW = (uint64_t)_renderWidth - sx;
+-                    const uint64_t maxH = (uint64_t)_renderHeight - sy;
++                    const uint64_t maxW = (uint64_t)_screenWidth - sx;
++                    const uint64_t maxH = (uint64_t)_screenHeight - sy;
+                     if (sw > maxW) sw = maxW;
+                     if (sh > maxH) sh = maxH;
+                 }
+@@ -32929,6 +33060,7 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+         return;
+     }
++    if (![self _allowPrimitive:pt]) return;
+     NmV2DrawBundle drawTail{};
+     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+     drawTail.draw_prim_type = pt;
+@@ -32993,6 +33125,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+         return;
+     }
++    if (![self _allowPrimitive:pt]) return;
+     if (ib->_physRange.byteExtent != 0ULL) {
+         const uint64_t reqStart = (uint64_t)indexBufferOffset;
+         const uint64_t reqEnd = reqStart + reqBytes;
+@@ -33138,6 +33271,7 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+             [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+             return;
+         }
++        if (![self _allowPrimitive:pt]) return;
+         if (ind->_physRange.byteExtent != 0ULL) {
+             _scratchPhysAcc.clear();
+             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ind, (uint64_t)indirectBufferOffset, 16ULL, NO);
+@@ -33191,6 +33325,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+             [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+             return;
+         }
++        if (![self _allowPrimitive:pt]) return;
+         if (ib->_physRange.byteExtent != 0ULL || ind->_physRange.byteExtent != 0ULL) {
+             _scratchPhysAcc.clear();
+             if (ib->_physRange.byteExtent != 0ULL) {
+@@ -33914,8 +34049,8 @@ - (void)_resetSubEncoderState {
+     _depthStencil = nil;
+     if (_slots) {
+         memset(_slots, 0, sizeof(*_slots));
+-        _slots->viewports[0] = MTLViewport{0.0, 0.0, (double)_renderWidth, (double)_renderHeight, 0.0, 1.0};
+-        _slots->scissors[0] = MTLScissorRect{0, 0, _renderWidth, _renderHeight};
++        _slots->viewports[0] = MTLViewport{0.0, 0.0, (double)_screenWidth, (double)_screenHeight, 0.0, 1.0};
++        _slots->scissors[0] = MTLScissorRect{0, 0, _screenWidth, _screenHeight};
+     }
+     _viewportCount = 1u;
+     _scissorCount = 1u;
+@@ -34338,7 +34473,8 @@ - (BOOL)_meshDispatch:(NMV2ComputeCommandEncoder *)cs
+     int32_t rc = nm_v2_batch_finish_mesh(st->_dev, _cmdBuf->_batch, mark, planes, declared ? 1u : 0u, &split);
+     if (rc != NM_V2_OK) {
+         [self _recordError:rc message:rc == NM_V2_ERR_UNSUPPORTED
+-            ? @"a mesh stage reads what an earlier draw wrote, but the depth or stencil attachment cannot be stored"
++            ? _hasRateMap ? @"rasterizationRateMap is not supported when a mesh stage reads what an earlier draw wrote"
++            : @"a mesh stage reads what an earlier draw wrote, but the depth or stencil attachment cannot be stored"
+             : @"failed to schedule mesh prepass"];
+         return NO;
+     }
+@@ -34765,6 +34901,7 @@ - (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])s
+ - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+     if (_ended || ![self _flushPendingIndexedDraws]) return;
+     if (!length && !_tileMemory) return;
++    if (![self _allowTiles]) return;
+     if (!_tileMemory || index >= 31 || offset > _tileMemory->_params.stride ||
+         length > _tileMemory->_params.stride - offset || !_tileWidth || !_tileHeight ||
+         !_renderWidth || !_renderHeight || _icbSamples > 1) {
+@@ -34810,8 +34947,8 @@ - (void)_dispatchTileFragment:(NMV2RenderPipelineState *)draw {
+     tile->_explicitStorage = _explicitStorage;
+     tile->_imageblockStride = _imageblockStride;
+     tile->_cmdBuf = _cmdBuf;
+-    tile->_renderWidth = _renderWidth;
+-    tile->_renderHeight = _renderHeight;
++    tile->_renderWidth = tile->_screenWidth = _renderWidth;
++    tile->_renderHeight = tile->_screenHeight = _renderHeight;
+     tile->_tileWidth = _tileWidth;
+     tile->_tileHeight = _tileHeight;
+     tile->_icbSamples = _icbSamples;
+@@ -34848,7 +34985,7 @@ - (void)_dispatchTileFragment:(NMV2RenderPipelineState *)draw {
+     _fsDirtyBufMask |= _fsBufMask;
+ }
+ - (void)dispatchThreadsPerTile:(MTLSize)threads {
+-    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
++    if (_ended || !_cmdBuf || !_cmdBuf->_batch || ![self _allowTiles]) return;
+     NMV2RenderPipelineState *pso = _tileState;
+     if (!pso || !_renderWidth || !_renderHeight || _icbSamples > 1 ||
+         !_tileWidth || !_tileHeight || _tileWidth > 32 || _tileHeight > 32) {
+@@ -35978,9 +36115,28 @@ - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
+     }
+     return nil;
+ }
++- (NSUInteger)maxRasterizationRateLayerCount { return 1; }
+ - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount {
+-    (void)layerCount;
+-    return NO;
++    return layerCount == 1;
++}
++- (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)descriptor {
++    NMV2RasterizationRateMap *map = [NMV2RasterizationRateMap new];
++    map->_device = (id<MTLDevice>)self;
++    if (![map _build:descriptor]) {
++        os_log_error(OS_LOG_DEFAULT, "[NativeAdrenoMetalV2] rasterization rate map refused: %lu layers, screen %lux%lu",
++                     (unsigned long)descriptor.layerCount, (unsigned long)descriptor.screenSize.width,
++                     (unsigned long)descriptor.screenSize.height);
++        return nil;
++    }
++    return map;
++}
++- (id<MTLRasterizationRateMap>)newRasterizationRateMapWithScreenSize:(MTLSize)size
++                                                          layerCount:(NSUInteger)count
++                                                              layers:(MTLRasterizationRateLayerDescriptor *const *)layers {
++    return [self newRasterizationRateMapWithDescriptor:
++                     [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:size
++                                                                                          layerCount:count
++                                                                                              layers:layers]];
+ }
+ - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
+     if (!positions || count == 0) return;

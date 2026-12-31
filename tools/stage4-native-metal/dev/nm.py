@@ -17,7 +17,8 @@ its own candidate driver and its own directory on the test machine.
   nm.py suite [LANE] [verify option]  verify-geometry.sh with the candidate
   nm.py publish NAME [RANGE]          write a commit or range A..B of dev/main (default HEAD) as
                                       patches/*-NAME.patch, register it and copy its probes
-  nm.py install [LANE]                replace the installed driver, with a smoke test and automatic rollback
+  nm.py install [LANE]                replace the installed driver, with a smoke test and automatic rollback.
+                                      Only one that has passed "suite --all", unless --untested is given
   nm.py rollback                      put the previously installed driver back
   nm.py replay                        rebuild dev/main from the patches elsewhere and compare
 
@@ -41,6 +42,7 @@ ROOT = TOOLS.parent.parent
 WORK = ROOT / 'build/stage4-native-metal'
 DEV = WORK / 'dev'
 MAIN = DEV / 'main'
+PASSED = DEV / 'passed'  # drivers that went through the whole suite, by digest
 METAL = Path(os.environ.get('X1E_METAL', ROOT.parent / 'metal'))
 SSH = shlex.split(os.environ.get('X1E_SSH', str(ROOT.parent / 'rounds/r01/mac')))
 REV = 'f884d7ea60213e366d6b3da4d3427ac151b41ad2'
@@ -445,6 +447,9 @@ def suite(lane, args):
     environment = dict(os.environ, NM_PROBES=str(lane / 'probes'), X1E_GPU_LOCK=REMOTE + '/gpu.lock')
     done = subprocess.run(['/bin/bash', str(TOOLS / 'verify-geometry.sh'), '--candidate', str(lane / 'out/cand'), str(loader())] + args + SSH,
                           env=environment)
+    if done.returncode == 0 and args == ['--all']:
+        PASSED.mkdir(exist_ok=True)
+        (PASSED / digest(lane / 'out/cand')).touch()
     sys.exit(done.returncode)
 
 
@@ -495,11 +500,13 @@ def rollback():
         fail('rollback failed')
 
 
-def install(lane):
+def install(lane, untested=False):
     cand = lane / 'out/cand'
     if not cand.exists():
         fail('build the lane first')
     value = digest(cand)
+    if not untested and not (PASSED / value).exists():
+        fail('this driver has not passed "suite --all". Use --untested to install it anyway')
     script = WORK / 'dev/install-metal'
     write_changed(script, INSTALL, 0o755)
     upload('install', {'cand': cand, 'install-metal': script})
@@ -576,8 +583,10 @@ def main():
         add_lane(*args)
     elif command == 'publish' and len(args) in (1, 2):
         publish(*args)
-    elif command == 'install' and len(args) < 2:
-        install(lane_dir(args[0]) if args else MAIN)
+    elif command == 'install':
+        untested = '--untested' in args
+        args = [a for a in args if a != '--untested']
+        install(lane_dir(args[0]) if args else MAIN, untested)
     elif command == 'rollback' and not args:
         rollback()
     elif command == 'replay' and not args:

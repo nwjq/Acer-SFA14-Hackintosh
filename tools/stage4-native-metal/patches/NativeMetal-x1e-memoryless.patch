@@ -1,0 +1,127 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1031,6 +1031,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         }
+         return mask;
+     };
++    // Read a BEGIN_PASS payload and drop trailing transient color attachments that no pipeline of the pass reads
++    // back (from upstream sqlsec #135, NativeMetal-x1e-fix-memoryless.patch). CoreAnimation adds a memoryless
++    // RGBA16F color(1) to every pass once supportsMemorylessRenderTargets is YES, but only passes with backdrop-aware
++    // vibrancy read it. Such an attachment has nothing to load or keep, so without a framebuffer fetch its writes are
++    // not observable; bound, it shrinks the GMEM tiles or costs a full-size sysmem target. A pass that was split
++    // around a tile kernel stores and reloads every attachment, so it keeps them all. Every reader of the attachments
++    // must use this helper, or pass fusion sees a different set.
++    auto read_render_pass = [&](uint32_t b_ci) -> NmRenderPassBeginPayload {
++        const auto &bc = commands[b_ci];
++        NmRenderPassBeginPayload rp{};
++        std::memcpy(&rp, batch_bytes + hdr.payload_offset + bc.payload_offset, sizeof(rp));
++        if (rp.color_count < 2u || rp.color_count > 8u || rp.sample_count > 1u) return rp;
++        auto transient = [&](uint32_t i) -> bool {
++            const auto &a = rp.colors[i];
++            return a.pixel_format == NM_FMT_NONE ||
++                   (a.load_action == NM_LOAD_ACTION_DONT_CARE && a.store_action == NM_STORE_ACTION_DONT_CARE &&
++                    (a.flags & NM_ATT_FLAG_HAS_RESOLVE_TARGET) == 0u);
++        };
++        if (!transient(rp.color_count - 1u)) return rp;
++        uint32_t read_mask = 0u;
++        for (uint32_t j = b_ci + 1u; j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
++            read_mask |= bind_fb_fetch_mask(commands[j]);
++        }
++        while (rp.color_count > 1u && transient(rp.color_count - 1u) &&
++               (read_mask & (1u << (rp.color_count - 1u))) == 0u) {
++            rp.color_count -= 1u;
++            rp.colors[rp.color_count] = NmRenderPassAttachmentDesc{};
++        }
++        return rp;
++    };
+     uint32_t active_sysmem_resolve_mask = 0u;
+     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
+     NmRenderPassAttachmentDesc active_sysmem_dst[8]{};
+@@ -2425,8 +2455,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (cmd.payload_bytes < sizeof(NmRenderPassBeginPayload)) {
+                         return NM_EMIT_ERR_INVALID_ARGUMENT;
+                     }
+-                    NmRenderPassBeginPayload rp{};
+-                    std::memcpy(&rp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(rp));
++                    NmRenderPassBeginPayload rp = read_render_pass(ci);
+                     g_pm4_last_rp = rp;
+                     g_pm4_has_rp = true;
+                     g_pm4_last_tag = "begin_pass";
+@@ -3584,10 +3613,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     const uint32_t next_pid = static_cast<uint32_t>(next_cmd.inline_args[0]);
+                                     const bool next_unspl = (next_cmd.inline_args[1] != 0) ||
+                                         ((next_cmd.flags & NM_CMD_FLAG_IN_UNSPLITTABLE_PASS) != 0);
+-                                    NmRenderPassBeginPayload rp2{};
+-                                    std::memcpy(&rp2,
+-                                                batch_bytes + hdr.payload_offset + next_cmd.payload_offset,
+-                                                sizeof(rp2));
++                                    NmRenderPassBeginPayload rp2 = read_render_pass(next_ci);
+                                     if (rp2.render_mode != NM_RENDER_MODE_GMEM || rp2.color_count > 8u) {
+                                         break;
+                                     }
+@@ -5108,8 +5134,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             if (nb.inline_args[3] == 0ULL &&
+                                 nb.payload_bytes >= sizeof(NmRenderPassBeginPayload) &&
+                                 hdr.payload_offset + nb.payload_offset + sizeof(NmRenderPassBeginPayload) <= batch_len) {
+-                                NmRenderPassBeginPayload nrp{};
+-                                std::memcpy(&nrp, batch_bytes + hdr.payload_offset + nb.payload_offset, sizeof(nrp));
++                                const NmRenderPassBeginPayload nrp = read_render_pass(nci);
+                                 const auto &ca = cur_sysmem_active_rp.colors[0];
+                                 const auto &na = nrp.colors[0];
+                                 if (!nrp.has_depth_stencil && nrp.color_count == 1u && nrp.sample_count <= 1u &&
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2000,6 +2000,13 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         mrts[0].color_write_mask = static_cast<uint8_t>(pl.color_write_mask & 0xFu);
+     }
+ 
++    // A trailing color output with a zero write mask cannot change its attachment, but exporting it still costs RB
++    // throughput. CoreAnimation binds two-output shaders with mask 0 on color(1) for most layers. Dual-source blending
++    // looks at mrts[1].ps_output_regid, not at the MRT count. (Upstream sqlsec #135.)
++    while (eff_mrt_count > 1u && (mrts[eff_mrt_count - 1u].color_write_mask & 0xFu) == 0u) {
++        eff_mrt_count -= 1u;
++    }
++
+     enum a6xx_format mrt_hw_fmt[8]{};
+     bool mrt_srgb[8]{};
+     bool mrt_active[8]{};
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -710,6 +710,9 @@ impl ResourceRegistry {
+ 
+         let mut vis = heap.descriptor.visibility;
+         vis.capability_flags |= visibility_flags::ALIASED_IN_HEAP;
++        if layout == ImageLayout::Ubwc4 {
++            vis.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
++        }
+ 
+         let desc = NmResourceDescriptor {
+             token: sub_token,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2232,12 +2232,18 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+             ImageLayout::Linear
+         } else if layout == ImageLayout::Tiled6_3 as u16 {
+             ImageLayout::Tiled6_3
++        } else if layout == ImageLayout::Ubwc4 as u16
++            && metal_plan::compute_ubwc4_layout(width, height, pixel_format, 1, 1, 1)
++                .is_some_and(|u| u.pixel_pitch == stride_bytes && size_bytes >= u.total_bo_bytes)
++        {
++            // Nothing resets the flag plane here, so aliased contents would be decoded with the flags of
++            // another texture. Only for memory whose contents are undefined when a pass starts (the shared
++            // block of the memoryless targets); MTLHeap textures of an app use Linear or TILE6_3.
++            ImageLayout::Ubwc4
+         } else {
+-            // Contract 7: UBWC_4 sub-range aliasing inside a heap is unsafe without explicit
+-            // flag-plane resets; require Linear or TILE6_3 inside MTLHeap.
+             return NM_V2_ERR_UNSUPPORTED;
+         };
+-        let eff_align = if img_layout == ImageLayout::Tiled6_3 {
++        let eff_align = if img_layout != ImageLayout::Linear {
+             align_bytes.max(4096)
+         } else {
+             align_bytes.max(64)

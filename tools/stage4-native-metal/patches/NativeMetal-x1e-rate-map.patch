@@ -1,0 +1,1088 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1ERateMap.hpp b/cpp/air-to-nir/include/air_to_nir/X1ERateMap.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/X1ERateMap.hpp
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: MIT
++// Rasterization rate maps (MTLRasterizationRateMap) for A7xx bin scaling.
++//
++// A bin can be rendered at 1, 1/2 or 1/4 of the screen resolution per axis (Mesa turnip's
++// fragment density map, a7xx_bin_scale). Bins start on multiples of 96x32 pixels in GMEM, so the
++// rate changes only at multiples of 96x32 physical pixels. The zones of an axis are packed:
++// physical = zone.physical + (screen - zone.screen) >> zone.shift.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++
++namespace x1e_rate {
++
++constexpr uint32_t kCellWidth = 96;
++constexpr uint32_t kCellHeight = 32;
++constexpr uint32_t kMaxSize = 16384;
++constexpr uint32_t kMaxZones = 16;
++
++struct Zone {
++    uint32_t screen = 0;   // first screen pixel
++    uint32_t physical = 0; // first physical pixel
++    uint32_t shift = 0;    // log2 of the screen pixels per physical pixel
++};
++
++struct Axis {
++    uint32_t screen = 0;
++    uint32_t physical = 0;
++    uint32_t count = 0;
++    Zone zones[kMaxZones];
++
++    const Zone &atScreen(double x) const {
++        uint32_t i = count - 1;
++        while (i > 0 && x < zones[i].screen) --i;
++        return zones[i];
++    }
++    const Zone &atPhysical(double x) const {
++        uint32_t i = count - 1;
++        while (i > 0 && x < zones[i].physical) --i;
++        return zones[i];
++    }
++    double toPhysical(double x) const {
++        const Zone &z = atScreen(x);
++        return z.physical + (x - z.screen) / double(1u << z.shift);
++    }
++    double toScreen(double x) const {
++        const Zone &z = atPhysical(x);
++        return z.screen + (x - z.physical) * double(1u << z.shift);
++    }
++};
++
++// Highest quality that the piecewise linear function through `samples` requests in [a, b].
++inline double peak(const float *samples, size_t n, uint32_t screen, uint32_t a, uint32_t b) {
++    auto sample = [&](size_t i) {
++        const double q = samples[i];
++        return q >= 0.0 ? std::min(q, 1.0) : (q < 0.0 ? 0.0 : 1.0); // NaN asks for full quality
++    };
++    if (n == 1) return sample(0);
++    const double step = double(screen) / double(n - 1);
++    auto at = [&](double x) {
++        const size_t i = std::min(size_t(x / step), n - 2);
++        return sample(i) + (sample(i + 1) - sample(i)) * (x / step - double(i));
++    };
++    double top = std::max(at(a), at(b));
++    for (size_t i = size_t(std::ceil(a / step)); i < n && double(i) * step <= b; ++i) top = std::max(top, sample(i));
++    return top;
++}
++
++// Quality is only rounded up. The last zone divides evenly, so toPhysical(screen) == physical.
++inline Axis build(const float *samples, size_t n, uint32_t screen, uint32_t cell) {
++    for (uint32_t width = cell;; width += cell) {
++        Axis axis;
++        axis.screen = screen;
++        bool fits = true;
++        uint32_t x = 0, p = 0;
++        while (x < screen) {
++            uint32_t shift = 2, end = 0;
++            for (;; --shift) {
++                end = std::min(screen, x + (width << shift));
++                if (!shift) break;
++                if (((end - x) & ((1u << shift) - 1)) == 0 &&
++                    peak(samples, n, screen, x, end) <= 1.0 / double(1u << shift) + 1e-6)
++                    break;
++            }
++            if (!axis.count || axis.zones[axis.count - 1].shift != shift) {
++                if (axis.count == kMaxZones) {
++                    fits = false;
++                    break;
++                }
++                axis.zones[axis.count++] = Zone{x, p, shift};
++            }
++            p += (end - x) >> shift;
++            x = end;
++        }
++        axis.physical = p;
++        if (fits) return axis;
++    }
++}
++
++// Shader parameters: one {offset, slope} pair per cell, result = offset + slope * coordinate.
++// Layout: screen to physical x, y, then physical to screen x, y.
++constexpr uint32_t kCellsX = kMaxSize / kCellWidth + 2;
++constexpr uint32_t kCellsY = kMaxSize / kCellHeight + 1;
++constexpr uint32_t kTableBytes = (kCellsX + kCellsY) * 8;
++constexpr uint32_t kParameterBytes = 2 * kTableBytes;
++constexpr uint32_t kParameterAlign = 16;
++
++inline void fillAxis(float *out, uint32_t cells, uint32_t cell, const Axis &axis, bool toScreen) {
++    for (uint32_t i = 0; i < cells; ++i) {
++        const Zone &z = toScreen ? axis.atPhysical(double(i) * cell) : axis.atScreen(double(i) * cell);
++        const double slope = toScreen ? double(1u << z.shift) : 1.0 / double(1u << z.shift);
++        const double from = toScreen ? z.physical : z.screen, to = toScreen ? z.screen : z.physical;
++        out[2 * i] = float(to - from * slope);
++        out[2 * i + 1] = float(slope);
++    }
++}
++
++inline void fillParameters(float *out, const Axis &x, const Axis &y) {
++    for (const bool toScreen : {false, true}) {
++        fillAxis(out, kCellsX, kCellWidth, x, toScreen);
++        fillAxis(out + 2 * kCellsX, kCellsY, kCellHeight, y, toScreen);
++        out += kTableBytes / 4;
++    }
++}
++
++} // namespace x1e_rate
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5,6 +5,7 @@
+ #include "air_to_nir/X1EStageInput.hpp"
+ #include "air_to_nir/X1EPatchABI.hpp"
+ #include "air_to_nir/X1EIndirectABI.hpp"
++#include "air_to_nir/X1ERateMap.hpp"
+ #ifdef NM_AIR_HAS_MESA
+ #include "nir_format_convert.h"
+ #endif
+@@ -6816,6 +6817,37 @@ private:
+         return true;
+     }
+ 
++    // rasterization_rate_map_decoder: x1e_rate::fillParameters wrote {offset, slope} for each cell.
++    bool lower_rate_map(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out) {
++        if (args.size() < 2 || !args[0].ssa || args[0].ssa->num_components != 2 || args[0].ssa->bit_size != 32 ||
++            !args[1].is_ptr)
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid rasterization rate map access: " + name);
++        const bool integer = contains(name, ".v2i32.");
++        const bool to_screen = starts_with(name, "air.map_physical_to_screen_coordinates.");
++        // An integer names a pixel, and the result is the pixel that contains its center.
++        nir_def *in = integer ? nir_fadd_imm(&b_, nir_u2f32(&b_, args[0].ssa), 0.5) : args[0].ssa;
++        nir_def *mapped[2];
++        for (unsigned axis = 0; axis < 2; ++axis) {
++            const uint32_t cells = axis ? x1e_rate::kCellsY : x1e_rate::kCellsX;
++            const uint32_t cell = axis ? x1e_rate::kCellHeight : x1e_rate::kCellWidth;
++            const uint32_t base = (to_screen ? x1e_rate::kTableBytes : 0u) + (axis ? x1e_rate::kCellsX * 8u : 0u);
++            nir_def *x = nir_channel(&b_, in, axis);
++            nir_def *at = nir_fmin(&b_, nir_fmax(&b_, nir_fmul_imm(&b_, x, 1.0 / cell), nir_imm_float(&b_, 0.0f)),
++                                   nir_imm_float(&b_, float(cells - 1u)));
++            AirVal line;
++            if (!lower_load(offset_ptr_bytes(args[1].ptr,
++                                             nir_iadd_imm(&b_, nir_ishl_imm(&b_, nir_f2u32(&b_, at), 3), base)),
++                            inst.type_id, 8, line))
++                return false;
++            mapped[axis] = nir_fadd(&b_, nir_channel(&b_, line.ssa, 0),
++                                    nir_fmul(&b_, nir_channel(&b_, line.ssa, 1), x));
++        }
++        out.type_id = inst.type_id;
++        out.ssa = nir_vec2(&b_, mapped[0], mapped[1]);
++        if (integer) out.ssa = nir_f2u32(&b_, out.ssa);
++        return true;
++    }
++
+     bool lower_intrinsic_call(const std::string &name,
+                               const AirInst &inst,
+                               const std::vector<AirVal> &args,
+@@ -7198,6 +7230,10 @@ private:
+             return true;
+         }
+ 
++        if (starts_with(name, "air.map_screen_to_physical_coordinates.") ||
++            starts_with(name, "air.map_physical_to_screen_coordinates."))
++            return lower_rate_map(name, inst, args, out);
++
+         if (starts_with(name, "air.get_sample_position.")) {
+             if (entry_.stage != AirStage::Fragment || args.empty() || !args[0].ssa)
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "sample position outside fragment shader");
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -14,6 +14,7 @@
+ #include "pm4_a740/gmem_a740.h"
+ #include "pm4_a740/mesa_a740_regs.hpp"
+ #include "pm4_a740/pm4_a740_cabi.h"
++#include "pm4_a740/raster_rate_a740.hpp"
+ 
+ extern "C" uint32_t x1e_ws_trackA_flags(void);
+ 
+@@ -471,7 +472,10 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   bool emit_fb_fetch_load = true,
+                                   const NmA740GmemClipRect *clip = nullptr,
+                                   bool disable_sample_counter = false,
+-                                  const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
++                                  const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
++                                  const RasterRateTile *rate = nullptr); // replaces tx and ty
++// Hardware offset between window and physical coordinates of a rate map bin, or none.
++NmEmitStatus emit_raster_rate_offset(IbWriter &writer, const RasterRateTile *rate);
+ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
+                                 const NmRenderPassBeginPayload &rp,
+                                 const NmA740GmemTilePlan &plan,
+diff --git a/cpp/pm4-a740/include/pm4_a740/raster_rate_a740.hpp b/cpp/pm4-a740/include/pm4_a740/raster_rate_a740.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/include/pm4_a740/raster_rate_a740.hpp
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: MIT
++// Variable rasterization rate in GMEM: which bins cover a rate map, and how viewports and scissors
++// map to them.
++//
++// The hardware adds GRAS_BIN_FOVEAT_OFFSET to the coordinates after the scissor tests; the scale has
++// to be applied to viewports and scissors in software. Mesa turnip does the same for fragment density
++// maps (tu_cmd_buffer.cc tu6_emit_tile_select, tu_pipeline.cc fdm_apply_viewports and
++// fdm_apply_scissors, MIT). Unlike turnip, whose bins are cells of the screen, bins here are cells of
++// the packed physical image. The shader coordinates, GMEM addresses and stores then use physical
++// coordinates without further translation.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <vector>
++
++#include "native_metal/command_batch.h"
++#include "pm4_a740/gmem_a740.h"
++
++namespace nm::pm4 {
++
++constexpr uint32_t kRasterRateMaxTiles = 1024u;
++constexpr int32_t kRasterRateMaxOffset = 1023 * 4; // 10-bit field in units of 4 pixels
++constexpr uint32_t kRasterRateOffsetViewports = 6u;
++
++// Window coordinates of one recording of the pass: screen * 2^-shift + offset.
++struct RasterRateView {
++    uint32_t shift_x = 0u, shift_y = 0u;
++    int32_t offset_x = 0, offset_y = 0;
++};
++
++// One bin: physical pixels [x0, x1) x [y0, y1), drawn with a view plus the hardware offset.
++struct RasterRateTile {
++    uint32_t x0 = 0u, y0 = 0u, x1 = 0u, y1 = 0u;
++    uint32_t offset_x = 0u, offset_y = 0u;
++    uint32_t view = 0u;
++};
++
++struct RasterRatePlan {
++    std::vector<RasterRateView> views;
++    std::vector<RasterRateTile> tiles;
++};
++
++struct RasterRateAxisPlan {
++    struct Group {
++        uint32_t shift;
++        int32_t offset;
++    };
++    struct Span {
++        uint32_t begin, end, offset, group;
++    };
++    std::vector<Group> groups;
++    std::vector<Span> zones;
++};
++
++inline bool plan_raster_rate_axis(const NmRasterRateAxis &axis, uint32_t align, bool hw_offset,
++                                  RasterRateAxisPlan &out) {
++    if (axis.count == 0u || axis.count > NM_RASTER_RATE_MAX_ZONES || axis.physical_size == 0u ||
++        axis.screen_size > 16384u || axis.zones[0].screen != 0u || axis.zones[0].physical != 0u) {
++        return false;
++    }
++    auto shift_between = [&](uint32_t i) { // physical minus scaled screen position
++        const auto &z = axis.zones[i];
++        return static_cast<int32_t>(z.physical) - static_cast<int32_t>(z.screen >> z.shift);
++    };
++    out.zones.resize(axis.count);
++    for (uint32_t i = 0; i < axis.count; ++i) {
++        const auto &z = axis.zones[i];
++        const uint32_t end = i + 1u < axis.count ? axis.zones[i + 1u].physical : axis.physical_size;
++        const uint32_t screen_end = i + 1u < axis.count ? axis.zones[i + 1u].screen : axis.screen_size;
++        if (z.shift > 2u || end <= z.physical || (z.physical % align) != 0u ||
++            (z.screen & ((4u << z.shift) - 1u)) != 0u || screen_end - z.screen != (end - z.physical) << z.shift) {
++            return false;
++        }
++        out.zones[i] = {z.physical, end, 0u, 0u};
++    }
++    // Zones of one scale share a recording while the unsigned hardware offset can tell them apart and
++    // their window coordinates stay positive.
++    std::vector<uint32_t> order(axis.count);
++    for (uint32_t i = 0; i < axis.count; ++i) order[i] = i;
++    std::stable_sort(order.begin(), order.end(),
++                     [&](uint32_t a, uint32_t b) { return shift_between(a) < shift_between(b); });
++    for (const uint32_t i : order) {
++        const auto &z = axis.zones[i];
++        const int32_t want = shift_between(i);
++        uint32_t g = 0u;
++        for (; g < out.groups.size(); ++g) {
++            const int32_t extra = want - out.groups[g].offset;
++            if (out.groups[g].shift == z.shift && (extra & 3) == 0 &&
++                extra <= (hw_offset ? kRasterRateMaxOffset : 0) &&
++                static_cast<int32_t>(z.screen >> z.shift) + out.groups[g].offset >= 0) {
++                break;
++            }
++        }
++        if (g == out.groups.size()) out.groups.push_back({z.shift, want});
++        out.zones[i].group = g;
++        out.zones[i].offset = static_cast<uint32_t>(want - out.groups[g].offset);
++    }
++    return true;
++}
++
++// Replaces the bin size of `plan` by the one that needs the fewest bins in the same GMEM layout.
++// `byte_plane`: an attachment has one byte per pixel, which needs bin widths of 192.
++inline NmEmitStatus plan_raster_rate(const NmRasterRatePayload &rate, bool byte_plane, bool hw_offset,
++                                     NmA740GmemTilePlan &plan, RasterRatePlan &out) {
++    RasterRateAxisPlan x, y;
++    if (!plan_raster_rate_axis(rate.x, NM_A740_TILE_ALIGN_W, hw_offset, x) ||
++        !plan_raster_rate_axis(rate.y, NM_A740_TILE_ALIGN_H, hw_offset, y)) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    auto bins = [](const std::vector<RasterRateAxisPlan::Span> &zones, uint32_t size) {
++        uint32_t n = 0u;
++        for (const auto &z : zones) n += (z.end - z.begin + size - 1u) / size;
++        return n;
++    };
++    const uint32_t area = plan.bin_w * plan.bin_h;
++    const uint32_t step = byte_plane ? 2u * NM_A740_TILE_ALIGN_W : NM_A740_TILE_ALIGN_W;
++    uint32_t best = UINT32_MAX, bin_w = 0u, bin_h = 0u;
++    for (uint32_t w = step; w <= NM_A740_TILE_MAX_W; w += step) {
++        const uint32_t h = std::min(area / w, NM_A740_TILE_MAX_H) / NM_A740_TILE_ALIGN_H * NM_A740_TILE_ALIGN_H;
++        if (h == 0u) break;
++        const uint32_t n = bins(x.zones, w) * bins(y.zones, h);
++        if (n < best) {
++            best = n;
++            bin_w = w;
++            bin_h = h;
++        }
++    }
++    if (best > kRasterRateMaxTiles) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    plan.bin_w = bin_w;
++    plan.bin_h = bin_h;
++    plan.tile_count_x = bins(x.zones, bin_w);
++    plan.tile_count_y = bins(y.zones, bin_h);
++    plan.total_tiles = best;
++    for (const auto &gy : y.groups) {
++        for (const auto &gx : x.groups) out.views.push_back({gx.shift, gy.shift, gx.offset, gy.offset});
++    }
++    for (const auto &zy : y.zones) {
++        for (uint32_t y0 = zy.begin; y0 < zy.end; y0 += bin_h) {
++            for (const auto &zx : x.zones) {
++                for (uint32_t x0 = zx.begin; x0 < zx.end; x0 += bin_w) {
++                    out.tiles.push_back({x0, y0, std::min(x0 + bin_w, zx.end), std::min(y0 + bin_h, zy.end),
++                                         zx.offset, zy.offset,
++                                         zy.group * static_cast<uint32_t>(x.groups.size()) + zx.group});
++                }
++            }
++        }
++    }
++    return NM_EMIT_OK;
++}
++
++// Scales a viewport and its scissor. A pixel is kept when its center lies in both, as Apple GPUs do.
++inline void apply_raster_rate(NmViewportScissorPayload &pl, const RasterRateView &view) {
++    auto axis = [](float &origin, float &size, uint32_t &begin, uint32_t &count, uint32_t shift, int32_t offset) {
++        if (!std::isfinite(origin) || !std::isfinite(size)) return; // refused by the emitter
++        const double scale = 1.0 / static_cast<double>(1u << shift);
++        const double a = std::max<double>(begin, std::min<double>(origin, static_cast<double>(origin) + size));
++        const double b = std::min<double>(static_cast<double>(begin) + count,
++                                          std::max<double>(origin, static_cast<double>(origin) + size));
++        auto edge = [&](double v) {
++            return static_cast<uint32_t>(std::clamp(std::ceil(v * scale - 0.5) + offset, 0.0, 16384.0));
++        };
++        const uint32_t lo = edge(a), hi = edge(b);
++        begin = std::min(lo, 16383u);
++        count = (b > a && hi > lo) ? hi - lo : 0u;
++        origin = static_cast<float>(static_cast<double>(origin) * scale + offset);
++        size = static_cast<float>(static_cast<double>(size) * scale);
++    };
++    axis(pl.origin_x, pl.width, pl.scissor_x, pl.scissor_w, view.shift_x, view.offset_x);
++    axis(pl.origin_y, pl.height, pl.scissor_y, pl.scissor_h, view.shift_y, view.offset_y);
++    pl.guardband_horz = 0u; // derived again from the scaled viewport
++    pl.guardband_vert = 0u;
++}
++
++} // namespace nm::pm4
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -928,6 +928,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint32_t fb_tex_desc_off = 0u;
+         uint32_t fb_tex_count = 0u;
+         std::vector<uint32_t> *fb_load_offsets = nullptr;
++        const RasterRateView *rate = nullptr; // rate map pass: scale of the viewports
+         bool gfx_bindless_dirty = false;
+         bool last_pr_valid = false;
+         bool last_pr_en = false;
+@@ -1496,6 +1497,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 NmViewportScissorPayload vps[16]{};
+                 std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
++                for (uint32_t i = 0; pstate.rate && i < count; ++i) apply_raster_rate(vps[i], *pstate.rate);
+                 if (!record_only) {
+                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -2042,6 +2044,278 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+     bool np_cs_work = false;
+     bool np_blit_write = false;
++    // A pass with a rasterization rate map. Its bins cover parts of the screen at different scales, so
++    // the pass is recorded once per scale and every bin replays its recording. There is no SYSMEM
++    // fallback, no pass fusion and no scissor clip here.
++    auto emit_raster_rate_pass = [&](uint32_t begin, uint32_t end, uint32_t pass_id, bool unsplittable,
++                                     const NmRenderPassBeginPayload &rp,
++                                     const NmRenderPassAttachmentDesc *sep_stencil,
++                                     const NmRasterRatePayload &rate, NmA740GmemTilePlan &plan) -> NmEmitStatus {
++        g_pm4_last_tag = "raster_rate";
++        bool hw_offset = true, fetch_barrier = false;
++        uint32_t first_work = end, last_work = begin;
++        for (uint32_t j = begin + 1u; j < end; ++j) {
++            const auto &c = commands[j];
++            switch (c.opcode) {
++                case NM_CMD_SET_VIEWPORT_SCISSOR:
++                    // The hardware has offsets for viewports 0..5 only.
++                    for (uint32_t off = 0u; off + sizeof(NmViewportScissorPayload) <= c.payload_bytes;
++                         off += static_cast<uint32_t>(sizeof(NmViewportScissorPayload))) {
++                        NmViewportScissorPayload vp{};
++                        std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset + off, sizeof(vp));
++                        if (vp.viewport_index >= kRasterRateOffsetViewports) hw_offset = false;
++                    }
++                    break;
++                case NM_CMD_BARRIER:
++                    if (c.inline_args[0] != 1ULL || c.inline_args[1] != 0ULL) {
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++                    }
++                    fetch_barrier = true;
++                    [[fallthrough]];
++                case NM_CMD_DRAW_PRIMITIVES:
++                case NM_CMD_DRAW_INDEXED_PRIMITIVES:
++                case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
++                case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
++                    if (first_work == end) first_work = j;
++                    last_work = j;
++                    break;
++                case NM_CMD_WAIT_FENCE:
++                case NM_CMD_SIGNAL_FENCE:
++                    if (c.inline_args[0] != 0ULL) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++                    break;
++                case NM_CMD_WRITE_TIMESTAMP:
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++                default:
++                    break;
++            }
++        }
++
++        const bool has_stencil = rp.has_depth_stencil &&
++            (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
++             rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || sep_stencil != nullptr);
++        bool byte_plane = has_stencil;
++        for (uint32_t i = 0; i < rp.color_count; ++i) byte_plane |= plan.color_cpp[i] == 1u;
++        RasterRatePlan bins;
++        NmEmitStatus rs = plan_raster_rate(rate, byte_plane, hw_offset, plan, bins);
++        if (rs != NM_EMIT_OK) return rs;
++
++        const uint32_t fetch_mask = scan_pass_fb_fetch_mask(begin, end);
++        std::vector<uint32_t> fetch_words;
++        uint32_t fetch_count = 0u;
++        if ((fetch_mask != 0u || fetch_barrier) &&
++            !pack_fb_fetch_descriptors(rp, &plan, fetch_mask ? fetch_mask : 1u, fetch_words, fetch_count)) {
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++        }
++
++        // Record the pass for each view. The framebuffer-fetch descriptors are loaded from IB1, so a
++        // recording is split after each pipeline that reads them.
++        struct Piece {
++            uint32_t start, count, ib2;
++            bool load;
++        };
++        struct Recording {
++            std::vector<uint32_t> words;
++            std::vector<Piece> pieces;
++        };
++        std::vector<Recording> recordings(bins.views.size());
++        bool wait_before = false, signal_after = false;
++        IbLimits scratch = limits;
++        scratch.max_segments = 1;
++        scratch.emit_ib1_preamble = false;
++        uint64_t ib2_words = (fetch_words.size() + 15ULL) & ~15ULL, body_ib1 = 0ULL;
++        for (size_t v = 0; v < bins.views.size(); ++v) {
++            IbWriter body(scratch);
++            rs = body.ensure_budget(scratch.max_dwords_per_ib > 16u ? scratch.max_dwords_per_ib - 16u : 0u, 0, 0,
++                                    NM_IB_SEG_CONTAINS_RENDER_PASS);
++            if (rs == NM_EMIT_OK) rs = body.begin_pass(pass_id, true);
++            if (rs != NM_EMIT_OK) return rs;
++            NmViewportScissorPayload whole{};
++            whole.width = static_cast<float>(rate.x.screen_size);
++            whole.height = static_cast<float>(rate.y.screen_size);
++            whole.zfar = 1.0f;
++            whole.scissor_w = rate.x.screen_size;
++            whole.scissor_h = rate.y.screen_size;
++            whole.viewport_count = 1u;
++            apply_raster_rate(whole, bins.views[v]);
++            rs = emit_viewport_scissor_state(body, whole);
++            if (rs != NM_EMIT_OK) return rs;
++
++            std::vector<uint32_t> loads;
++            std::vector<NmOqSlotDesc> queries = cur_pass_oq.slots;
++            PassInnerState state{};
++            state.rate = &bins.views[v];
++            state.fb_load_offsets = &loads;
++            state.has_depth_plane = rp.has_depth_stencil && rp.depth_stencil.pixel_format != NM_FMT_STENCIL8;
++            state.ds_is_s8_only = rp.has_depth_stencil && !state.has_depth_plane;
++            state.has_stencil_plane = has_stencil;
++            state.color_count = rp.color_count;
++            state.color_mask = pass_color_mask(rp);
++            if (!queries.empty()) {
++                state.oq_vis_buf_va = cur_pass_oq.vis_buf_va;
++                state.oq_vis_buf_size = cur_pass_oq.vis_buf_size;
++                state.oq_scratch_va = limits.oq_scratch_va;
++                state.oq_slots = &queries;
++            }
++            for (uint32_t j = begin + 1u; j < end; ++j) {
++                // Fences around all draws run once, outside the bins.
++                if (commands[j].opcode == NM_CMD_WAIT_FENCE && j < first_work) {
++                    wait_before = true;
++                    continue;
++                }
++                if (commands[j].opcode == NM_CMD_SIGNAL_FENCE && j > last_work) {
++                    signal_after = true;
++                    continue;
++                }
++                rs = emit_render_pass_inner_cmd(body, j, true, state);
++                if (rs != NM_EMIT_OK) return rs;
++            }
++            if (state.oq_hw_open && state.oq_slot_idx >= 0) {
++                rs = emit_oq_end(body, limits.oq_scratch_va + static_cast<uint64_t>(state.oq_slot_idx) * 32ULL);
++                if (rs != NM_EMIT_OK) return rs;
++            }
++            rs = body.end_pass(pass_id);
++            if (rs != NM_EMIT_OK) return rs;
++            SegmentedBatch recorded;
++            rs = body.finish(recorded);
++            if (rs != NM_EMIT_OK) return rs;
++
++            auto &rec = recordings[v];
++            rec.words = std::move(recorded.words);
++            const uint32_t size = static_cast<uint32_t>(rec.words.size());
++            uint32_t start = 0u;
++            if (fetch_count == 0u) loads.clear();
++            for (const uint32_t at : loads) {
++                rec.pieces.push_back({start, at - start, 0u, true});
++                start = at;
++            }
++            if (start < size) rec.pieces.push_back({start, size - start, 0u, false});
++            uint64_t ib1 = 0ULL;
++            for (const auto &p : rec.pieces) {
++                if (p.count > 0xFFFFFu) return NM_EMIT_ERR_OUT_OF_CAPACITY;
++                ib1 += (limits.enable_gmem_ib2 ? 4ULL : p.count) + (p.load ? 10ULL : 0ULL);
++                if (limits.enable_gmem_ib2) ib2_words += (p.count + 15ULL) & ~15ULL;
++            }
++            body_ib1 = std::max(body_ib1, ib1);
++        }
++
++        // Upper bounds: load + clear + exact store per color, clear + preload + store per depth plane.
++        constexpr uint32_t reset_mask = NM_DYN_RESET_DEPTH_STENCIL | NM_DYN_RESET_BLEND_COLOR |
++                                        NM_DYN_RESET_DEPTH_BIAS | NM_DYN_RESET_FS_PREFETCH;
++        const uint64_t per_bin = 64ULL + 32ULL + 32ULL + 24ULL + 122ULL * rp.color_count +
++                                 (rp.has_depth_stencil ? 172ULL : 0ULL) + body_ib1;
++        const uint64_t ib1_words = 640ULL + per_bin * bins.tiles.size() + 64ULL + 72ULL + 48ULL +
++                                   cur_pass_oq.extra_host_dwords() + 6ULL * bins.tiles.size();
++        if (ib1_words + ib2_words > limits.max_dwords_per_ib) return NM_EMIT_ERR_OUT_OF_CAPACITY;
++
++        PassTokenList bos;
++        uint32_t pass_relocs = 0u;
++        for (uint32_t j = begin; j <= end; ++j) {
++            const auto &c = commands[j];
++            for (uint32_t r = 0; r < c.resource_count; ++r) bos.add(resources[c.resource_start + r].token);
++            for (const auto &rel : relocs_by_cmd[j]) {
++                bos.add(resources[rel.resource_index].token);
++                pass_relocs += 1u;
++            }
++        }
++        const bool has_oq = !cur_pass_oq.slots.empty();
++        if (has_oq && limits.oq_scratch_token.id != 0u) bos.add(limits.oq_scratch_token);
++        auto unseen = [&]() -> uint32_t {
++            uint32_t n = 0u;
++            for (const auto &tok : bos.items) n += writer.has_bo_ref(tok) ? 0u : 1u;
++            return n;
++        };
++        const uint32_t need1 = static_cast<uint32_t>(ib1_words), need2 = static_cast<uint32_t>(ib2_words);
++        writer.invalidate_sysmem_fast_chain();
++        if (!sysmem_dirty_ranges.empty() || sysmem_dirty_has_depth) {
++            rs = flush_sysmem_dirty(true);
++            if (rs != NM_EMIT_OK) return rs;
++        }
++        // No segment may end with the caches in GMEM mode.
++        if (gmem_ccu_active && writer.would_exceed_current_segment(need1, unseen(), pass_relocs, need2)) {
++            rs = ensure_sysmem_ccu_mode();
++            if (rs != NM_EMIT_OK) return rs;
++        }
++        rs = writer.prepare_segment_for_pass(need1, unseen(), pass_relocs, NM_IB_SEG_CONTAINS_RENDER_PASS, need2);
++        if (rs != NM_EMIT_OK) return rs;
++        rs = writer.ensure_budget(need1, unseen(), pass_relocs, NM_IB_SEG_CONTAINS_RENDER_PASS, need2);
++        if (rs != NM_EMIT_OK) return rs;
++        rs = writer.begin_pass(pass_id, unsplittable);
++        if (rs != NM_EMIT_OK) return rs;
++        for (uint32_t j = begin; j <= end; ++j) {
++            rs = attach_refs_for(j);
++            if (rs != NM_EMIT_OK) return rs;
++        }
++        if (has_oq) {
++            if (!limits.skip_reloc_tables && limits.oq_scratch_token.id != 0u) {
++                rs = writer.add_bo_ref(limits.oq_scratch_token);
++                if (rs != NM_EMIT_OK) return rs;
++            }
++            rs = emit_oq_init(writer, limits.oq_scratch_va, static_cast<uint32_t>(cur_pass_oq.slots.size()), false);
++            if (rs != NM_EMIT_OK) return rs;
++        }
++        rs = writer.ensure_a740_3d_static_init();
++        if (rs == NM_EMIT_OK && wait_before) rs = writer.emit_a740_barrier(true, true, !gmem_ccu_active);
++        if (rs != NM_EMIT_OK) return rs;
++        if (rp.has_depth_stencil) invalidate_lrz_va(rp.depth_stencil.va);
++        rs = emit_gmem_pass_preamble(writer, rp, plan, fetch_count > 0u, gmem_ccu_active, sep_stencil);
++        if (rs != NM_EMIT_OK) return rs;
++        gmem_ccu_active = true;
++        uint32_t fetch_offset = 0u;
++        for (auto &rec : recordings) {
++            for (auto &p : rec.pieces) {
++                if (!limits.enable_gmem_ib2 || p.count == 0u) continue;
++                rs = writer.append_ib2_block(rec.words.data() + p.start, p.count, &p.ib2);
++                if (rs != NM_EMIT_OK) return rs;
++            }
++        }
++        if (fetch_count > 0u) {
++            rs = writer.append_ib2_block(fetch_words.data(), static_cast<uint32_t>(fetch_words.size()), &fetch_offset);
++            if (rs != NM_EMIT_OK) return rs;
++        }
++
++        bool first = true;
++        for (const auto &bin : bins.tiles) {
++            const auto &rec = recordings[bin.view];
++            // Load, clear and store rectangles stay inside the bin.
++            const NmA740GmemClipRect rect{
++                bin.x0, bin.y0,
++                std::min((bin.x1 + NM_A740_GMEM_ALIGN_W - 1u) & ~(NM_A740_GMEM_ALIGN_W - 1u), plan.resolve_w_aligned),
++                std::min((bin.y1 + NM_A740_GMEM_ALIGN_H - 1u) & ~(NM_A740_GMEM_ALIGN_H - 1u), plan.resolve_h_aligned)};
++            const bool split = !rec.pieces.empty() && rec.pieces.front().load;
++            rs = emit_gmem_tile_begin(writer, rp, plan, 0u, 0u, first ? 0u : reset_mask, fetch_offset, fetch_count,
++                                      !split, &rect, has_oq, sep_stencil, &bin);
++            first = false;
++            if (rs != NM_EMIT_OK) return rs;
++            for (const auto &p : rec.pieces) {
++                if (p.count > 0u) {
++                    rs = limits.enable_gmem_ib2 ? writer.emit_ib2_call(p.ib2, p.count)
++                                                : writer.emit_raw_words(rec.words.data() + p.start, p.count);
++                    if (rs != NM_EMIT_OK) return rs;
++                }
++                if (p.load) {
++                    rs = writer.emit_fs_tex_indirect_load(fetch_offset, fetch_count);
++                    if (rs != NM_EMIT_OK) return rs;
++                }
++            }
++            rs = emit_gmem_tile_end_mrt(writer, rp, plan, nullptr, 0u, &rect, has_oq, sep_stencil);
++            if (rs != NM_EMIT_OK) return rs;
++        }
++        rs = emit_raster_rate_offset(writer, nullptr);
++        if (rs == NM_EMIT_OK) rs = emit_gmem_pass_epilogue(writer);
++        if (rs == NM_EMIT_OK && has_oq) {
++            rs = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va, cur_pass_oq.vis_accumulate,
++                                  cur_pass_oq.slots.data(), static_cast<uint32_t>(cur_pass_oq.slots.size()));
++        }
++        gmem_ccu_active = false;
++        if (rs == NM_EMIT_OK && signal_after) rs = writer.emit_a740_barrier(true, true, true);
++        if (rs == NM_EMIT_OK) rs = writer.end_pass(pass_id);
++        if (rs != NM_EMIT_OK) return rs;
++        batch_gmem_emitted += 1ULL;
++        cur_pass_oq = PassOqState{};
++        cur_pass_state = PassInnerState{};
++        return NM_EMIT_OK;
++    };
++
+     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
+         const auto &cmd = commands[ci];
+         emit_set_current_command(ci, cmd.opcode);
+@@ -2193,6 +2467,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     }
+                     const NmRenderPassAttachmentDesc *sep_stencil_ptr =
+                         has_sep_stencil ? &sep_stencil : nullptr;
++                    const bool has_rate = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_RASTER_RATE) != 0ULL;
++                    NmRasterRatePayload rate{};
++                    if (has_rate) {
++                        if (cmd.payload_bytes < resolve_cursor + sizeof(rate)) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        std::memcpy(&rate, batch_bytes + hdr.payload_offset + cmd.payload_offset + resolve_cursor,
++                                    sizeof(rate));
++                        if (rate.x.physical_size != rp.render_width || rate.y.physical_size != rp.render_height) {
++                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        }
++                        if (rp.render_mode != NM_RENDER_MODE_GMEM || rp.sample_count > 1u || rp.reserved > 1u ||
++                            resolve_mask != 0u || custom_samples || raster_order_feedback) {
++                            g_pm4_last_tag = "raster_rate";
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++                        }
++                    }
+ 
+                     // Pre-scan active occlusion query offsets ONLY when visibilityResultBuffer is bound
+                     // (`oq_vis_va != 0`); passes without OQ skip this loop completely (zero overhead).
+@@ -2441,7 +2730,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
+                         st = nm_a740_plan_gmem_tiles_mrt_for_chip_ex(
+                             limits.chip_id, &rp, resolve_colors, resolve_mask, sep_stencil_ptr, &plan);
+-                        if (st == NM_EMIT_ERR_UNSUPPORTED_FEATURE && can_fallback_to_sysmem(rp)) {
++                        if (st == NM_EMIT_ERR_UNSUPPORTED_FEATURE && !has_rate && can_fallback_to_sysmem(rp)) {
+                             // E.g. 8-MRT GMEM block budget exceeded -> cleanly use Sysmem if legal.
+                             rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                         } else if (st != NM_EMIT_OK) {
+@@ -2467,6 +2756,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             return NM_EMIT_ERR_UNSPLITTABLE_PASS;
+                         }
+ 
++                        if (has_rate) {
++                            st = emit_raster_rate_pass(ci, gmem_end_ci, pass_id, unsplittable, rp, sep_stencil_ptr,
++                                                       rate, plan);
++                            if (st != NM_EMIT_OK) return st;
++                            ci = gmem_end_ci;
++                            break;
++                        }
++
+                         // Pre-VSC early SYSMEM short-circuit (BEFORE recording GMEM preamble/body
+                         // scratch IBs or O(N^2) BO dedup): without HW VSC tile-visibility culling,
+                         // keep 1-tile TILED/UBWC, tight-scissored, MSAA, memoryless/transient, and
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -2114,6 +2114,22 @@ static bool gmem_resolve_rects(const NmRenderPassBeginPayload &rp,
+     return true;
+ }
+ 
++NmEmitStatus emit_raster_rate_offset(IbWriter &writer, const RasterRateTile *rate) {
++    // The scale fields only matter for LRZ lookups, and GMEM passes do not use LRZ.
++    const uint32_t x = rate ? rate->offset_x : 0u, y = rate ? rate->offset_y : 0u;
++    NmEmitStatus st = writer.emit_reg32(GRAS_BIN_FOVEAT(A7XX, .binscaleen = (x | y) != 0u));
++    if (st != NM_EMIT_OK) return st;
++    st = writer.emit_reg32(RB_BIN_FOVEAT(A7XX, .binscaleen = (x | y) != 0u));
++    if (st != NM_EMIT_OK || !rate) return st;
++    st = writer.emit_reg32(GRAS_BIN_FOVEAT_OFFSET_0(A7XX, .xoffset_0 = x, .xoffset_1 = x, .xoffset_2 = x));
++    if (st != NM_EMIT_OK) return st;
++    st = writer.emit_reg32(GRAS_BIN_FOVEAT_OFFSET_1(A7XX, .xoffset_3 = x, .xoffset_4 = x, .xoffset_5 = x));
++    if (st != NM_EMIT_OK) return st;
++    st = writer.emit_reg32(GRAS_BIN_FOVEAT_OFFSET_2(A7XX, .yoffset_0 = y, .yoffset_1 = y, .yoffset_2 = y));
++    if (st != NM_EMIT_OK) return st;
++    return writer.emit_reg32(GRAS_BIN_FOVEAT_OFFSET_3(A7XX, .yoffset_3 = y, .yoffset_4 = y, .yoffset_5 = y));
++}
++
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmRenderPassBeginPayload &rp,
+                                   const NmA740GmemTilePlan &plan,
+@@ -2125,7 +2141,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   bool emit_fb_fetch_load,
+                                   const NmA740GmemClipRect *clip,
+                                   bool disable_sample_counter,
+-                                  const NmRenderPassAttachmentDesc *sep_stencil) {
++                                  const NmRenderPassAttachmentDesc *sep_stencil,
++                                  const RasterRateTile *rate) {
+     GmemResolveRects rects{};
+     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
+     const auto &mem = rects.mem;
+@@ -2140,10 +2157,13 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+     //    tu6_emit_tile_select:1657-1685).
+     //    Mesa Turnip emits bin/cntl/scissor regs via PKT4 (never CRB) and uses the full
+     //    tile extents (clamped to MAX_VIEWPORT_SIZE) for GRAS_SC/A2D window scissors.
+-    const uint32_t x1 = tx * plan.bin_w;
+-    const uint32_t y1 = ty * plan.bin_h;
+-    const uint32_t x2 = std::min<uint32_t>(x1 + plan.bin_w, 16384u) - 1u;
+-    const uint32_t y2 = std::min<uint32_t>(y1 + plan.bin_h, 16384u) - 1u;
++    const uint32_t x1 = rate ? rate->x0 : tx * plan.bin_w;
++    const uint32_t y1 = rate ? rate->y0 : ty * plan.bin_h;
++    const uint32_t x2 = rate ? rate->x1 - 1u : std::min<uint32_t>(x1 + plan.bin_w, 16384u) - 1u;
++    const uint32_t y2 = rate ? rate->y1 - 1u : std::min<uint32_t>(y1 + plan.bin_h, 16384u) - 1u;
++    // The window scissor is tested before the hardware offset of a rate map bin is added.
++    const uint32_t wx = rate ? rate->offset_x : 0u;
++    const uint32_t wy = rate ? rate->offset_y : 0u;
+ 
+     const auto gras_bin = GRAS_SC_BIN_CNTL(
+         A7XX,
+@@ -2164,8 +2184,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+     const auto res_cntl3 = RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h);
+     const auto vfd_mode = A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS);
+ 
+-    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = x1, .y = y1);
+-    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(A7XX, .x = x2, .y = y2);
++    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = x1 - wx, .y = y1 - wy);
++    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(A7XX, .x = x2 - wx, .y = y2 - wy);
+     const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = x1, .y = y1);
+     const auto a2d_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = x2, .y = y2);
+ 
+@@ -2211,6 +2231,11 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+     st = writer.emit_context_reg_bunch(win_offsets, 5);
+     if (st != NM_EMIT_OK) return st;
+ 
++    if (rate) {
++        st = emit_raster_rate_offset(writer, rate);
++        if (st != NM_EMIT_OK) return st;
++    }
++
+     // 3. Software tiling visibility override + CP_SET_MODE(0) (tu6_emit_tile_select:1713-1717).
+     const uint32_t vis_override = 1u;
+     st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override, 1);
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -710,6 +710,9 @@ int32_t nm_v2_batch_begin_render_pass_mrt_with_visibility(
+ int32_t nm_v2_batch_set_layer_pitches(NmV2CommandBatch *batch, const uint32_t pitches[18]);
+ // One byte per sample: low nibble X, high nibble Y, measured in sixteenths.
+ int32_t nm_v2_batch_set_sample_positions(NmV2CommandBatch *batch, uint32_t positions);
++// NmRasterRatePayload of the current pass, whose dimensions are the physical size.
++// The pass renders in bins or the command buffer fails.
++int32_t nm_v2_batch_set_raster_rate(NmV2CommandBatch *batch, const struct NmRasterRatePayload *rate);
+ 
+ int32_t nm_v2_batch_begin_render_pass_mrt_full(
+     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -25,7 +25,7 @@ use native_metal_schema::{
+     NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmRenderPipelineExt2Payload,
+     NmRenderPipelineLinkageExtPayload, NmRenderPipelineMrtExtPayload, NmResourceDescriptor,
+     NmResourceToken, NmVertexAttributeDesc, NmVertexBufferBinding, NmVertexInputPayload,
+-    PixelFormat, PrimitiveType, RenderMode, ResourceKind, StoreAction, VisibilityResultMode,
++    PixelFormat, PrimitiveType, RasterRateWords, RenderMode, ResourceKind, StoreAction, VisibilityResultMode,
+     VisibilityResultType,
+ };
+ 
+@@ -637,6 +637,8 @@ pub struct CommandPlan {
+     drawn: DrawnAccesses,
+     /// Set while the open pass continues one that was split with a visibility result buffer.
+     split_queries: Option<SplitQueries>,
++    /// Passes with a rasterization rate map. They render in GMEM or fail.
++    pass_raster_rates: Vec<(u32, RasterRateWords)>,
+     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+     oq_scratch: Option<(NmResourceToken, u64, u32)>,
+     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
+@@ -669,6 +671,7 @@ impl CommandPlan {
+             pass_prepass_resources: Vec::new(),
+             drawn: DrawnAccesses::default(),
+             split_queries: None,
++            pass_raster_rates: Vec::new(),
+             oq_scratch: None,
+             max_ib_dwords: 16384,
+             max_ib_bo_refs: 256,
+@@ -710,6 +713,7 @@ impl CommandPlan {
+         self.pass_prepass_resources.clear();
+         self.drawn = DrawnAccesses::default();
+         self.split_queries = None;
++        self.pass_raster_rates.clear();
+         self.oq_scratch = None;
+         self.committed = false;
+     }
+@@ -995,6 +999,14 @@ impl CommandPlan {
+         Ok(())
+     }
+ 
++    pub fn set_active_raster_rate(&mut self, rate: &RasterRateWords) -> Result<(), PlanError> {
++        if self.active_pass_id == 0 {
++            return Err(PlanError::PassNotOpen);
++        }
++        self.pass_raster_rates.push((self.active_pass_id, *rate));
++        Ok(())
++    }
++
+     // The mip chain and alignment padding belong to the parent texture,
+     // not the level selected for rendering. Only layered passes need this.
+     pub fn set_active_layer_pitches(&mut self, pitches: [u32; 18]) -> Result<(), PlanError> {
+@@ -1679,6 +1691,7 @@ impl CommandPlan {
+         if pid == 0 || mark == 0 || mark >= self.ops.len()
+             || self.pass_visibility.iter().any(|p| p.0 == pid)
+             || self.pass_separate_stencil.iter().any(|p| p.0 == pid)
++            || raster_rate_for(&self.pass_raster_rates, pid).is_some()
+         {
+             return false;
+         }
+@@ -1898,6 +1911,10 @@ impl CommandPlan {
+             self.hoist_commands(begin, mark);
+             return Ok(false);
+         }
++        // A second part would load the attachments, and a rate map pass cannot.
++        if raster_rate_for(&self.pass_raster_rates, pid).is_some() {
++            return Err(EmitStatus::UnsupportedFeature);
++        }
+         let desc = &self.arenas.pass_descs[self.active_pass_desc.ok_or(EmitStatus::InvalidArgument)? as usize];
+         let stencil = pass_separate_stencil_for(&self.pass_separate_stencil, pid);
+         for a in desc.depth_stencil_attachment.iter().chain(&stencil) {
+@@ -3311,6 +3328,7 @@ impl CommandPlan {
+                 &self.pass_use_resources,
+                 &self.pass_visibility,
+                 &self.pass_separate_stencil,
++                &self.pass_raster_rates,
+                 self.max_ib_dwords,
+                 self.max_ib_bo_refs,
+                 self.max_ib_relocs,
+@@ -3398,6 +3416,7 @@ impl CommandPlan {
+                     let positions = self.pass_sample_positions
+                         .binary_search_by_key(&pass_id, |&(id, _)| id)
+                         .ok().map(|idx| self.pass_sample_positions[idx].1);
++                    let raster_rate = raster_rate_for(&self.pass_raster_rates, pass_id);
+                     let pitches = if array_len > 1 {
+                         self.pass_layer_pitches.binary_search_by_key(&pass_id, |&(id, _)| id)
+                             .ok().map(|idx| &self.pass_layer_pitches[idx].1)
+@@ -4112,6 +4131,27 @@ impl CommandPlan {
+                                 }
+                             };
+                         }
++                        if raster_rate.is_some() {
++                            // The rate only exists per bin, so there is no direct-rendering fallback.
++                            let refused = if samples > 1 || array_len > 1 {
++                                Some("several samples or layers")
++                            } else if has_pass_flag(pass_flags, pass_id, PASS_FLAG_UAV_WRITES) {
++                                Some("storage writes")
++                            } else if has_pass_flag(pass_flags, pass_id, PASS_FLAG_MIDPASS_BARRIER) {
++                                Some("a memory barrier inside the pass")
++                            } else if pl.render_mode != RenderMode::Gmem as u32 {
++                                Some(sysmem_reason)
++                            } else {
++                                None
++                            };
++                            if let Some(reason) = refused {
++                                note_reject_detail(format!(
++                                    "pass {}: rasterization rate map is not supported with this pass: {}",
++                                    pass_id, reason
++                                ));
++                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                            }
++                        }
+                         // Block-compressed formats (BC1..BC7) are strictly read/blit-only: reject as
+                         // render-pass color, depth/stencil, or resolve attachments regardless of mode/layout.
+                         for i in 0..(pl.color_count as usize) {
+@@ -4386,13 +4426,19 @@ impl CommandPlan {
+                             payload.extend_from_slice(st_raw);
+                             pay_len += st_raw.len() as u32;
+                         }
++                        if let Some(rate) = raster_rate {
++                            for word in rate {
++                                payload.extend_from_slice(&word.to_le_bytes());
++                            }
++                            pay_len += core::mem::size_of::<RasterRateWords>() as u32;
++                        }
+                     }
+                     let cmd_idx = commands.len() as u32;
+                     let begin_pass_flag_bits = if has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK) {
+                         begin_pass_flags::RASTER_ORDER_FEEDBACK
+                     } else {
+                         0
+-                    } | vis_flag_bit | positions.map_or(0, |xy| {
++                    } | vis_flag_bit | raster_rate.map_or(0, |_| begin_pass_flags::RASTER_RATE) | positions.map_or(0, |xy| {
+                         begin_pass_flags::CUSTOM_SAMPLE_POSITIONS
+                             | (u64::from(xy) << begin_pass_flags::SAMPLE_POSITIONS_SHIFT)
+                     });
+@@ -7945,6 +7991,10 @@ fn pass_separate_stencil_for(
+         .map(|&(_, att)| att)
+ }
+ 
++fn raster_rate_for(rates: &[(u32, RasterRateWords)], pass_id: u32) -> Option<&RasterRateWords> {
++    rates.iter().find(|(id, _)| *id == pass_id).map(|(_, rate)| rate)
++}
++
+ fn fuse_legal_intra_cb_gmem_passes(
+     ops: &mut Vec<PlannedOp>,
+     arenas: &mut PlanArenas,
+@@ -7956,6 +8006,7 @@ fn fuse_legal_intra_cb_gmem_passes(
+     pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+     pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
+     pass_separate_stencil: &[(u32, RenderPassAttachment)],
++    pass_raster_rates: &[(u32, RasterRateWords)],
+     max_ib_dwords: u32,
+     max_ib_bo_refs: u32,
+     max_ib_relocs: u32,
+@@ -8031,6 +8082,7 @@ fn fuse_legal_intra_cb_gmem_passes(
+             || p1_multi_vp
+             || pass_visibility_for(pass_visibility, pid1).is_some()
+             || pass_separate_stencil_for(pass_separate_stencil, pid1).is_some()
++            || raster_rate_for(pass_raster_rates, pid1).is_some()
+             || eval_gmem_eligible_for_fusion(d1, registry, chip_id, allow_gmem_batch, allow_ubwc_batch, fb1)
+                 .is_none()
+         {
+@@ -8103,6 +8155,7 @@ fn fuse_legal_intra_cb_gmem_passes(
+                 || fb2
+                 || pass_visibility_for(pass_visibility, pid2).is_some()
+                 || pass_separate_stencil_for(pass_separate_stencil, pid2).is_some()
++                || raster_rate_for(pass_raster_rates, pid2).is_some()
+                 || d2.render_mode != RenderMode::Gmem
+                 || merged_body_len + 5 + p2_body.len() > MAX_FUSED_PASS_OPS
+                 || merged_draws + p2_draws > MAX_FUSED_PASS_DRAWS
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3823,6 +3823,22 @@ pub extern "C" fn nm_v2_batch_set_sample_positions(
+     }
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_set_raster_rate(
++    batch: *mut NmV2CommandBatch,
++    rate: *const native_metal_schema::RasterRateWords,
++) -> i32 {
++    if batch.is_null() || rate.is_null() {
++        return NM_V2_ERR_INVALID_ARG;
++    }
++    let batch = unsafe { &*batch };
++    let Ok(mut plan) = batch.plan.lock() else { return NM_V2_ERR_FAULT };
++    match plan.set_active_raster_rate(unsafe { &*rate }) {
++        Ok(()) => NM_V2_OK,
++        Err(_) => NM_V2_ERR_INVALID_ARG,
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_set_layer_pitches(
+     batch: *mut NmV2CommandBatch,
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -76,6 +76,8 @@ enum NmVisibilityResultType {
+ #define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
+ #define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
+ #define NM_BEGIN_PASS_FLAG_CUSTOM_SAMPLE_POSITIONS (UINT64_C(1) << 2)
++/* An NmRasterRatePayload follows the attachments; render_width and render_height are physical. */
++#define NM_BEGIN_PASS_FLAG_RASTER_RATE (UINT64_C(1) << 3)
+ #define NM_BEGIN_PASS_SAMPLE_POSITIONS_SHIFT 32u
+ 
+ /* Phase 3 3D Graphics enums (ABI v1.1) */
+@@ -364,6 +366,26 @@ typedef struct NmRenderPassBeginPayload {
+     NmRenderPassAttachmentDesc depth_stencil;
+ } NmRenderPassBeginPayload;
+ 
++/* Variable rasterization rate: zones of one axis in ascending order, 2^shift screen pixels per physical pixel. */
++#define NM_RASTER_RATE_MAX_ZONES 16u
++typedef struct NmRasterRateZone {
++    uint32_t screen;
++    uint32_t physical;
++    uint32_t shift;
++} NmRasterRateZone;
++
++typedef struct NmRasterRateAxis {
++    uint32_t screen_size;
++    uint32_t physical_size;
++    uint32_t count;
++    NmRasterRateZone zones[NM_RASTER_RATE_MAX_ZONES];
++} NmRasterRateAxis;
++
++typedef struct NmRasterRatePayload {
++    NmRasterRateAxis x;
++    NmRasterRateAxis y;
++} NmRasterRatePayload;
++
+ /* fs_flags bits 8..15 hold the framebuffer fetch mask. Independent
+  * buffer and texture ordering must not allocate fetch descriptors. */
+ #define NM_FS_FLAG_RASTER_ORDER (1u << 16)
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -267,12 +267,17 @@ pub mod viewport_flags {
+     pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 0;
+ }
+ 
++/// `NmRasterRatePayload` as plain words. Only the emitter and the frontend interpret it.
++pub type RasterRateWords = [u32; 2 * (3 + 3 * 16)];
++
+ /// Inline flag bits for `CommandOpcode::BeginPass` (`inline_args[2]`).
+ pub mod begin_pass_flags {
+     pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;
+     pub const VISIBILITY_ACCUMULATE: u64 = 1 << 1;
+     // The upper word contains up to four pairs of 4-bit sample coordinates.
+     pub const CUSTOM_SAMPLE_POSITIONS: u64 = 1 << 2;
++    // `RasterRateWords` follow the attachments.
++    pub const RASTER_RATE: u64 = 1 << 3;
+     pub const SAMPLE_POSITIONS_SHIFT: u32 = 32;
+ }
+ 

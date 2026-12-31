@@ -14,7 +14,7 @@ all_probes=(geometry stage_input strides tessellation mesh tile counters icb cop
             mps_reduce math_intrinsics compiler_cases library_loading argument_table short_loops large_surface_reuse
             two_plane_formats memoryless framebuffer_fetch_order transient_sizes gl_compat
             metal3 linear_subrect list_restart srgb_resolve compute_texture_sync mip_chain_blur sampler_bias
-            rate_map format_views transient_attachments backdrop_vibrancy surface_memory)
+            rate_map format_views transient_attachments backdrop_vibrancy surface_memory webkit_icb)
 core_probes=(geometry copybuf group_sizes argument_buffers srgb video420 avatars)
 usage() {
     if [ "$#" -gt 0 ]; then echo "$1" >&2; fi
@@ -342,6 +342,7 @@ if [ "$1" = check ]; then
     run_status short_loops
 fi
 if [ "$1" = check ]; then run metal3 57; else run metal3 49; fi
+run webkit_icb 5
 run linear_subrect 54
 run list_restart 20
 run srgb_resolve 24

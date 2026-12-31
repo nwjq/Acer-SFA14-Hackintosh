@@ -2,7 +2,9 @@
 // Passes that an application builds from MTLStorageModeMemoryless attachments, whether or not the device reports
 // supportsMemorylessRenderTargets: depth and stencil tests, multisample color and depth resolve, store actions that are
 // given late, one set of attachments used by several passes, layered targets and very long passes. The expected pixels
-// are computed here. Exit status 0: every case is right.
+// are computed here. Two threads then render at the same time, each with its own queue and content: a G-buffer in one or
+// two memoryless attachments that framebuffer fetch composites, and a multisample resolve. WS=1 takes the code paths that
+// the bundle uses only for WindowServer, where memoryless color targets share memory. Exit status 0: every case is right.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cmath>
@@ -144,8 +146,151 @@ static bool run(const Variant &v, int w, int h, id<MTLRenderPipelineState> pipel
     return !wrong && !wrongDepth;
 }
 
+static NSString *const kThreadSource = @R"(#include <metal_stdlib>
+using namespace metal;
+vertex float4 cover(uint i [[vertex_id]], constant float4 &k [[buffer(0)]]) {
+    // k.x: right edge in clip space
+    return float4((i & 1) ? k.x : -1, (i & 2) ? -1 : 1, 0, 1);
+}
+struct One { float4 out [[color(0)]]; float4 a [[color(1)]]; };
+struct Two { float4 out [[color(0)]]; float4 a [[color(1)]]; float4 b [[color(2)]]; };
+fragment One gbuffer1(float4 p [[position]], constant float4 &k [[buffer(0)]]) {
+    return {0, k + float4(fmod(floor(p.x), 16.0), fmod(floor(p.y), 16.0), 0, 0)};
+}
+fragment Two gbuffer2(float4 p [[position]], constant float4 &k [[buffer(0)]]) {
+    return {0, k + float4(fmod(floor(p.x), 16.0), 0, 0, 0), k * 2 + float4(0, fmod(floor(p.y), 16.0), 0, 0)};
+}
+fragment One compose1(One in) { return {in.a + float4(1, 2, 3, 4), in.a}; }
+fragment Two compose2(Two in) { return {in.a + in.b, in.a, in.b}; }
+fragment float4 flat(constant float4 &k [[buffer(0)]]) { return k; }
+)";
+
+struct ThreadPipelines { id<MTLRenderPipelineState> write[2], read[2], flat; };
+
+// Returns the number of wrong passes. Every iteration has its own size and constants.
+static int render(const ThreadPipelines &p, int thread, int iterations) {
+    id<MTLCommandQueue> own = [device newCommandQueue];
+    int bad = 0;
+    for (int n = 0; n < iterations; ++n) {
+        @autoreleasepool {
+            const int w = 300 + (n * 97 + thread * 311) % 900, h = 200 + (n * 61 + thread * 173) % 700;
+            const int two = (n / 2 + thread) & 1;
+            const float k[4] = {float(thread * 32 + n % 8), float(n % 5 + thread), float(thread + 1), float(n % 3)};
+            const float full[4] = {1, 0, 0, 0};
+            id<MTLTexture> out = texture(MTLPixelFormatRGBA32Float, w, h, 1, 1, MTLStorageModePrivate);
+            id<MTLCommandBuffer> cmd = [own commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = out;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            for (int a = 1; a < 2 + two; ++a) {
+                rp.colorAttachments[a].texture = texture(MTLPixelFormatRGBA16Float, w, h, 1, 1, MTLStorageModeMemoryless);
+                rp.colorAttachments[a].loadAction = MTLLoadActionDontCare;
+                rp.colorAttachments[a].storeAction = MTLStoreActionDontCare;
+            }
+            id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:rp];
+            if (!e) return printf("no G-buffer encoder\n"), iterations;
+            [e setVertexBytes:full length:sizeof full atIndex:0];
+            [e setFragmentBytes:k length:sizeof k atIndex:0];
+            [e setRenderPipelineState:p.write[two]];
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [e setRenderPipelineState:p.read[two]];
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [e endEncoding];
+
+            // Four samples: background, then a second color up to the middle of one column.
+            const int column = w / 2;
+            const float edge[4] = {(column + 0.5f) / w * 2 - 1, 0, 0, 0};
+            const float back[4] = {thread ? 1.0f : 0.0f, n % 2 ? 1.0f : 0.0f, 0, 1}, front[4] = {0, n % 3 ? 1.0f : 0.0f, 1, 1};
+            id<MTLTexture> resolved = texture(MTLPixelFormatRGBA8Unorm, w, h, 1, 1, MTLStorageModePrivate);
+            rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = texture(MTLPixelFormatRGBA8Unorm, w, h, 1, 4, MTLStorageModeMemoryless);
+            rp.colorAttachments[0].resolveTexture = resolved;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+            e = [cmd renderCommandEncoderWithDescriptor:rp];
+            if (!e) return printf("no multisample encoder\n"), iterations;
+            [e setRenderPipelineState:p.flat];
+            [e setVertexBytes:full length:sizeof full atIndex:0];
+            [e setFragmentBytes:back length:sizeof back atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [e setVertexBytes:edge length:sizeof edge atIndex:0];
+            [e setFragmentBytes:front length:sizeof front atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [e endEncoding];
+
+            const size_t row = size_t(w) * 16, small = (size_t(w) * 4 + 255) & ~size_t(255);
+            id<MTLBuffer> pixels = [device newBufferWithLength:row * h options:MTLResourceStorageModeShared];
+            id<MTLBuffer> ms = [device newBufferWithLength:small * h options:MTLResourceStorageModeShared];
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            [blit copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(w, h, 1) toBuffer:pixels destinationOffset:0 destinationBytesPerRow:row
+                destinationBytesPerImage:row * h];
+            [blit copyFromTexture:resolved sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(w, h, 1) toBuffer:ms destinationOffset:0 destinationBytesPerRow:small
+                destinationBytesPerImage:small * h];
+            [blit endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) {
+                printf("thread %d GPU: %s\n", thread, cmd.error.description.UTF8String);
+                ++bad;
+                continue;
+            }
+            long wrong = 0, wrongResolve = 0;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const float *got = reinterpret_cast<const float *>(static_cast<const char *>(pixels.contents) + y * row) + x * 4;
+                    const float fx = x % 16, fy = y % 16;
+                    const float one[4] = {k[0] + fx + 1, k[1] + fy + 2, k[2] + 3, k[3] + 4};
+                    const float both[4] = {3 * k[0] + fx, 3 * k[1] + fy, 3 * k[2], 3 * k[3]};
+                    for (int c = 0; c < 4; ++c) wrong += got[c] != (two ? both[c] : one[c]);
+                    const auto *m = static_cast<const uint8_t *>(ms.contents) + y * small + x * 4;
+                    const float cover = x < column ? 1.0f : x == column ? 0.5f : 0.0f;
+                    for (int c = 0; c < 4; ++c)
+                        wrongResolve += std::fabs(m[c] - (cover * front[c] + (1 - cover) * back[c]) * 255) > 0.75f;
+                }
+            if (wrong || wrongResolve) {
+                printf("thread %d, iteration %d, %dx%d, %d memoryless: %ld G-buffer and %ld resolve values wrong\n", thread, n,
+                       w, h, 1 + two, wrong, wrongResolve);
+                ++bad;
+            }
+        }
+    }
+    return bad;
+}
+
+static int threads() {
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:kThreadSource options:nil error:&error];
+    if (!library) return printf("FAIL library: %s\n", error.description.UTF8String), 1;
+    auto pipeline = [&](NSString *fragment, int attachments, int samples) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [library newFunctionWithName:@"cover"];
+        d.fragmentFunction = [library newFunctionWithName:fragment];
+        d.colorAttachments[0].pixelFormat = samples > 1 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA32Float;
+        for (int a = 1; a < attachments; ++a) d.colorAttachments[a].pixelFormat = MTLPixelFormatRGBA16Float;
+        d.rasterSampleCount = samples;
+        return [device newRenderPipelineStateWithDescriptor:d error:&error];
+    };
+    const ThreadPipelines p = {{pipeline(@"gbuffer1", 2, 1), pipeline(@"gbuffer2", 3, 1)},
+                               {pipeline(@"compose1", 2, 1), pipeline(@"compose2", 3, 1)},
+                               pipeline(@"flat", 1, 4)};
+    if (!p.write[0] || !p.write[1] || !p.read[0] || !p.read[1] || !p.flat)
+        return printf("FAIL pipeline: %s\n", error.description.UTF8String), 1;
+    const int iterations = 40;
+    int counts[2] = {};
+    int *bad = counts;
+    dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t t) {
+        bad[t] = render(p, int(t), iterations);
+    });
+    printf("two threads: %d of %d iterations wrong\n", bad[0] + bad[1], 2 * iterations);
+    return bad[0] + bad[1];
+}
+
 int main() {
     @autoreleasepool {
+        if (getenv("WS")) setprogname("WindowServer");
         device = MTLCreateSystemDefaultDevice();
         queue = [device newCommandQueue];
         NSError *error = nil;
@@ -198,6 +343,7 @@ int main() {
         }
         printf("%s: %d of %d cases wrong, supportsMemorylessRenderTargets %d\n", device.name.UTF8String, failed, total,
                int([[(NSObject *)device valueForKey:@"supportsMemorylessRenderTargets"] boolValue]));
-        return failed != 0;
+        const int wrong = threads();
+        return failed != 0 || wrong != 0;
     }
 }
