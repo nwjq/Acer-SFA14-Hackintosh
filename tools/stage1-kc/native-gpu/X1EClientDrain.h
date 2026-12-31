@@ -61,6 +61,19 @@ private:
     uint64_t fBeginUs = 0, fMovedUs = 0;
 };
 
+// The end of a client comes from two sides, clientClose() and stop(). Normally one after the other, but if somebody else ends the
+// service they run at a time. The first one does `work`, the other one waits for it: after that it frees what the work uses.
+template <typename Lock, typename Work>
+void endOnce(Lock &lock, bool &ended, Work work)
+{
+    lock.lock();
+    if (!ended) {
+        work();
+        ended = true;
+    }
+    lock.unlock();
+}
+
 } // namespace x1e_gpu
 
 #endif

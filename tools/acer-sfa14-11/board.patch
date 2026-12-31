@@ -152,10 +152,10 @@
          return EBUSY;
      return 0;
  }
--SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_90hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_90hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 -            nullptr, 0, x1eDpu90HzSysctl, "I",
 -            "X1E G5-3: read state (0=60Hz,1=switching,2=90Hz,-1=reverted); write 90 or 60 to switch");
-+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_acer_refresh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_acer_refresh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +            nullptr, 0, x1eDpuHighHzSysctl, "I",
 +            "X1E G5-3: read state (0=60Hz,1=switching,2=120Hz,-1=reverted); write 120 or 60 to switch");
  static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)

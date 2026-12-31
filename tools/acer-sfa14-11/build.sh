@@ -48,6 +48,7 @@ clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/check-hidpi.m -o "$out/check-hidpi"
 cp tools/macos/x1e-powerlog.sh "$out/"
 cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcMode.h tools/acer-sfa14-11/AcerUvcSession.h tools/acer-sfa14-11/AcerUsbIr.h tools/acer-sfa14-11/AcerUsbIdle.h "$out/"
+python3 -B tools/stage1-kc/test_sysctl_access.py
 display=tools/stage1-kc/native-display
 clang++ -std=c++17 -pthread "$display/test_idle_refresh.cpp" -o "$out/test-idle-refresh"
 "$out/test-idle-refresh"

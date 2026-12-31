@@ -478,10 +478,18 @@ private:
     // calls can still come in after stop(). Never held during a wait that lasts as long as an app likes.
     IORWLock *fGate = nullptr;
     bool     fClosing = false;
+    // Held by whoever ends the client, clientClose() or stop(), until everything is taken down. Never together with fGate.
+    struct EndLock {
+        IOLock *mutex = nullptr;
+        void lock() { IOLockLock(mutex); }
+        void unlock() { IOLockUnlock(mutex); }
+    } fEndLock;
+    bool     fEnded = false;
     x1e_gpu::ClientFences fFences;
     bool enterCall();
     void leaveCall() { IORWLockUnlock(fGate); }
     void shutDown();
+    void takeDown();
     void releaseClientStorage();
     void publishVa(bool force);
     void dumpVaLocked(const char *why);
@@ -677,9 +685,10 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
     fClientId = __atomic_fetch_add(&gNextClientId, 1ULL, __ATOMIC_RELAXED);
     fLock = IOLockAlloc();
     fGate = IORWLockAlloc();
+    fEndLock.mutex = IOLockAlloc();
     fBos = static_cast<ClientBo *>(IOMallocZero(sizeof(ClientBo) * kMaxClientBos));
     fHandleIndex = static_cast<X1EHandleIndex *>(IOMallocZero(sizeof(X1EHandleIndex)));
-    if (!fLock || !fGate || !fBos || !fHandleIndex)
+    if (!fLock || !fGate || !fEndLock.mutex || !fBos || !fHandleIndex)
         return false;
     fHandleIndex->clear();
     // Assign a recyclable 1 GiB VA slice within 39-bit TTBR0 (slots 1..64) so
@@ -909,27 +918,30 @@ bool NativeAdrenoUserClient::enterCall()
 // left to do. Without this the GPU of a killed program ran into unmapped memory and needed a reset.
 void NativeAdrenoUserClient::shutDown()
 {
-    if (!fGate) return;
-    const bool again = __atomic_exchange_n(&fClosing, true, __ATOMIC_ACQ_REL);
+    if (!fGate || !fEndLock.mutex) return;
+    __atomic_store_n(&fClosing, true, __ATOMIC_RELEASE);
     x1eGpuWakeSubmitters();
     IORWLockWrite(fGate);
     IORWLockUnlock(fGate);
+    x1e_gpu::endOnce(fEndLock, fEnded, [this] { takeDown(); });
+}
+
+void NativeAdrenoUserClient::takeDown()
+{
     // From here on nobody else uses the client. The display need not wait for frames that will not come.
     closeFrameHolds(fClientId);
     const uint64_t begin = mach_absolute_time();
     const bool finished = x1eGpuDrainFences(fFences);
-    if (!again) {
-        uint64_t took = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time() - begin, &took);
-        __atomic_fetch_add(&gCloses, 1ULL, __ATOMIC_RELAXED);
-        if (!finished) __atomic_fetch_add(&gCloseGaveUp, 1ULL, __ATOMIC_RELAXED);
-        if (took >= 50000ULL) __atomic_fetch_add(&gCloseWaits, 1ULL, __ATOMIC_RELAXED);
-        uint64_t most = __atomic_load_n(&gCloseWaitMaxNs, __ATOMIC_RELAXED);
-        while (took > most && !__atomic_compare_exchange_n(&gCloseWaitMaxNs, &most, took, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-        }
-        if (took >= 1000000000ULL)
-            IOLog("[x1e-gpu] client %llu had to wait %llu ms for its work before it could go\n", fClientId, took / 1000000ULL);
+    uint64_t took = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - begin, &took);
+    __atomic_fetch_add(&gCloses, 1ULL, __ATOMIC_RELAXED);
+    if (!finished) __atomic_fetch_add(&gCloseGaveUp, 1ULL, __ATOMIC_RELAXED);
+    if (took >= 50000ULL) __atomic_fetch_add(&gCloseWaits, 1ULL, __ATOMIC_RELAXED);
+    uint64_t most = __atomic_load_n(&gCloseWaitMaxNs, __ATOMIC_RELAXED);
+    while (took > most && !__atomic_compare_exchange_n(&gCloseWaitMaxNs, &most, took, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
     }
+    if (took >= 1000000000ULL)
+        IOLog("[x1e-gpu] client %llu had to wait %llu ms for its work before it could go\n", fClientId, took / 1000000ULL);
     cleanupAllBos();
 }
 
@@ -946,6 +958,10 @@ void NativeAdrenoUserClient::free()
     if (fGate) {
         IORWLockFree(fGate);
         fGate = nullptr;
+    }
+    if (fEndLock.mutex) {
+        IOLockFree(fEndLock.mutex);
+        fEndLock.mutex = nullptr;
     }
     IOUserClient::free();
 }
@@ -1986,7 +2002,7 @@ static int x1eGpuOppSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
     return 0;
 }
 
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_sync, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_sync, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&x1e_gpu::gX1ESurfaceSync), (0 << 16) | 1, x1eGpuDcvsSysctl, "I",
                   "locking an IOSurface for the CPU waits for the GPU writes to it (0=off, 1=on)");
 
@@ -2009,27 +2025,27 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_max_opp,
                   const_cast<int32_t *>(&gX1EGpuMaxOpp), 0, x1eGpuOppSysctl, "I",
                   "GPU OPP ceiling including wake votes (0=unlimited)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_opp_lock,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuOppLock), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E P-2: lock GPU OPP (0=auto DCVS, 1..effMaxOpp=fixed OPP)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_dcvs_target,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuDcvsTarget), (10 << 16) | 90,
                   x1eGpuDcvsSysctl, "I",
                   "X1E P-2: GPU DCVS target utilization percent (10..90)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_dcvs_swap_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuDcvsSwapOpp), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E P-2: minimum GPU OPP during active swaps (0=off, 1..effMaxOpp)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_anim_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuAnimOpp), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E 5.36: minimum GPU OPP during sustained >=25fps animations (0=off, 1..effMaxOpp)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_compute_boost,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuComputeBoost), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E B4: compute DCVS floor OPP on compute submits (0=off, 1..effMaxOpp)");
@@ -2063,12 +2079,12 @@ static int x1eGpuPreemptAgingSysctl(struct sysctl_oid *oidp, void *arg1, int arg
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuPreemptModeSysctl, "I",
                   "X1E 4.52: dual-ring GPU preemption mode (0=off, 1=low-bg, 2=ws-ring0)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt_aging_us,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuPreemptAgingSysctl, "I",
                   "X1E 4.52: Ring 1 anti-starvation aging threshold in us (1000..500000)");
@@ -2109,7 +2125,7 @@ static int x1eGpu2mPagesSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_2m_pages,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpu2mPagesSysctl, "I",
                   "X1E M1: GPU SMMU CB0 2 MiB L2 block pages (0=off, 1=on)");
@@ -2129,7 +2145,7 @@ static int x1eGpuTlbVaSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_tlb_va,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuTlbVaSysctl, "I",
                   "X1E 5.12: GPU SMMU CB0 per-VA TLBIVAL for <=1 MiB unmaps (0=TLBIALL, 1=TLBIVAL)");
@@ -2149,7 +2165,7 @@ static int x1eGpuLlccSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_llcc,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuLlccSysctl, "I",
                   "X1E Wave2: GPU GBIF_SCACHE_CNTL0/1 LLCC SCID=9 tagging (0=off, 1=on)");
@@ -2269,13 +2285,13 @@ static int x1eGpuTlbBatchSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_tlb_batch,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuTlbBatchSysctl, "I",
                   "X1E Route 2: bounded deferred CB0 TLB invalidation batching (0=off, 1=on, 2=not for imports without an IOSurface)");
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_contig2m_alloc,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuContig2mAlloc), (0 << 16) | 1,
                   x1eGpuDcvsSysctl, "I",
                   "X1E Route 2: synchronous 2 MiB contiguous BO alloc attempt (0=off, 1=on)");
@@ -2296,7 +2312,7 @@ static int x1eGpuOcMaxOppSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_oc_max_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuOcMaxOppSysctl, "I",
                   "X1E Route 2: optional GPU OC ceiling OPP (0=fuse-safe, 11..cmdDbMaxOpp)");

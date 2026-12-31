@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "X1EClientDrain.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -67,5 +70,25 @@ int main()
     DrainWatch watch;
     CHECK(!watch.expired(0, 1, 1, false) && !watch.expired(9000000, 1, 1, true) && !watch.expired(9050000, 1, 1, false));
     CHECK(!watch.expired(3600000000ULL, 1, 1, true) && !watch.expired(3600050000ULL, 1, 1, false));
+
+    // Two sides end a client at a time: the work is done once, and nobody gets past it before it is done.
+    for (int round = 0; round < 200; round++) {
+        std::mutex lock;
+        bool ended = false;
+        std::atomic<int> begun{0}, finished{0}, early{0};
+        const auto end = [&] {
+            x1e_gpu::endOnce(lock, ended, [&] {
+                begun++;
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                finished++;
+            });
+            if (finished != 1) early++;
+        };
+        std::thread close(end), stop(end);
+        close.join();
+        stop.join();
+        end();      // stop() long after clientClose(), the normal case
+        CHECK(begun == 1 && finished == 1 && !early && ended);
+    }
     std::puts("test_client_drain: ALL PASSED");
 }

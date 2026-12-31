@@ -2978,6 +2978,31 @@ static IOReturn fenceResult(uint32_t fence, uint32_t ring, uint32_t epochBefore)
     return lost ? kIOReturnTimeout : kIOReturnSuccess;
 }
 
+// A wait of 100 ms or more ended without the fence. With gCp.lock the power stays as it is: somebody else may be putting the GPU
+// to sleep or be resetting it after the same hang, and a read of GX without power resets the machine.
+static void noteWaitTimeout(uint32_t target, uint64_t timeoutNs)
+{
+    __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);   // not a fault
+    IOLockLock(gCp.lock);
+    {
+        X1EGpuGxUse gx;
+        const bool asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
+        const auto reg = [on = gx.on && !asleep](uint32_t dw) { return on ? gpuRd(gCp.gpu, dw) : 0u; };
+        const auto smmu = [asleep](uint32_t off) { return asleep ? 0u : rd32(gCp.smmu, gCp.cb0Off + off); };
+        uint32_t r = 0u;
+        const uint32_t done = readDoneForFence(target, &r);
+        IOLog("[x1e-gpu] WaitFence TIMEOUT r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x irq=%llu/%llu slow=%llu (slumber=%d gx=%d)\n",
+              r, target, done, gCp.memptrs[r].cpu[0], gCp.wptr[r], reg(kRegRbbmStatus), reg(kRegCpHwFault), smmu(0x58u),
+              static_cast<unsigned long long>(smmu(0x60u) | (static_cast<uint64_t>(smmu(0x64u)) << 32)), smmu(0x68u),
+              static_cast<unsigned long long>(gCp.irqTotal), static_cast<unsigned long long>(gCp.irqFence),
+              static_cast<unsigned long long>(gCp.slowWaits), asleep, gx.on);
+    }
+    if (timeoutNs >= 500000000ULL && gCp.recoverEnabled &&
+        static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0 && !recoverHungGpuLocked("fence timeout"))
+        markContextLostLocked();
+    IOLockUnlock(gCp.lock);
+}
+
 IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs, bool tellLost)
 {
     if (!gCp.ready) return kIOReturnNotReady;
@@ -3015,31 +3040,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs, bool tellLost)
             if (static_cast<int32_t>(done - target) >= 0)
                 return result();
             if (mach_absolute_time() >= deadline) {
-                if (timeoutNs >= 100000000ULL) {
-                    __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);
-                    uint32_t fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
-                    uint64_t far = static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x60u)) |
-                                   (static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x64u)) << 32);
-                    uint32_t fsynr0 = rd32(gCp.smmu, gCp.cb0Off + 0x68u);
-                    X1EGpuGxUse gx;
-                    const bool asleep = !gx.on;
-                    IOLog("[x1e-gpu] WaitFence(IRQ) TIMEOUT r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x irq=%llu/%llu slow=%llu (slumber=%d)\n",
-                          ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
-                          asleep ? 0u : gpuRd(gCp.gpu, kRegRbbmStatus),
-                          asleep ? 0u : gpuRd(gCp.gpu, kRegCpHwFault),
-                          fsr, static_cast<unsigned long long>(far), fsynr0,
-                          static_cast<unsigned long long>(gCp.irqTotal),
-                          static_cast<unsigned long long>(gCp.irqFence),
-                          static_cast<unsigned long long>(gCp.slowWaits),
-                          asleep ? 1 : 0);
-                    if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
-                        IOLockLock(gCp.lock);
-                        if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0 &&
-                            !recoverHungGpuLocked("fence-timeout-irq"))
-                            markContextLostLocked();
-                        IOLockUnlock(gCp.lock);
-                    }
-                }
+                if (timeoutNs >= 100000000ULL) noteWaitTimeout(target, timeoutNs);
                 return kIOReturnTimeout;
             }
 
@@ -3090,24 +3091,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs, bool tellLost)
         if (static_cast<int32_t>(done - target) >= 0)
             return result();
         if (mach_absolute_time() >= deadline) {
-            if (timeoutNs >= 100000000ULL) {
-                __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);   // not a fault, see the IRQ path
-                X1EGpuGxUse gx;
-                const bool asleep = !gx.on;
-                IOLog("[x1e-gpu] WaitFence TIMEOUT r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x (slumber=%d)\n",
-                      ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
-                      asleep ? 0u : gpuRd(gCp.gpu, kRegRbbmStatus),
-                      asleep ? 0u : gpuRd(gCp.gpu, kRegCpHwFault),
-                      rd32(gCp.smmu, gCp.cb0Off + 0x58u),
-                      asleep ? 1 : 0);
-                if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
-                    IOLockLock(gCp.lock);
-                    if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0 &&
-                        !recoverHungGpuLocked("fence-timeout-poll"))
-                        markContextLostLocked();
-                    IOLockUnlock(gCp.lock);
-                }
-            }
+            if (timeoutNs >= 100000000ULL) noteWaitTimeout(target, timeoutNs);
             return kIOReturnTimeout;
         }
         if (waitedUs < 250ULL) {
