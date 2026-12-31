@@ -133,6 +133,216 @@ kernel void advance(threadgroup uint *v [[threadgroup(3)]], threadgroup uint *w 
     w[i] = v[255 - i] + 2000;
 }
 )";
+// Keep the layout shaders separate so that a frontend diagnostic here does
+// not hide the results of the other tile tests.
+static NSString *layoutSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Inner { half2 h; float f; };
+// grid is a row-major 2x2 matrix. On M1 Pro, three overlapping layout_edit
+// draws intermittently lose one edit. This was seen with all three layouts
+// tried, including a full view. The cause is unknown. Adreno X1-85 passes.
+// Only --nested-edits runs that case, with the same exact checks.
+struct Deep { uchar tag; Inner in[2]; ushort tail; short grid[4]; };
+// Apple GPUs allow 64 bytes per sample. The color attachment and the rounding
+// to the alignment of the structure count too, so use at most 48 bytes here.
+struct Master {
+ char lead [[raster_order_group(0)]];
+ Deep deep [[raster_order_group(0)]];
+ packed_short3 trio [[raster_order_group(0)]];
+ bool odd [[raster_order_group(0)]];
+ uint last [[user(id),raster_order_group(0)]];
+};
+static_assert(sizeof(Master)==48,"unexpected nested imageblock size");
+// The nested member follows a scalar and all offsets differ from Master.
+struct View { uint renamed [[user(id)]]; bool odd; Deep deep; };
+struct Full { half4 pixel [[color(0)]]; Master data [[imageblock_data(Master)]]; };
+struct Edited { half4 pixel [[color(0)]]; View data [[imageblock_data(Master)]]; };
+vertex float4 layout_vertex(uint i [[vertex_id]]) {return float4(i==1?3:-1,i==2?3:-1,0,1);}
+fragment Full layout_init(float4 pos [[position]], constant uint &base [[buffer(0)]]) {
+ int x=int(pos.x),y=int(pos.y),id=x+64*y;
+ Full o;
+ o.pixel=half4(0);
+ o.data.lead=char(x-20);
+ o.data.deep.tag=uchar(id*7+3);
+ for(int k=0;k<2;k++) {
+  o.data.deep.in[k].h=half2(half(x)+0.5h*k,-half(y)-0.25h*k);
+  o.data.deep.in[k].f=float(id)*0.5f+1000*k;
+ }
+ o.data.deep.tail=ushort(id*13+5);
+ for(int i=0;i<2;i++) for(int j=0;j<2;j++) o.data.deep.grid[2*i+j]=short(id+100*i+10*j-500);
+ o.data.trio=packed_short3(short(x-20),short(3*y),short(-id));
+ o.data.odd=((x^y)&1)!=0;
+ o.data.last=base+uint(id);
+ return o;
+}
+fragment Edited layout_edit(View in [[imageblock_data(Master)]], constant uint &amount [[buffer(1)]]) {
+ Edited o;
+ o.pixel=half4(0);
+ o.data=in;
+ o.data.renamed+=amount;
+ o.data.deep.tag=in.deep.tag^uchar(255);
+ o.data.deep.in[1].h.x+=2.0h;
+ o.data.deep.tail+=3;
+ o.data.deep.grid[3]-=7;
+ o.data.odd=!in.odd;
+ return o;
+}
+kernel void layout_poke(imageblock<Master,imageblock_layout_explicit> block,
+ ushort2 lid [[thread_position_in_threadgroup]]) {
+ auto p=block.data(lid);
+ Deep copy=p->deep;
+ copy.tag+=1;
+ p->deep=copy;
+ p->deep.in[lid.x&1].f+=8;
+ p->deep.grid[2*(lid.y&1)+((lid.x>>1)&1)]+=1000;
+ p->trio[1]=short(p->trio[1]-1);
+ p->odd=!p->odd;
+}
+kernel void layout_dump(imageblock<Master,imageblock_layout_explicit> block,
+ ushort2 lid [[thread_position_in_threadgroup]],uint2 pos [[thread_position_in_grid]], device int *out [[buffer(0)]]) {
+ if(pos.x>=37||pos.y>=29)return;
+ auto p=block.data(lid);
+ device int *v=out+19*(pos.x+37*pos.y);
+ v[0]=p->lead;
+ v[1]=p->deep.tag;
+ for(int k=0;k<2;k++) {
+  v[2+3*k]=int(float(p->deep.in[k].h.x)*4);
+  v[3+3*k]=int(float(p->deep.in[k].h.y)*4);
+  v[4+3*k]=int(p->deep.in[k].f*2);
+ }
+ v[8]=p->deep.tail;
+ for(int i=0;i<4;i++) v[9+i]=p->deep.grid[i];
+ for(int i=0;i<3;i++) v[13+i]=p->trio[i];
+ v[16]=p->odd?1:0;
+ v[17]=int(p->last);
+ v[18]=block.get_width();
+}
+fragment half4 layout_show(Master in [[imageblock_data(Master)]]) {
+ return half4(float4(in.deep.tag,int(in.deep.grid[3])&255,int(in.trio[2])&255,in.last&255)/255.f);
+}
+
+// Pixel storage has component alignment, so these offsets are mixed. The
+// formats are split over two imageblocks to stay within 64 bytes per sample.
+struct Pixels {
+ r8unorm<half> a [[raster_order_group(0)]];
+ rgba8snorm<half4> b [[raster_order_group(0)]];
+ r8snorm<half> c [[raster_order_group(0)]];
+ rg8unorm<half2> d [[raster_order_group(0)]];
+ rg8snorm<half2> e [[raster_order_group(0)]];
+ srgba8unorm<half4> f [[raster_order_group(0)]];
+ r16unorm<float> g [[raster_order_group(0)]];
+ r16snorm<float> h [[raster_order_group(0)]];
+ rg16unorm<float2> i [[raster_order_group(0)]];
+ rg16snorm<float2> j [[raster_order_group(0)]];
+ rg11b10f<half3> n [[raster_order_group(0)]];
+ rgba8unorm<half4> p [[raster_order_group(0)]];
+ uint id [[raster_order_group(0)]];
+};
+// The alignment of float3 gives this structure and its view explicit padding
+// at the end, which has no metadata.
+struct Wide {
+ rgba16unorm<float4> k [[raster_order_group(0)]];
+ rgba16snorm<float4> l [[raster_order_group(0)]];
+ float3 wide [[raster_order_group(0)]];
+ rgb10a2<half4> m [[raster_order_group(0)]];
+ rgb9e5<half3> o [[raster_order_group(0)]];
+};
+static_assert(sizeof(Pixels)==40 && sizeof(Wide)==48,"unexpected pixel imageblock size");
+struct PixelView { rg11b10f<half3> n; rgba8unorm<half4> p; };
+struct WideView { float3 wide; rgb9e5<half3> o; };
+struct PixelRaw {
+ r8unorm<half> a; rgba8snorm<half4> b; r8snorm<half> c; rg8unorm<half2> d; rg8snorm<half2> e;
+ srgba8unorm<half4> f; r16unorm<float> g; r16snorm<float> h; rg16unorm<float2> i; rg16snorm<float2> j;
+ rg11b10f<half3> n; rgba8unorm<half4> p; uint id;
+};
+struct WideRaw {
+ rgba16unorm<float4> k; rgba16snorm<float4> l; packed_float3 wide; rgb10a2<half4> m; rgb9e5<half3> o;
+};
+struct PixelOut { half4 pixel [[color(0)]]; Pixels data [[imageblock_data(Pixels)]]; };
+struct PixelEdit { half4 pixel [[color(0)]]; PixelView data [[imageblock_data(Pixels)]]; };
+struct WideOut { half4 pixel [[color(0)]]; Wide data [[imageblock_data(Wide)]]; };
+struct WideEdit { half4 pixel [[color(0)]]; WideView data [[imageblock_data(Wide)]]; };
+fragment PixelOut pixels_init(float4 pos [[position]]) {
+ float x=floor(pos.x),y=floor(pos.y),id=x+64*y;
+ PixelOut o;
+ o.pixel=half4(0);
+ o.data.a=half(7*x/255.f);
+ o.data.b=half4(float4(3*x-54,-4*y,127,-127)/127.f);
+ o.data.c=half((4*y-56)/127.f);
+ o.data.d=half2(float2(x,8*y)/255.f);
+ o.data.e=half2(float2(-x,y)/127.f);
+ o.data.f=half4(0.015h,0.25h,0.75h,half(5*x/255.f));
+ o.data.g=17*id/65535.f;
+ o.data.h=-9*id/32767.f;
+ o.data.i=float2(3*id,65535-id)/65535.f;
+ o.data.j=float2(100*x-1800,-32767)/32767.f;
+ o.data.n=half3(half(x),half(y)*0.5h,1.5h);
+ o.data.p=half4(float4(5*x,6*y,128,255)/255.f);
+ o.data.id=uint(id);
+ return o;
+}
+fragment WideOut wide_init(float4 pos [[position]]) {
+ float x=floor(pos.x),y=floor(pos.y),id=x+64*y;
+ WideOut o;
+ o.pixel=half4(0);
+ o.data.k=float4(id,2*id,5*id,65535)/65535.f;
+ o.data.l=float4(-id,id,32767,x-18)/32767.f;
+ o.data.wide=float3(id,-2*id-1,0.25f);
+ o.data.m=half4(half3(float3(20*x,30*y,1023)/1023.f),half(2/3.f));
+ o.data.o=half3(half(x)+1.0h,half(y)*0.5h,3.0h);
+ return o;
+}
+fragment PixelEdit pixels_edit(PixelView in [[imageblock_data(Pixels)]]) {
+ half3 n=in.n;
+ half4 p=in.p;
+ PixelEdit o;
+ o.pixel=p;
+ o.data.n=n.zyx;
+ o.data.p=p.wzyx;
+ return o;
+}
+fragment WideEdit wide_edit(WideView in [[imageblock_data(Wide)]]) {
+ half3 shared=in.o;
+ WideEdit o;
+ o.pixel=half4(0);
+ o.data.wide=in.wide.zxy;
+ o.data.o=shared.zyx;
+ return o;
+}
+kernel void pixels_dump(imageblock<Pixels,imageblock_layout_explicit> block,
+ ushort2 lid [[thread_position_in_threadgroup]],uint2 pos [[thread_position_in_grid]],
+ device PixelRaw *out [[buffer(0)]]) {
+ if(pos.x>=37||pos.y>=29)return;
+ auto s=block.data(lid);
+ device PixelRaw *r=out+pos.x+37*pos.y;
+ half a=s->a; r->a=a;
+ half4 b=s->b; r->b=b;
+ half c=s->c; r->c=c;
+ half2 d=s->d; r->d=d;
+ half2 e=s->e; r->e=e;
+ half4 f=s->f; r->f=f;
+ float g=s->g; r->g=g;
+ float h=s->h; r->h=h;
+ float2 i=s->i; r->i=i;
+ float2 j=s->j; r->j=j;
+ half3 n=s->n; r->n=n;
+ half4 p=s->p; r->p=p;
+ r->id=s->id;
+}
+kernel void wide_dump(imageblock<Wide,imageblock_layout_explicit> block,
+ ushort2 lid [[thread_position_in_threadgroup]],uint2 pos [[thread_position_in_grid]],
+ device WideRaw *out [[buffer(0)]]) {
+ if(pos.x>=37||pos.y>=29)return;
+ auto s=block.data(lid);
+ device WideRaw *r=out+pos.x+37*pos.y;
+ float4 k=s->k; r->k=k;
+ float4 l=s->l; r->l=l;
+ float3 wide=s->wide; r->wide=packed_float3(wide);
+ half4 m=s->m; r->m=m;
+ half3 o=s->o; r->o=o;
+}
+)";
 static bool test(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, int mode, bool fragment = false) {
     constexpr int W = 37, H = 25;
     auto p = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -638,6 +848,294 @@ static bool fragmentIB(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> 
     printf("explicit fragments mode %d mismatch %d\n", mode, bad);
     return !bad;
 }
+static id<MTLRenderPipelineState> layoutPipeline(id<MTLDevice> d, id<MTLLibrary> lib, NSString *name, bool tile) {
+    NSError *error = nil;
+    id<MTLRenderPipelineState> state = nil;
+    auto f = [lib newFunctionWithName:name];
+    if (tile) {
+        auto t = [MTLTileRenderPipelineDescriptor new];
+        t.tileFunction = f;
+        t.rasterSampleCount = 1;
+        t.threadgroupSizeMatchesTileSize = YES;
+        t.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        state = [d newRenderPipelineStateWithTileDescriptor:t
+                                                    options:MTLPipelineOptionNone
+                                                 reflection:nil
+                                                      error:&error];
+    } else {
+        auto r = [MTLRenderPipelineDescriptor new];
+        r.vertexFunction = [lib newFunctionWithName:@"layout_vertex"];
+        r.fragmentFunction = f;
+        r.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        state = [d newRenderPipelineStateWithDescriptor:r error:&error];
+    }
+    if (!state)
+        NSLog(@"%@ %@", name, error);
+    return state;
+}
+static MTLRenderPassDescriptor *layoutPass(id<MTLDevice> d, unsigned width, unsigned height) {
+    auto p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.tileWidth = 16;
+    p.tileHeight = 16;
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                 width:width
+                                                                height:height
+                                                             mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    auto a = p.colorAttachments[0];
+    a.texture = [d newTextureWithDescriptor:td];
+    a.loadAction = MTLLoadActionClear;
+    a.storeAction = MTLStoreActionStore;
+    return p;
+}
+// The largest imageblockSampleLength of a render pass on Apple GPUs. Without
+// API validation a larger pass is dropped silently, so check it explicitly.
+static constexpr NSUInteger maxSampleBytes = 64;
+// Check every nested leaf after full and partial fragment writes. Edge tiles
+// are 5 pixels wide and 13 high. Mode 1 edits a region through a reordered
+// view, mode 2 edits all pixels in a kernel with dynamic array indices.
+static bool nestedLayout(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, int mode) {
+    constexpr int W = 37, H = 29, N = 19;
+    auto init = layoutPipeline(d, lib, @"layout_init", false), dump = layoutPipeline(d, lib, @"layout_dump", true),
+         show = layoutPipeline(d, lib, @"layout_show", false);
+    auto edit = mode ? layoutPipeline(d, lib, mode == 1 ? @"layout_edit" : @"layout_poke", mode == 2) : init;
+    if (!init || !dump || !show || !edit)
+        return false;
+    auto p = layoutPass(d, W, H);
+    p.imageblockSampleLength = init.imageblockSampleLength;
+    if (init.imageblockSampleLength < 48 || init.imageblockSampleLength > maxSampleBytes ||
+        dump.imageblockSampleLength != init.imageblockSampleLength ||
+        show.imageblockSampleLength != init.imageblockSampleLength ||
+        edit.imageblockSampleLength != init.imageblockSampleLength) {
+        printf("nested layout lengths %lu %lu %lu %lu\n", init.imageblockSampleLength, edit.imageblockSampleLength,
+               dump.imageblockSampleLength, show.imageblockSampleLength);
+        return false;
+    }
+    // One extra record detects writes past the last visible pixel.
+    auto out = [d newBufferWithLength:(W * H + 1) * N * 4 options:MTLResourceStorageModeShared];
+    memset(out.contents, 0x5a, out.length);
+    auto cb = [q commandBuffer];
+    auto e = [cb renderCommandEncoderWithDescriptor:p];
+    unsigned base = 70000, amount = 19;
+    [e setRenderPipelineState:init];
+    [e setFragmentBytes:&base length:4 atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (mode == 1) {
+        [e setRenderPipelineState:edit];
+        [e setFragmentBytes:&amount length:4 atIndex:1];
+        [e setScissorRect:MTLScissorRect{5, 3, 30, 24}];
+        for (int i = 0; i < 3; i++)
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e setScissorRect:MTLScissorRect{0, 0, W, H}];
+    } else if (mode == 2) {
+        [e setRenderPipelineState:edit];
+        [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    }
+    [e setRenderPipelineState:dump];
+    [e setTileBuffer:out offset:0 atIndex:0];
+    [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [e setRenderPipelineState:show];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"command %@", cb.error);
+        return false;
+    }
+    uint8_t bytes[H][W][4];
+    [p.colorAttachments[0].texture getBytes:bytes
+                                bytesPerRow:W * 4
+                                 fromRegion:MTLRegionMake2D(0, 0, W, H)
+                                mipmapLevel:0];
+    int bad = 0;
+    auto data = (const int32_t *)out.contents;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const int id = x + 64 * y, lx = x % 16, ly = y % 16;
+            const int n = mode == 1 && x >= 5 && x < 35 && y >= 3 && y < 27 ? 3 : 0;
+            const int k = mode == 2;
+            int want[N] = {x - 20, id * 7 + 3 + k, 4 * x, -4 * y, id, 4 * x + 2 + 8 * n, -4 * y - 1, id + 2000,
+                           id * 13 + 5 + 3 * n};
+            if (n & 1)
+                want[1] ^= 255;
+            want[1] &= 255;
+            want[4 + 3 * (lx & 1)] += 16 * k;
+            for (int i = 0; i < 4; i++)
+                want[9 + i] = id + 100 * (i / 2) + 10 * (i % 2) - 500;
+            want[12] -= 7 * n;
+            want[9 + 2 * (ly & 1) + (lx >> 1 & 1)] += 1000 * k;
+            want[13] = x - 20;
+            want[14] = 3 * y - k;
+            want[15] = -id;
+            want[16] = ((x ^ y) & 1) ^ (n & 1) ^ k;
+            want[17] = int(base) + id + int(amount) * n;
+            want[18] = 16;
+            auto v = data + N * (x + W * y);
+            for (int i = 0; i < N; i++)
+                if (v[i] != want[i] && bad++ < 4)
+                    printf("nested mode %d pixel %d,%d word %d got %d want %d\n", mode, x, y, i, v[i], want[i]);
+            const int color[4] = {want[1], want[12] & 255, want[15] & 255, want[17] & 255};
+            for (int i = 0; i < 4; i++)
+                if (bytes[y][x][i] != color[i] && bad++ < 4)
+                    printf("nested mode %d pixel %d,%d ch%d got %u want %d\n", mode, x, y, i, bytes[y][x][i],
+                           color[i]);
+        }
+    for (int i = 0; i < N; i++)
+        if (data[W * H * N + i] != 0x5a5a5a5a)
+            bad++;
+    printf("nested layout mode %d mismatches=%d\n", mode, bad);
+    return !bad;
+}
+// The CPU views of PixelRaw and WideRaw. Component alignment gives every member
+// but the packed 32-bit formats the alignment of one component.
+struct PixelBits {
+    uint8_t a;
+    int8_t b[4], c;
+    uint8_t d[2];
+    int8_t e[2];
+    uint8_t f[4];
+    uint16_t g;
+    int16_t h;
+    uint16_t i[2];
+    int16_t j[2];
+    uint32_t n;
+    uint8_t p[4];
+    uint32_t id;
+};
+struct WideBits {
+    uint16_t k[4];
+    int16_t l[4];
+    float wide[3];
+    uint32_t m, o;
+};
+static_assert(sizeof(PixelBits) == 40 && sizeof(WideBits) == 36, "unexpected pixel storage layout");
+// Encode a value which an unsigned float with 5 exponent bits holds exactly.
+static uint32_t smallFloat(float v, int mantissa) {
+    if (v == 0)
+        return 0;
+    int exponent;
+    float f = frexpf(v, &exponent);
+    return uint32_t(exponent + 14) << mantissa | uint32_t((f * 2 - 1) * (1 << mantissa));
+}
+static uint32_t sharedExponent(const float *v) {
+    int exponent;
+    frexpf(fmaxf(v[0], fmaxf(v[1], v[2])), &exponent);
+    uint32_t bits = uint32_t(exponent + 15) << 27;
+    for (int i = 0; i < 3; i++)
+        bits |= uint32_t(ldexpf(v[i], 9 - exponent)) << (9 * i);
+    return bits;
+}
+// Fill an imageblock of the given size, edit it through a partial view and
+// return the raw storage of each pixel, or nil after an error.
+static id<MTLBuffer> pixelStorage(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q, NSString *prefix,
+                                  size_t blockBytes, size_t rawBytes) {
+    constexpr int W = 37, H = 29;
+    auto init = layoutPipeline(d, lib, [prefix stringByAppendingString:@"_init"], false),
+         edit = layoutPipeline(d, lib, [prefix stringByAppendingString:@"_edit"], false),
+         dump = layoutPipeline(d, lib, [prefix stringByAppendingString:@"_dump"], true);
+    if (!init || !edit || !dump)
+        return nil;
+    auto p = layoutPass(d, W, H);
+    p.imageblockSampleLength = init.imageblockSampleLength;
+    if (init.imageblockSampleLength < blockBytes || init.imageblockSampleLength > maxSampleBytes ||
+        edit.imageblockSampleLength != init.imageblockSampleLength ||
+        dump.imageblockSampleLength != init.imageblockSampleLength) {
+        printf("%s layout lengths %lu %lu %lu\n", prefix.UTF8String, init.imageblockSampleLength,
+               edit.imageblockSampleLength, dump.imageblockSampleLength);
+        return nil;
+    }
+    auto out = [d newBufferWithLength:W * H * rawBytes options:MTLResourceStorageModeShared];
+    memset(out.contents, 0x5a, out.length);
+    auto cb = [q commandBuffer];
+    auto e = [cb renderCommandEncoderWithDescriptor:p];
+    [e setRenderPipelineState:init];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e setRenderPipelineState:edit];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e setRenderPipelineState:dump];
+    [e setTileBuffer:out offset:0 atIndex:0];
+    [e dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) {
+        NSLog(@"command %@", cb.error);
+        return nil;
+    }
+    return out;
+}
+static bool sameStorage(const char *name, int x, int y, const void *got, const void *want, size_t bytes, bool print) {
+    if (!memcmp(got, want, bytes))
+        return true;
+    auto g = (const uint8_t *)got, w = (const uint8_t *)want;
+    for (size_t i = 0; print && i < bytes; i++)
+        if (g[i] != w[i])
+            printf("%s storage %d,%d byte %zu got %02x want %02x\n", name, x, y, i, g[i], w[i]);
+    return false;
+}
+static bool pixelFormats(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLCommandQueue> q) {
+    constexpr int W = 37, H = 29;
+    auto pixels = pixelStorage(d, lib, q, @"pixels", 40, sizeof(PixelBits));
+    auto wide = pixelStorage(d, lib, q, @"wide", 48, sizeof(WideBits));
+    if (!pixels || !wide)
+        return false;
+    int bad = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const int id = x + 64 * y;
+            const float small[3] = {1.5f, y * 0.5f, float(x)}, shared[3] = {3.0f, y * 0.5f, x + 1.0f};
+            // Every member is set below. The two padding bytes before n keep
+            // the initial pattern of the buffer, as no kernel writes them.
+            PixelBits want;
+            memset(&want, 0x5a, sizeof(want));
+            want.a = 7 * x;
+            want.b[0] = 3 * x - 54;
+            want.b[1] = -4 * y;
+            want.b[2] = 127;
+            want.b[3] = -127;
+            want.c = 4 * y - 56;
+            want.d[0] = x;
+            want.d[1] = 8 * y;
+            want.e[0] = -x;
+            want.e[1] = y;
+            // sRGB codes of 0.015, 0.25 and 0.75. Alpha remains linear.
+            want.f[0] = 33;
+            want.f[1] = 137;
+            want.f[2] = 225;
+            want.f[3] = 5 * x;
+            want.g = 17 * id;
+            want.h = -9 * id;
+            want.i[0] = 3 * id;
+            want.i[1] = 65535 - id;
+            want.j[0] = 100 * x - 1800;
+            want.j[1] = -32767;
+            // The edit pass reverses these two members through a partial view.
+            want.n = smallFloat(small[0], 6) | smallFloat(small[1], 6) << 11 | smallFloat(small[2], 5) << 22;
+            want.p[0] = 255;
+            want.p[1] = 128;
+            want.p[2] = 6 * y;
+            want.p[3] = 5 * x;
+            want.id = id;
+            // This structure has no padding. Its edit pass rotates the vector
+            // and reverses the shared exponent color.
+            const WideBits wideWant = {
+                {uint16_t(id), uint16_t(2 * id), uint16_t(5 * id), 65535},
+                {int16_t(-id), int16_t(id), 32767, int16_t(x - 18)},
+                {0.25f, float(id), float(-2 * id - 1)},
+                20u * x | 30u * y << 10 | 1023u << 20 | 2u << 30,
+                sharedExponent(shared),
+            };
+            const int at = x + W * y;
+            if (!sameStorage("pixel", x, y, (const PixelBits *)pixels.contents + at, &want, sizeof(want), bad < 3))
+                bad++;
+            if (!sameStorage("wide", x, y, (const WideBits *)wide.contents + at, &wideWant, sizeof(wideWant), bad < 3))
+                bad++;
+        }
+    printf("explicit pixel formats mismatches=%d\n", bad);
+    return !bad;
+}
 static bool checkGroups(id<MTLBuffer> buf) {
     auto values = static_cast<const uint32_t *>(buf.contents);
     for (unsigned i = 0; i < 6; i++)
@@ -788,8 +1286,14 @@ static bool persistent(id<MTLDevice> d, id<MTLLibrary> lib, id<MTLFunction> firs
     printf("persistent tile mode %d mismatches=%d\n", mode, bad);
     return !bad;
 }
-int main() {
+int main(int argc, char **argv) {
     @autoreleasepool {
+        const bool nestedEdits = argc == 2 && !strcmp(argv[1], "--nested-edits");
+        if (argc != 1 && !nestedEdits) {
+            fprintf(stderr, "usage: %s [--nested-edits]\n", argv[0]);
+            return 2;
+        }
+        const int cases = nestedEdits ? 29 : 28;
         auto d = MTLCreateSystemDefaultDevice();
         auto q = [d newCommandQueue];
         NSError *err = nil;
@@ -819,8 +1323,19 @@ int main() {
         ok += smallFormats(d, lib, q);
         ok += addresses(d, lib, q, 16, 16);
         ok += addresses(d, lib, q, 0, 0);
-        printf("tile %s %d/25\n", d.name.UTF8String, ok);
-        printf("%d cases, %d failures\n", 25, 25 - ok);
-        return ok == 25 ? 0 : 1;
+        auto layouts = [d newLibraryWithSource:layoutSource options:nil error:&err];
+        if (!layouts)
+            NSLog(@"layout library %@", err);
+        for (int mode = 0; layouts && mode < 3; mode++)
+            @autoreleasepool {
+                // Mode 1 is not stable on M1 Pro, see struct Deep.
+                if (mode != 1 || nestedEdits)
+                    ok += nestedLayout(d, layouts, q, mode);
+            }
+        if (layouts)
+            ok += pixelFormats(d, layouts, q);
+        printf("tile %s %d/%d\n", d.name.UTF8String, ok, cases);
+        printf("%d cases, %d failures\n", cases, cases - ok);
+        return ok == cases ? 0 : 1;
     }
 }

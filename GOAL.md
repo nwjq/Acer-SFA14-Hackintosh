@@ -1,25 +1,53 @@
-# 宏碁 SFA14-11 · 上游更新
+# 宏碁 SFA14-11 · 补完 NativeMetal 图形驱动
 
-**2026 年 12 月 30 日，三批均已装机验证，第三批保留隔空投送，GPU 恢复原有自动调频。** 宏碁当前使用 [m708](docs/zh-CN/acer-sfa14-11.md#audio-init)、配套 Metal 插件和 X1EAudio 2.1。按批次查看[触控、图形与网络文件系统](docs/zh-CN/acer-sfa14-11.md#batch-1)、[耳机与 USB-C](docs/zh-CN/acer-sfa14-11.md#batch-2)、[GPU 与隔空投送](docs/zh-CN/acer-sfa14-11.md#batch-3)的实测范围。
+**2026 年 12 月 31 日，已按用户要求暂停。** 恢复时从下方未完成项继续。目标是在宏碁 X1E 的 Adreno X1-85 上补全可用的 Metal 功能，让应用能正确判断能力，并用实机结果持续验证。拟我表情是发现问题的场景之一。
 
-[目录与实机对照](docs/zh-CN/acer-workspace.md) · [实测记录](docs/zh-CN/acer-sfa14-11.md) · [长期验收清单](MILESTONES.md) · [开发约定](AGENTS.md)
+[实测与回退记录](docs/zh-CN/acer-sfa14-11.md) · [驱动补丁](tools/stage4-native-metal/patches/) · [测试程序](tools/stage4-native-metal/probes/) · [验证入口](tools/stage4-native-metal/verify-geometry.sh) · [工作区](docs/zh-CN/acer-workspace.md) · [开发约定](AGENTS.md)
 
-## 进度和验收
+## 当前进度
 
-| 批次 | 实际验证 | 尚未覆盖 |
+宏碁运行 macOS 27.3（26C62），项目在 `acer/sfa14-11` 分支维护，驱动基于 UniXNU/NativeMetal `f884d7e` 及本地补丁。以下结果来自宏碁，参考机为 Apple M1 Pro。
+
+| 范围 | 已验证的结果 | 还要做的事 |
 |---|---|---|
-| 1 · m701 | 触控板停顿及枚举通过。Metal 随机画面 64/64、ASTC 112/112、纹理拷贝 128/128。SMB、NFSv3 均通过本机挂载读写 | 真人拖动、Dock 和网页观感、外部 NAS 互通 |
-| 2 · m702，外屏跟进至 m704 | WCD9385 芯片、内置音频和睡醒正常。m703 实插外屏，m704 修复链路训练重试，带屏重启和睡醒均恢复 2560×1600、120 Hz 与供电 | 3.5 mm 耳麦实插暂缓。未做断电冷启动 |
-| 3 · m703，m705 恢复原策略 | 视频与界面混合时平均频率降至约 410 MHz，未测出节电。m705 恢复 m702 的自动策略，静音短测稳定在 550 MHz。系统分享面板可发现对端，AWDL 双向各 64 MiB 校验通过，Wi-Fi 同时联网 | 访达完整收发、首次配对、长期续航 |
+| 日常图形 | 拟我表情可渲染。27 个内置角色和 1 张默认人脸离屏对照通过，眉眼颜色已修正 | 登录窗口仍运行旧驱动。下次正常重启后核对锁屏实景 |
+| 几何与渲染 | 曲面细分、间接曲面绘制、重心坐标、可编程采样位置、光栅顺序组已通过相应测试 | 扩展网格和分块着色的适用范围，见下文 |
+| 纹理与计算 | 修复越界访问、立方体按面读写、多级纹理写入和部分视频格式，验证了 BF16、SIMD 组矩阵和不满组的调度 | 保留边界、格式转换及混合负载回归 |
+| 资源与执行 | 图形及计算的间接命令、二级参数缓冲、动态库、可见函数表和二进制归档均有实机用例 | 继续核对资源生命周期及多管线并用时的行为 |
 
-## 候选来源
+[能力探针](tools/stage4-native-metal/probes/geometry.mm)抽查 44 个布尔查询。宏碁开启 38 项，M1 Pro 开启 43 项，两者共同开启 37 项。宏碁单独开启深度边界测试。各项工作量差异很大，不能用查询比例估算整个驱动的完成度。
 
-- 第一批以 sqlsec 的 `287888c` 为对照。查 [触控间隔 #146](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/146)、[文件系统 #152](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/152)、[采样滤镜 #123](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/123)、[浏览器残块 #136](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/136) 和 [ASTC #202](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/202)。合入图形改动时核对 NativeMetal 的[串行写入顺序](https://github.com/UniXNU/NativeMetal/commit/e162c42b09488876d561613ec1917f41334bc88a)和[缓冲区特化信息](https://github.com/UniXNU/NativeMetal/commit/044b9cec85a499807ca2f9ea72fa6aacdbaef709)，保留本机已有修正。
-- 第二批对照同机型的 [WCD9385 耳机补丁](https://github.com/wsztdd-ui/hackintosh-sfa14-x1e/blob/562f1d113e3ffad428ab7494ca3c0c764451c7d8/patches/0023a-sfa14-11-wcd9385-headphone-full.patch)与 Linux 的 PS883x [上电延时](https://github.com/torvalds/linux/commit/1f9d65e06cab8736476b144401bf67db85e920c8)、[连接状态清理](https://github.com/torvalds/linux/commit/640d4a56958f9ff49ec2b1bba4f7f88dd1eedef8)。
-- 第三批对照一加的[负载分类](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/c457af4a146a926ff89837d91d87a1f9b753f421)、[视频与界面混合负载](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/3b47a26e7951103e2ed6e8d33bb5f15270974c6d)及 [AirDrop 与 Wi-Fi 共存 #120](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/120)。
+## 本次交接
 
-## 工作方式
+本次安装后运行 `verify-geometry.sh --all`。宏碁通过 4,307 项，M1 Pro 常规对照通过 4,128 项。两端使用各自的测试清单，包含下述专项，不重复累加。命令调度库另有 56 项单元测试通过。安装版本及回退命令见[实测记录](docs/zh-CN/acer-sfa14-11.md#本期体验进度)。本次只更换用户态 Metal 插件，未重启。
 
-沿用一个工作区和一条分支。每批先合入兼容改动，再集中构建、验证，能在同一次开机完成的项目一起验。每项记录是否采用、是否已装机、实测结果和遗留问题。阶段成果提交后推送，三批结束交一份汇总报告。
+### 网格着色
 
-[上一期功耗与体验目标](https://github.com/nwjq/Snapdragon-Hackintosh/blob/ec3415898129e41087d34b26746ce74161c1a2d1/GOAL.md)保留了同机 Windows 对照、测量条件和历史目标。功耗比较沿用同条件的 B 站页面、亮度、刷新率和供电状态，同时看流畅度和唤醒。过往记录按日期查阅。
+对象着色器可以读取 GPU 生成的三维间接调度参数，跳过对象，或让不同对象输出不同数量的网格。带对象阶段时，每次间接绘制最多支持 4,096 个对象组和 4 MiB 对象数据，预留 16 MiB 网格输出。无对象阶段的大型间接网格、网格间接命令列表、同一渲染过程中依赖前面绘制写入的数据仍需处理。
+
+### 分块着色
+
+单采样二维渲染可读写隐式及显式图像块，跨调度保留线程组内存，支持嵌套结构、数组、重排的局部视图及部分像素存储格式。多重采样、多层和可见性查询仍待补齐。
+
+M1 Pro 连续三次局部写入嵌套字段时仍有像素不符，宏碁通过同一用例。可用 `tile --nested-edits` 复现，原因待查。两端还单独记录了双像素读取的差异。
+
+### 管线归档
+
+网格及分块管线可以保存到归档，再从新进程载入并实际绘制。宏碁禁用普通磁盘缓存和冷编译后，23 项严格检查均通过。
+
+
+## 恢复后的优先级
+
+1. **网格与分块着色。** 对照仍缺的接口和边界用例，先补实际执行与数据正确性，再决定何时开启 `supportsMeshShaders`、`supportsTileShaders`。这两项目前都未向应用声明完整支持。
+2. **其余四项能力。** 分别核实稀疏纹理、可变速率光栅化、Metal 4 命令队列和光线追踪对硬件、内核接口及编译器的依赖。按应用需求和可实现性排序，记录适用范围及尚缺条件。
+3. **真实场景。** 对照系统界面、浏览器视频、图形应用和睡醒表现。锁屏头像空白已在旧版 AvatarKit 离屏路径复现，同一头像用新版能正确绘制。只在下次正常重启后确认登录窗口已载入新版并检查画面。保留现有用户头像。
+4. **上游整理。** 在本机验证稳定后，核对 UniXNU/NativeMetal 最新主线，分离可通用的修复、测试和宏碁特定适配，记录可提交上游的部分。
+
+## 怎样判断完成
+
+- 每项新增能力都要有可重复运行的真实 Metal 程序，核对输出内容和关键边界。用 M1 Pro 或独立预期值比较，列出两端差异及未覆盖场景。
+- 先单独加载候选版验证，再集中安装和回归。涉及编译器或共享执行路径时，从控制端运行 `bash tools/stage4-native-metal/verify-geometry.sh --all ssh HOST`。区分本次增量和上一次全量，记录版本、结果和可回退方式。
+- 对剩余能力逐项记录可用、部分实现、未实现或硬件限制及其依据。完成前要复查应用可见的能力声明、错误处理和实际使用效果。
+- 按用户分工，由 Claude Opus 5.6 High 承担具体实现、测试编写和修正。主控负责统筹、审查、实机验证和交付。本目标临时允许按负载使用隔离目录并行开发，集中合入同一条分支，统一操作测试机。只提交验证过的阶段成果并及时推送。
+
+[上一期上游更新及三批验收记录](https://github.com/nwjq/Snapdragon-Hackintosh/blob/f156f0ceeb6d4f5c21179b8193b39462a447e44e/GOAL.md) · [长期验收清单](MILESTONES.md)

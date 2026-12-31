@@ -1,0 +1,354 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2325,7 +2325,7 @@
+             !layout.bytes || layout.fields.empty() || tid >= cur_mod_->types.size())
+             return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "invalid fragment imageblock layout");
+         auto &st = cur_mod_->types[tid];
+-        if (st.kind != TypeKind::Struct || st.fields.size() != layout.fields.size() ||
++        if (st.kind != TypeKind::Struct || st.fields.size() < layout.fields.size() ||
+             (write && (!write->is_agg || write->agg.size() != st.fields.size())))
+             return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "incompatible fragment imageblock fields");
+         if (fragment_imageblock_bytes_ && fragment_imageblock_bytes_ != layout.bytes)
+@@ -2355,10 +2355,25 @@
+             read->is_agg = true;
+             read->agg.resize(st.fields.size());
+         }
++        size_t member = 0;
+         for (unsigned i = 0; i < st.fields.size(); ++i) {
+-            auto f = layout.fields[i];
+-            if (cur_mod_->type_size_bytes(st.fields[i]) != f.bytes)
+-                return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "packed fragment imageblock field");
++            const uint32_t at = cur_mod_->struct_field_offset(tid, i);
++            const uint32_t size = cur_mod_->type_size_bytes(st.fields[i]);
++            const bool named = member < layout.fields.size() && at == layout.fields[member].view_offset;
++            if (!named) {
++                // Clang can add explicit i8 padding which has no metadata. It
++                // must end before the next member and is never written back.
++                const AirType *pad = &cur_mod_->types[st.fields[i]];
++                if (pad->kind == TypeKind::Array) pad = &cur_mod_->types[pad->elem_type];
++                if (pad->kind != TypeKind::Integer || pad->bit_width != 8 ||
++                    (member < layout.fields.size() && at + size > layout.fields[member].view_offset))
++                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "unmatched fragment imageblock field");
++                if (read) read->agg[i] = make_zero_val(st.fields[i]);
++                continue;
++            }
++            const auto &f = layout.fields[member++];
++            if (size != f.bytes)
++                return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "fragment imageblock field size mismatch");
+             PointerRef ref{};
+             ref.kind = PtrKind::DeviceBuffer;
+             ref.metal_index = ref.desc_slot = slot;
+@@ -2368,6 +2383,8 @@
+             if (read && !lower_load(ref, st.fields[i], 1, read->agg[i])) return false;
+             if (write && !lower_store(ref, write->agg[i], 1)) return false;
+         }
++        if (member != layout.fields.size())
++            return fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "missing fragment imageblock field");
+         return true;
+     }
+     uint32_t fragment_imageblock_bytes_ = 0;
+@@ -6651,6 +6668,75 @@
+             v = resize_vec(v, nc);
+             out.ssa = bits == 16 && opts_.allow_fp16 ? nir_f2f16(&b_, v) : v;
+         }
++        return true;
++    }
++
++    // Pixel storage conversions with N equal components of M bits. Component
++    // zero is in the low bits. Return false if the name is another intrinsic.
++    bool lower_pixel_conversion(const std::string &name, const std::vector<AirVal> &args, AirVal &out) {
++        struct Format { const char *name; unsigned count, bits; bool sign, srgb; };
++        static const Format formats[] = {
++            {"unorm1x8.f", 1, 8, false, false},   {"snorm1x8.f", 1, 8, true, false},
++            {"unorm2x8.v", 2, 8, false, false},   {"snorm2x8.v", 2, 8, true, false},
++            {"unorm1x16.f", 1, 16, false, false}, {"snorm1x16.f", 1, 16, true, false},
++            {"unorm4x16.v", 4, 16, false, false}, {"snorm4x16.v", 4, 16, true, false},
++            {"unorm4x8.srgb.v", 4, 8, false, true},
++        };
++        const bool unpack = starts_with(name, "air.unpack.");
++        if ((!unpack && !starts_with(name, "air.pack.")) || args.empty() || !args[0].ssa) return false;
++        const std::string kind = name.substr(unpack ? 11 : 9);
++        const Format *f = nullptr;
++        for (const auto &it : formats)
++            if (starts_with(kind, it.name)) f = &it;
++        if (!f || args[0].ssa->num_components != (unpack ? 1 : f->count)) return false;
++        const unsigned total = f->count * f->bits, mask = (1u << f->bits) - 1;
++        const double limit = f->sign ? mask >> 1 : mask;
++        nir_def *v = args[0].ssa, *lanes[4], *words[2] = {};
++        if (unpack) {
++            if ((total == 64) != (v->bit_size == 64)) return false;
++            words[0] = total == 64 ? nir_unpack_64_2x32_split_x(&b_, v) : as_u32(v);
++            words[1] = total == 64 ? nir_unpack_64_2x32_split_y(&b_, v) : nullptr;
++            for (unsigned c = 0; c < f->count; ++c) {
++                const unsigned at = c * f->bits;
++                nir_def *w = words[at / 32];
++                if (f->sign) {
++                    w = nir_ishl_imm(&b_, w, 32 - f->bits - at % 32);
++                    w = nir_i2f32(&b_, nir_ishr(&b_, w, nir_imm_int(&b_, 32 - f->bits)));
++                    // The two most negative codes both represent -1.
++                    lanes[c] = nir_fmax(&b_, nir_fmul_imm(&b_, w, 1.0 / limit), nir_imm_float(&b_, -1.0f));
++                } else {
++                    w = nir_iand_imm(&b_, nir_ushr_imm(&b_, w, at % 32), mask);
++                    lanes[c] = nir_fmul_imm(&b_, nir_u2f32(&b_, w), 1.0 / limit);
++                }
++            }
++            v = f->count == 1 ? lanes[0] : nir_vec(&b_, lanes, f->count);
++            if (f->srgb) {
++                nir_def *rgb = nir_format_srgb_to_linear(&b_, nir_trim_vector(&b_, v, 3));
++                v = nir_vec4(&b_, nir_channel(&b_, rgb, 0), nir_channel(&b_, rgb, 1), nir_channel(&b_, rgb, 2),
++                             lanes[3]);
++            }
++            out.ssa = contains(name, "f16") && opts_.allow_fp16 ? nir_f2f16(&b_, v) : v;
++            return true;
++        }
++        if (v->bit_size == 16) v = nir_f2f32(&b_, v);
++        nir_def *rgb = f->srgb ? nir_format_linear_to_srgb(&b_, nir_trim_vector(&b_, v, 3)) : nullptr;
++        for (unsigned c = 0; c < f->count; ++c) {
++            nir_def *x = rgb && c < 3 ? nir_channel(&b_, rgb, c) : nir_channel(&b_, v, c);
++            if (f->sign) {
++                x = nir_fmax(&b_, nir_fmin(&b_, x, nir_imm_float(&b_, 1.0f)), nir_imm_float(&b_, -1.0f));
++                x = nir_f2i32(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, x, limit)));
++                x = nir_iand_imm(&b_, x, mask);
++            } else {
++                x = nir_f2u32(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, nir_fsat(&b_, x), limit)));
++            }
++            const unsigned at = c * f->bits;
++            x = nir_ishl_imm(&b_, x, at % 32);
++            words[at / 32] = words[at / 32] ? nir_ior(&b_, words[at / 32], x) : x;
++        }
++        out.ssa = total == 64   ? nir_pack_64_2x32_split(&b_, words[0], words[1])
++                  : total == 32 ? words[0]
++                  : total == 16 ? nir_u2u16(&b_, words[0])
++                                : nir_u2u8(&b_, words[0]);
+         return true;
+     }
+
+@@ -7320,6 +7406,24 @@
+             nir_def *a = nir_f2u32(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, nir_fsat(&b_, nir_channel(&b_, v, 3)), 3.0)));
+             out.ssa = nir_ior(&b_, nir_ior(&b_, r, nir_ishl_imm(&b_, g, 10)),
+                               nir_ior(&b_, nir_ishl_imm(&b_, bl, 20), nir_ishl_imm(&b_, a, 30)));
++            return true;
++        }
++        // This must precede the linear 4x8 forms, whose prefix also matches
++        // unorm4x8.srgb.
++        if (lower_pixel_conversion(name, args, out)) return true;
++        // Despite "unorm" in the AIR name, these are unsigned small floats.
++        const bool rg11 = contains(name, "pack.unorm.rg11b10f."), rgb9 = contains(name, "pack.unorm.rgb9e5.");
++        if ((rg11 || rgb9) && starts_with(name, "air.unpack.") && !args.empty() && args[0].ssa) {
++            nir_def *u = as_u32(args[0].ssa);
++            nir_def *v = rg11 ? nir_format_unpack_11f11f10f(&b_, u) : nir_format_unpack_r9g9b9e5(&b_, u);
++            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
++            return true;
++        }
++        if ((rg11 || rgb9) && starts_with(name, "air.pack.") && !args.empty() && args[0].ssa &&
++            args[0].ssa->num_components == 3) {
++            nir_def *v = args[0].ssa;
++            if (v->bit_size == 16) v = nir_f2f32(&b_, v);
++            out.ssa = rg11 ? nir_format_pack_11f11f10f(&b_, v) : nir_format_pack_r9g9b9e5(&b_, v);
+             return true;
+         }
+         if ((starts_with(name, "air.unpack.unorm.4x8.") || starts_with(name, "air.unpack.unorm4x8.")) &&
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -131,6 +131,52 @@
+     }
+ }
+
++struct ImageblockMember {
++    uint64_t offset = 0, size = 0, count = 0;
++    std::string type, name;
++    uint32_t nested = 0; // struct_type_info node, unique for each layout
++    uint32_t array = 0;  // array_type_info node
++};
++
++// Read only the direct members of an imageblock struct. A nested struct is one
++// member here because its LLVM type already describes the interior. AIR puts
++// air.struct_type_info before the member it describes, unlike other tags.
++bool parse_imageblock_members(const AirModule &mod, const AirMetadata &node, std::vector<ImageblockMember> &out) {
++    const auto &ops = node.operands;
++    uint32_t nested = 0;
++    for (size_t j = 0; j < ops.size();) {
++        std::string tag;
++        if (md_is_string(mod, ops[j], tag)) {
++            const AirMetadata *next = j + 1 < ops.size() ? get_md(mod, ops[j + 1]) : nullptr;
++            const bool type_info = tag == "air.struct_type_info" || tag == "air.array_type_info";
++            if (type_info && (!next || next->kind != MdKind::Node)) return false;
++            if (tag == "air.struct_type_info") {
++                nested = ops[j + 1];
++            } else if (tag == "air.array_type_info") {
++                if (out.empty()) return false;
++                out.back().array = ops[j + 1];
++            }
++            // Other tags, such as air.raster_order_group, may own a value.
++            j += type_info || tag == "air.raster_order_group" ? 2 : 1;
++            continue;
++        }
++        ImageblockMember m;
++        if (j + 4 >= ops.size() || !md_is_uint(mod, ops[j], m.offset) || !md_is_uint(mod, ops[j + 1], m.size) ||
++            !md_is_uint(mod, ops[j + 2], m.count) || !md_is_string(mod, ops[j + 3], m.type) ||
++            !md_is_string(mod, ops[j + 4], m.name))
++            return false;
++        // A zero count marks a member that is not an array. Check the bounds
++        // before multiplying; no imageblock is larger than 32 KiB.
++        if (!m.size || m.size > 32768 || m.offset > 32768 || m.count > 32768) return false;
++        if (m.count) m.size *= m.count;
++        m.nested = nested;
++        nested = 0;
++        out.push_back(std::move(m));
++        j += 5;
++    }
++    return !nested;
++}
++
+ // Map each field of a fragment's view to the matching field of the
+ // imageblock shared with tile kernels. AIR spells [[user]] names as user(...).
+ static AirImageblock parse_imageblock(const AirModule &mod, const AirMetadata &node, bool &ordered) {
+@@ -151,20 +197,22 @@
+         std::string tag;
+         if (md_is_string(mod, id, tag) && tag == "air.raster_order_group") ordered = true;
+     }
+-    std::vector<AirArgBufField> fields, view;
+-    parse_struct_type_info(mod, *master, 0, fields);
+-    parse_struct_type_info(mod, *layout, 0, view);
++    std::vector<ImageblockMember> fields, view;
++    if (!parse_imageblock_members(mod, *master, fields) || !parse_imageblock_members(mod, *layout, view)) return {};
+     for (const auto &a : view) {
+-        const AirArgBufField *found = nullptr;
++        const ImageblockMember *found = nullptr;
+         for (const auto &b : fields) {
+-            if (a.field_name != b.field_name || a.type_name != b.type_name || a.byte_size != b.byte_size)
++            // LLVM shares identical metadata nodes. Different nested nodes
++            // therefore mean different interiors, even if the names agree.
++            if (a.name != b.name || a.type != b.type || a.size != b.size || a.count != b.count ||
++                a.nested != b.nested || a.array != b.array)
+                 continue;
+-            if (found || !b.byte_size || b.byte_offset >= result.bytes || b.byte_size > result.bytes - b.byte_offset)
++            if (found || b.offset >= result.bytes || b.size > result.bytes - b.offset)
+                 return {};
+             found = &b;
+         }
+         if (!found) return {};
+-        result.fields.push_back({found->byte_offset, found->byte_size});
++        result.fields.push_back({uint32_t(a.offset), uint32_t(found->offset), uint32_t(found->size)});
+     }
+     return result;
+ }
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -20,7 +20,7 @@
+
+ namespace {
+
+-constexpr const char *kRevision = "air-to-nir-v88-x1e-tile-memory+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v89-x1e-image-layout+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -266,7 +266,9 @@
+ };
+
+ struct AirImageblock {
+-    struct Field { uint32_t offset, bytes; };
++    // One member of the shader's view, in view offset order. "offset" is its
++    // position in the master layout and "bytes" covers all array elements.
++    struct Field { uint32_t view_offset, offset, bytes; };
+     uint32_t bytes = 0;
+     std::vector<Field> fields;
+ };
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -1651,8 +1651,17 @@
+             return false;
+         };
+         let added = &self.ops[mark..];
+-        if !matches!(added.first(), Some(PlannedOp::BindComputePipeline { .. }))
+-            || !matches!(added.last(), Some(PlannedOp::DispatchCompute { .. }))
++        let movable = match added.last() {
++            Some(PlannedOp::DispatchCompute { .. }) => true,
++            // The command processor reads these arguments. Do not move that
++            // read before an earlier write in the same pass.
++            Some(PlannedOp::DispatchComputeIndirect { indirect_buffer, .. }) => {
++                self.patch_prepass_mark(indirect_buffer.id, indirect_buffer.id) != 0
++            }
++            _ => false,
++        };
++        if !movable
++            || !matches!(added.first(), Some(PlannedOp::BindComputePipeline { .. }))
+             || !added[1..added.len()-1].iter().all(|op| match op {
+                 PlannedOp::SetComputeBindless { .. }
+                 | PlannedOp::SetGraphicsConstants { stage: 5, .. }
+@@ -8225,6 +8234,67 @@
+         assert!(!plan.finish_patch_prepass(mark));
+     }
+
++    /// An indirect object draw: check the grid, run the objects, size the mesh
++    /// stage and run it. Each step reads arguments written by the previous one.
++    #[test]
++    fn prepass_chains_indirect_dispatches_in_order() {
++        use PlannedOp::*;
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        let args = NmResourceToken { id: 42, generation: 1, kind: 0, flags: 0 };
++        let grid = NmResourceToken { id: 43, ..args };
++        plan.dispatch_compute_slice([1; 3], [1; 3], None, &[(args, ACCESS_WRITE)], &[]);
++        plan.begin_render_pass(false).unwrap();
++        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++        for (step, offset) in [None, Some(0), None, Some(16)].into_iter().enumerate() {
++            let mark = plan.patch_prepass_mark(grid.id, args.id);
++            assert_ne!(mark, 0);
++            plan.ops.push(BindComputePipeline { pipeline: step as u32 });
++            if let Some(offset) = offset {
++                plan.dispatch_compute_indirect(grid, offset, [4, 1, 1], 0xFC, None, vec![], vec![])
++                    .unwrap();
++            } else {
++                plan.dispatch_compute_slice([1; 3], [32, 1, 1], None, &[(grid, ACCESS_WRITE)], &[]);
++            }
++            assert!(plan.finish_patch_prepass(mark));
++        }
++        plan.draw_primitives_indirect(PrimitiveType::TriangleList, grid, 32, 1, 16).unwrap();
++        plan.end_render_pass().unwrap();
++        // Every barrier must also cover the command processor's argument reads.
++        assert!(plan.ops.iter().all(|op| !matches!(op, ExplicitBarrier { .. }) || matches!(op,
++            ExplicitBarrier { flush_cache: true, invalidate_cache: true, fb_fetch_only: false, compute_only: false })));
++        assert!(matches!(plan.ops.as_slice(), [
++            DispatchCompute {..}, ExplicitBarrier {..},
++            BindComputePipeline { pipeline: 0 }, DispatchCompute {..}, ExplicitBarrier {..},
++            BindComputePipeline { pipeline: 1 }, DispatchComputeIndirect { indirect_offset: 0, .. }, ExplicitBarrier {..},
++            BindComputePipeline { pipeline: 2 }, DispatchCompute {..}, ExplicitBarrier {..},
++            BindComputePipeline { pipeline: 3 }, DispatchComputeIndirect { indirect_offset: 16, .. }, ExplicitBarrier {..},
++            BeginPass {..}, DrawPrimitives {..}, DrawPrimitivesIndirect { indirect_offset: 32, .. }, EndPass {..}
++        ]));
++    }
++
++    #[test]
++    fn prepass_rejects_unsafe_indirect_dispatches() {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        let grid = NmResourceToken { id: 43, generation: 1, kind: 0, flags: 0 };
++        plan.begin_render_pass(false).unwrap();
++        // Only the last command may be a dispatch.
++        let mark = plan.patch_prepass_mark(0, 0);
++        plan.ops.push(PlannedOp::BindComputePipeline { pipeline: 0 });
++        plan.dispatch_compute_indirect(grid, 0, [1; 3], 0xFC, None, vec![], vec![]).unwrap();
++        plan.dispatch_compute_slice([1; 3], [1; 3], None, &[], &[]);
++        assert!(!plan.finish_patch_prepass(mark));
++        // The arguments may be written earlier in this pass, even if the caller did not check.
++        plan.use_resource(grid, ACCESS_WRITE);
++        let mark = plan.patch_prepass_mark(0, 0);
++        assert_ne!(mark, 0);
++        plan.ops.push(PlannedOp::BindComputePipeline { pipeline: 0 });
++        plan.dispatch_compute_indirect(grid, 0, [1; 3], 0xFC, None, vec![], vec![]).unwrap();
++        assert!(!plan.finish_patch_prepass(mark));
++        // A rejected dispatch is not moved.
++        assert!(matches!(plan.ops[0], PlannedOp::BeginPass { .. }));
++        assert!(matches!(plan.ops.last(), Some(PlannedOp::DispatchComputeIndirect { .. })));
++    }
++
+     #[test]
+     fn patch_prepass_keeps_same_pass_writes_ordered() {
+         let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);

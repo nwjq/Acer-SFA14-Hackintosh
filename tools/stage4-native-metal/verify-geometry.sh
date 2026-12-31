@@ -115,8 +115,16 @@ if [ "$1" = check ]; then
     run strides 8 --recorded
 fi
 run tessellation 93 "$1" tessellation.bin
-run mesh 16
-run tile 25
+if [ "$1" = check ]; then
+    run mesh 31 limits
+else
+    run mesh 29
+fi
+if [ "$1" = check ]; then
+    run tile 29 --nested-edits
+else
+    run tile 28
+fi
 if [ "$1" = check ]; then
     run counters 8 strict
 else
@@ -144,11 +152,11 @@ run dynamic_libraries 28
 # The archive reader must run in a fresh process. In the extra Adreno pass,
 # prohibit cold AIR compilation and disable both the usual disk cache and
 # the optional dispatch-time workgroup specialization.
-run archives 8 store programs
+run archives 14 store programs
 if [ "$1" = check ]; then
-    NATIVE_METAL_AIR_CACHE_ONLY=1 NATIVE_METAL_DISABLE_DISK_CACHE=1 NATIVE_METAL_DISABLE_CS_TPG_SPEC=1 run archives 11 strict programs
+    NATIVE_METAL_AIR_CACHE_ONLY=1 NATIVE_METAL_DISABLE_DISK_CACHE=1 NATIVE_METAL_DISABLE_CS_TPG_SPEC=1 run archives 23 strict programs
 fi
-run archives 18 load programs
+run archives 37 load programs
 run amplification 116
 # Use application defaults. Barycentric also verifies partial coverage.
 if [ "$1" = check ]; then
