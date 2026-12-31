@@ -1,0 +1,57 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -63,6 +63,7 @@
+ #include "air_to_nir/X1EVisible.hpp"
+ #include "air_to_nir/X1EPatchTable.hpp"
+ #include "air_to_nir/X1ERateMap.hpp"
++#include "air_to_nir/X1EDeepStack.hpp"
+ #include "X1EMetalPackCache.hpp"
+ #include <os/log.h>
+ extern "C" uint32_t x1e_ws_trackA_flags(void);
+@@ -16954,6 +16955,36 @@ BOOL appendStitchedGraph(NMV2Function *fn, NSString *overrideSymbol, NSError **e
+ };
+ 
+ #if NM_V2_HAS_AIR_COMPILER
++// nm_air_compile() on a thread whose stack the compiler's recursion fits: the calling one when it has enough
++// left, else a deep one, which gets the thread-local requests that the compiler reads.
++static NmAirStatus nm_v2_air_compile_on_stack(NmAirCompiler *compiler, const NmAirCompileRequest *req,
++                                              NmAirCompiledShader *compiled) {
++    const bool here = x1e_deep_stack::remaining() >= x1e_deep_stack::enough;
++    if (here) {
++        const NmAirStatus status = nm_air_compile(compiler, req, compiled);
++        if (status != NM_AIR_ERR_STACK_DEPTH) return status;
++        nm_air_shader_free(compiled);
++    }
++    const auto *stage = x1e_stage::current();
++    auto *threadgroup = x1e_tg::current();
++    const auto *packed = x1e_packed::current();
++    NmAirStatus status = NM_AIR_ERR_OUT_OF_MEMORY;
++    auto compile = [&] {
++        @autoreleasepool {
++            x1e_stage::current() = stage;
++            x1e_tg::current() = threadgroup;
++            x1e_packed::current() = packed;
++            status = nm_air_compile(compiler, req, compiled);
++            x1e_stage::current() = nullptr;
++            x1e_tg::current() = nullptr;
++            x1e_packed::current() = nullptr;
++        }
++    };
++    if (!x1e_deep_stack::run([](void *c) { (*static_cast<decltype(compile) *>(c))(); }, &compile))
++        nm_v2_oslog_err("no thread for the shader compiler: fn=%s", req->function_name ? req->function_name : "?");
++    return status;
++}
++
+ // Runs nm_air_compile() on the device's compiler. Compiles of different shaders run at the same time: a compile
+ // only reads the compiler object, and Mesa's shared ir3_compiler and glsl type table lock themselves.
+ static NmAirStatus nm_v2_air_compile(NMV2DeviceState *st, const NmAirCompileRequest *req,
+@@ -16973,7 +17004,7 @@ static NmAirStatus nm_v2_air_compile(NMV2DeviceState *st, const NmAirCompileRequ
+         static std::mutex *oneAtATime = new std::mutex; // never destroyed, as the compile backlog
+         std::unique_lock<std::mutex> serial(*oneAtATime, std::defer_lock);
+         if (nm_v2_compile_one_at_a_time()) serial.lock();
+-        status = nm_air_compile(compiler, req, compiled);
++        status = nm_v2_air_compile_on_stack(compiler, req, compiled);
+     }
+     BOOL needArmTeardown = NO;
+     NMV2_AIR_COMPILER_LOCK(st) {

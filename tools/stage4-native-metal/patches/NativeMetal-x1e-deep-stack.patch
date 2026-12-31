@@ -1,0 +1,227 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EDeepStack.hpp b/cpp/air-to-nir/include/air_to_nir/X1EDeepStack.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/X1EDeepStack.hpp
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: MIT
++// Parts of the compiler recurse once per value of a dependency chain or per level of nesting (ir3_cp's instr_cp
++// is the deepest), so a shader of a few thousand instructions overflows the 512 KB of a GCD worker or a
++// secondary thread. Compiles of such callers run on a thread with a deep stack while the caller waits.
++#pragma once
++#include <cstddef>
++#include <pthread.h>
++
++namespace x1e_deep_stack {
++// A caller with less stack left than this compiles on a deep thread.
++inline constexpr size_t enough = 4u << 20;
++// Reserved, not committed: a deep thread uses only the pages its compiles reach.
++inline constexpr size_t deep = 128u << 20;
++// Stack to allow per NIR value of a shader. A level of instr_cp takes 96 bytes, and one value becomes a few
++// ir3 instructions; the deepest shaders of compile_stack take under 250 bytes per value.
++inline constexpr size_t bytes_per_value = 512;
++
++// Bytes left on the calling thread's stack. 0 when it runs on a stack that pthread does not know.
++inline size_t remaining() {
++    const pthread_t self = pthread_self();
++    const char *top = static_cast<const char *>(pthread_get_stackaddr_np(self));
++    const char *bottom = top - pthread_get_stacksize_np(self);
++    const char *here = static_cast<const char *>(__builtin_frame_address(0));
++    return here > bottom && here <= top ? static_cast<size_t>(here - bottom) : 0;
++}
++
++// Runs fn(context) on a deep thread at the caller's QoS and returns when it has. The thread has its own
++// thread-local state: fn has to install what it needs. False when no thread could be created.
++bool run(void (*fn)(void *), void *context);
++} // namespace x1e_deep_stack
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -47,6 +47,7 @@ typedef enum NmAirStatus {
+     NM_AIR_ERR_BACKEND_UNAVAILABLE      = -14,
+     NM_AIR_ERR_OUT_OF_MEMORY            = -15,
+     NM_AIR_ERR_MISSING_STAGE_INPUT      = -16,
++    NM_AIR_ERR_STACK_DEPTH              = -17, // the shader is too deep for the calling thread's stack
+ } NmAirStatus;
+ 
+ enum NmAirCompileFlags {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir_internal.hpp"
+ #include "air_to_nir/mtlb_parser.hpp"
++#include "air_to_nir/X1EDeepStack.hpp"
+ #include "compiler/nir/nir_control_flow.h"
+ #include "util/hash_table.h"
+ #include "util/half_float.h"
+@@ -1047,6 +1048,23 @@ bool count_ssa_def_cb(nir_def *def, void *state) {
+     return true;
+ }
+ 
++// The passes below recurse, at worst once per value. Refuse a shader whose depth the calling thread's stack
++// cannot take; the caller may try again on a deeper one.
++bool exceeds_stack(const nir_shader *nir, std::string &detail) {
++    uint64_t ndefs = 0u;
++    nir_foreach_function_impl(impl, nir) {
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++                nir_foreach_def(instr, count_ssa_def_cb, &ndefs);
++            }
++        }
++    }
++    if (ndefs * x1e_deep_stack::bytes_per_value <= x1e_deep_stack::remaining()) return false;
++    detail = "shader too large to compile (" + std::to_string(ndefs) + " values need more stack than the " +
++             std::to_string(x1e_deep_stack::deep >> 20) + " MB of the compiler thread)";
++    return true;
++}
++
+ bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
+                                      uint64_t limit,
+                                      const char *phase,
+@@ -4049,6 +4067,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     nir_validate_shader(nir, "air-to-nir raw");
+ #endif
+     std::string budget_err;
++    if (exceeds_stack(nir, budget_err)) {
++        ralloc_free(nir);
++        res.status = NM_AIR_ERR_STACK_DEPTH;
++        res.error_detail = std::move(budget_err);
++        return res;
++    }
+     if (!run_frontend_nir_passes(nir, budget_err)) {
+         ralloc_free(nir);
+         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+@@ -4069,6 +4093,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     nir_validate_shader(nir, "air-to-nir post-frontend");
+ #endif
+ 
++    // Again: unrolling adds values.
++    if (exceeds_stack(nir, budget_err)) {
++        ralloc_free(nir);
++        res.status = NM_AIR_ERR_STACK_DEPTH;
++        res.error_detail = std::move(budget_err);
++        return res;
++    }
++
+     struct ir3_shader_nir_options ir3_nir_opts{};
+     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+     // Again after finalize: it may rewrite resource intrinsics or create new divergent ones.
+diff --git a/cpp/air-to-nir/src/x1e_deep_stack.cpp b/cpp/air-to-nir/src/x1e_deep_stack.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/src/x1e_deep_stack.cpp
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: MIT
++#include "air_to_nir/X1EDeepStack.hpp"
++
++#include <algorithm>
++#include <dispatch/dispatch.h>
++#include <mutex>
++#include <os/lock.h>
++#include <pthread.h>
++#include <vector>
++
++namespace x1e_deep_stack {
++namespace {
++// How long an unused thread stays, with the stack pages its compiles have touched.
++constexpr int64_t idle_ns = 10 * NSEC_PER_SEC;
++
++struct Worker {
++    dispatch_semaphore_t job = dispatch_semaphore_create(0);
++    dispatch_semaphore_t ready = dispatch_semaphore_create(0);    // a new thread owns `busy`
++    dispatch_semaphore_t released = dispatch_semaphore_create(0); // the caller is done with `busy`
++    // Held by the worker except to report a finished job. The caller waits for the job by locking it, which
++    // lends its priority to the worker.
++    os_unfair_lock busy = OS_UNFAIR_LOCK_INIT;
++    void (*fn)(void *) = nullptr;
++    void *context = nullptr;
++    qos_class_t qos = QOS_CLASS_DEFAULT;
++    int relative = 0;
++    ~Worker() {
++        dispatch_release(job);
++        dispatch_release(ready);
++        dispatch_release(released);
++    }
++};
++
++struct Pool {
++    std::mutex lock;
++    std::vector<Worker *> idle;
++};
++Pool &pool() {
++    static Pool *p = new Pool; // never destroyed: compiles may still run while the process exits
++    return *p;
++}
++
++void *work(void *argument) {
++    Worker *w = static_cast<Worker *>(argument);
++    pthread_setname_np("NativeMetal compiler");
++    os_unfair_lock_lock(&w->busy);
++    dispatch_semaphore_signal(w->ready);
++    for (;;) {
++        if (dispatch_semaphore_wait(w->job, dispatch_time(DISPATCH_TIME_NOW, idle_ns))) {
++            std::lock_guard<std::mutex> guard(pool().lock);
++            auto &idle = pool().idle;
++            const auto self = std::find(idle.begin(), idle.end(), w);
++            if (self == idle.end()) continue; // a caller has taken it and is about to post
++            idle.erase(self);
++            break;
++        }
++        (void)pthread_set_qos_class_self_np(w->qos, w->relative);
++        w->fn(w->context);
++        os_unfair_lock_unlock(&w->busy);
++        dispatch_semaphore_wait(w->released, DISPATCH_TIME_FOREVER);
++        os_unfair_lock_lock(&w->busy);
++        std::lock_guard<std::mutex> guard(pool().lock);
++        pool().idle.push_back(w);
++    }
++    os_unfair_lock_unlock(&w->busy);
++    delete w;
++    return nullptr;
++}
++
++// An idle worker or a new one. Callers never wait for each other's, so they cannot deadlock, and there are
++// never more workers than callers.
++Worker *acquire() {
++    {
++        std::lock_guard<std::mutex> guard(pool().lock);
++        if (!pool().idle.empty()) {
++            Worker *w = pool().idle.back();
++            pool().idle.pop_back();
++            return w;
++        }
++    }
++    Worker *w = new Worker;
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr, deep);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    pthread_t thread;
++    const int failed = pthread_create(&thread, &attr, work, w);
++    pthread_attr_destroy(&attr);
++    if (failed) {
++        delete w;
++        return nullptr;
++    }
++    dispatch_semaphore_wait(w->ready, DISPATCH_TIME_FOREVER);
++    return w;
++}
++} // namespace
++
++bool run(void (*fn)(void *), void *context) {
++    Worker *w = acquire();
++    if (!w) return false;
++    w->fn = fn;
++    w->context = context;
++    if (pthread_get_qos_class_np(pthread_self(), &w->qos, &w->relative) || w->qos == QOS_CLASS_UNSPECIFIED) {
++        w->qos = QOS_CLASS_DEFAULT;
++        w->relative = 0;
++    }
++    dispatch_semaphore_signal(w->job);
++    os_unfair_lock_lock(&w->busy);
++    os_unfair_lock_unlock(&w->busy);
++    dispatch_semaphore_signal(w->released);
++    return true;
++}
++} // namespace x1e_deep_stack

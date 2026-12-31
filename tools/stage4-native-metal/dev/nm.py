@@ -277,7 +277,7 @@ def digest(path):
 
 def build(lane):
     configure(lane)
-    if sh('ninja', '-C', lane / 'out', '--quiet', check=False).returncode:
+    if sh('nice', '-n', '15', 'ninja', '-j', '5', '-C', lane / 'out', '--quiet', check=False).returncode:
         fail('build failed')
     print('candidate', digest(lane / 'out/cand')[:16], lane / 'out/cand')
 
@@ -436,7 +436,8 @@ def run_mac(lane, args):
     source = probe_source(lane, args.pop(0))
     binary = lane / 'out/probes' / source.stem
     compile_probe(source, binary)
-    done = subprocess.run([str(binary)] + args, cwd=lane / 'out', env=environment)
+    # With a time limit, and never again after a hang until this Mac has been restarted.
+    done = subprocess.run(['/bin/bash', str(TOOLS / 'dev/mac-gpu.sh'), str(binary)] + args, cwd=lane / 'out', env=environment)
     print('exit', done.returncode)
     sys.exit(done.returncode)
 

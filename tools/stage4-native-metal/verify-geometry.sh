@@ -75,23 +75,38 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 references=()
+# The Apple GPU of this Mac runs only the programs that make a reference, and only if they or macOS have changed since the last
+# time. X1E_REFERENCE=NAME[,NAME...] runs these as well, which checks a new or changed program itself. Never all of them.
+kept=$here/../../build/stage4-native-metal/references
+here_too=()
+reference() {
+    local probe=$1 name
+    shift
+    references+=("$@")
+    key_of "$probe"
+    for name in "$@"; do
+        [ -f "$kept/$key/$name" ] || { here_too+=("$probe"); return; }
+    done
+    for name in "$@"; do cp "$kept/$key/$name" "$name"; done
+}
+key_of() { key=$1-$({ cat "$sources/$1.mm"; sw_vers -buildVersion; } | shasum -a 256 | cut -c1-16); }
 compiles=()
 for probe in "${probes[@]}"; do
     # Images written on the Apple GPU and compared on the X1E.
     case "$probe" in
-        geometry|tessellation|video420|edges|lod|query|gather|avatars|raytracing_scene) references+=("$probe.bin") ;;
-        astc_textures) references+=(astc.bin hdr.bin etc.bin) ;;
+        geometry|tessellation|video420|edges|lod|query|gather|avatars|raytracing_scene) reference "$probe" "$probe.bin" ;;
+        astc_textures) reference "$probe" astc.bin hdr.bin etc.bin ;;
     esac
     flags=(-framework Foundation -framework Metal -framework IOSurface)
     for framework in CoreVideo MetalPerformanceShaders AppKit SceneKit CoreGraphics QuartzCore; do
         if grep -q "<$framework/" "$sources/$probe.mm"; then flags+=(-framework "$framework"); fi
     done
     flags+=(-Wno-deprecated-declarations)
-    xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc "${flags[@]}" \
+    nice -n 15 xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc "${flags[@]}" \
         "$sources/$probe.mm" -o "$probe" &
     compiles+=("$!")
-    # Six compilers at a time.
-    if [ "${#compiles[@]}" -ge 6 ]; then
+    # Four compilers at a time.
+    if [ "${#compiles[@]}" -ge 4 ]; then
         wait "${compiles[0]}"
         compiles=("${compiles[@]:1}")
     fi
@@ -118,6 +133,8 @@ gpu_unlock() { [ -z "${X1E_GPU_LOCK:-}" ] || exec 9>&-; }
 # Arguments are write or check, then the selected probes. run and run_cases
 # skip the others, so the list of checks below needs no conditions for them.
 programs=" ${*:2} "
+launch=
+[ "$1" = check ] || launch="bash ${X1E_MAC_GPU:?}"
 if [ "$1" = check ] && [ -f candidate ]; then
     # The loader stops a program that would still use the installed driver.
     # Its shaders stay out of the cache, which only knows released revisions.
@@ -134,7 +151,7 @@ run() {
     shift 2
     selected "$probe" || return 0
     gpu_lock
-    if ! "./$probe" "$@" >"$probe.log" 2>&1; then
+    if ! $launch "./$probe" "$@" >"$probe.log" 2>&1; then
         cat "$probe.log" >&2
         return 1
     fi
@@ -168,7 +185,7 @@ run_status() {
     shift
     selected "$probe" || return 0
     gpu_lock
-    if ! "./$probe" "$@" >"$probe.log" 2>&1; then
+    if ! $launch "./$probe" "$@" >"$probe.log" 2>&1; then
         grep -vE '^(\[NM-V2 |objc\[)' "$probe.log" | tail -30 >&2
         echo "$probe failed" >&2
         return 1
@@ -184,11 +201,11 @@ run_cases() {
     shift
     selected "$probe" || return 0
     gpu_lock
-    "./$probe" --list >"$probe.cases"
+    $launch "./$probe" --list >"$probe.cases"
     for name in "$@"; do
         index=$(awk -v name="$name" 'NF==2 && $2==name {print $1}' "$probe.cases")
         if ! [[ $index =~ ^[0-9]+$ ]] ||
-           ! "./$probe" --case "$index" >"$name.log" 2>&1 ||
+           ! $launch "./$probe" --case "$index" >"$name.log" 2>&1 ||
            ! grep -qx "PASS $name" "$name.log"; then
             echo "Missing or failed case $probe $name" >&2
             if [ -f "$name.log" ]; then cat "$name.log" >&2; fi
@@ -207,7 +224,7 @@ if [ "$1" = check ]; then
 fi
 run geometry "$geometry_count" "$1" geometry.bin
 if [ "$1" = write ]; then
-    grep -q '^GPU Apple' geometry.log || { echo 'Expected an Apple GPU for reference images' >&2; exit 1; }
+    ! selected geometry || grep -q '^GPU Apple' geometry.log || { echo 'Expected an Apple GPU for reference images' >&2; exit 1; }
 else
     for capability in supportsTessellation supportsIndirectTessellation supportsIndirectStageInRegion \
                       supportsShaderBarycentricCoordinates supportsPullModelInterpolation supportsDepthBoundsTesting supportsArgumentBuffers \
@@ -377,7 +394,25 @@ if [ "$1" = check ] && selected avatars; then
 fi
 printf 'Passed %d cases (%s)\n' "$total" "$1"
 SCRIPT
-X1E_GPU_LOCK= bash run write "${probes[@]}"
+for probe in "${probes[@]}"; do
+    case ",${X1E_REFERENCE:-}," in *",$probe,"*) case " ${here_too[*]-} " in *" $probe "*) ;; *) here_too+=("$probe") ;; esac ;; esac
+done
+if [ "${#here_too[@]}" -gt 0 ]; then
+    echo "On this Mac: ${here_too[*]}"
+    X1E_MAC_GPU=$here/dev/mac-gpu.sh X1E_GPU_LOCK= bash run write "${here_too[@]}"
+    for probe in "${here_too[@]}"; do
+        case "$probe" in
+            geometry|tessellation|video420|edges|lod|query|gather|avatars|raytracing_scene) made=("$probe.bin") ;;
+            astc_textures) made=(astc.bin hdr.bin etc.bin) ;;
+            *) continue ;;
+        esac
+        key_of "$probe"
+        mkdir -p "$kept/$key"
+        cp "${made[@]}" "$kept/$key/"
+    done
+else
+    echo 'On this Mac: nothing, the references are kept from before'
+fi
 COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run "${references[@]}" ${extra[@]+"${extra[@]}"} | gzip -1 |
     "$@" 'set -euo pipefail
         work=$(mktemp -d "${TMPDIR:-/tmp}/metal-check.XXXXXXXX")
