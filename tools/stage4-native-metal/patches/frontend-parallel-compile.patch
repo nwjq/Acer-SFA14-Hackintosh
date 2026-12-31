@@ -1,0 +1,844 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -23,6 +23,8 @@
+ #include <pthread.h>
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
++#include <condition_variable>
+ #include <array>
+ #include <deque>
+ #include <map>
+@@ -2582,6 +2584,7 @@ @interface NMV2DeviceState : NSObject {
+     std::map<std::array<uint32_t, 16>, SamplerRef> _argumentSamplers;
+ #if NM_V2_HAS_AIR_COMPILER
+     NmAirCompiler *_airCompiler;
++    uint32_t _airCompilerUsers;           // compiles running on it; guarded by NMV2_AIR_COMPILER_LOCK
+     uint64_t _airCompilerLastUseNs;       // guarded by NMV2_AIR_COMPILER_LOCK
+     BOOL _airCompilerTeardownPending;     // guarded by NMV2_AIR_COMPILER_LOCK
+ #endif
+@@ -2750,8 +2753,8 @@ - (BOOL)_finalizeShadowEntriesAfterRetire:(NSArray<NMV2ShadowSyncEntry *> *)entr
+ - (void)_markDirectRootsCpuWrittenOverlappingRange:(const NMV2PhysRange &)range;
+ @end
+ 
+-// Serializes nm_air_compile() on the device's single NmAirCompiler. A cold compile takes tens to hundreds of
+-// milliseconds, so it holds its own lock rather than the device-state lock (`NMV2_LOCK(st)`), which every
++// Guards the lifetime of the device's single NmAirCompiler. It is not held while compiling (see
++// nm_v2_air_compile), and it is separate from the device-state lock (`NMV2_LOCK(st)`), which every
+ // submit (`_diagSubmitCount`), pipeline-cache lookup and pooled transient-BO allocation also takes.
+ #define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)
+ 
+@@ -2881,6 +2884,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     _mallocReliefDeadlineNs.store(0ULL, std::memory_order_relaxed);
+     _mallocReliefPending.store(false, std::memory_order_relaxed);
+ #if NM_V2_HAS_AIR_COMPILER
++    _airCompilerUsers = 0u;
+     _airCompilerLastUseNs = 0ULL;
+     _airCompilerTeardownPending = NO;
+ #endif
+@@ -5341,7 +5345,9 @@ - (void)_armAirCompilerTeardownWithDelayNs:(uint64_t)delayNs {
+         NMV2_AIR_COMPILER_LOCK(strongSelf) {
+             const uint64_t curNs = nm_v2_uptime_ns();
+             const uint64_t lastNs = strongSelf->_airCompilerLastUseNs;
+-            if (strongSelf->_airCompiler && lastNs != 0ULL && curNs >= lastNs && (curNs - lastNs) < idleNs) {
++            if (strongSelf->_airCompilerUsers != 0u) {
++                rearmDelayNs = idleNs;
++            } else if (strongSelf->_airCompiler && lastNs != 0ULL && curNs >= lastNs && (curNs - lastNs) < idleNs) {
+                 rearmDelayNs = idleNs - (curNs - lastNs);
+             } else {
+                 if (strongSelf->_airCompiler) {
+@@ -8426,18 +8432,53 @@ - (IOSurfaceRef)lookupIOSurfaceAtIndex:(uint64_t)index CF_RETURNS_RETAINED {
+ }
+ @end
+ 
+-// Queue for the compile work of the asynchronous library / function / pipeline creation methods
+-// (`...completionHandler:`): the global queue at the caller's QoS, capped at USER_INITIATED, as Metal keeps
+-// the caller's QoS when it forwards a request to the compiler service. A background or utility caller's
+-// compiles stay at its priority instead of being raised to USER_INITIATED, where they compete with
+-// foreground work for the performance cores; a user-interactive caller's compile does not run at the
+-// priority of frame work. Threads without a QoS keep USER_INITIATED.
+-static dispatch_queue_t nm_v2_async_compile_queue(void) {
++// How shader compiles share the CPU. A sync creation compiles on the calling thread. Async creations run at most
++// nm_v2_compile_width() at once, up to six performance cores, so that some stay free for frame and UI
++// work. WindowServer compiles one shader at a time and keeps three async slots, as do processes started with
++// NATIVE_METAL_COMPILE_THREADS=1 (one slot); any other value of that variable sets the number of slots.
++static unsigned nm_v2_compile_threads_override(void) {
++    static const unsigned value = [] {
++        const char *env = getenv("NATIVE_METAL_COMPILE_THREADS");
++        const long n = env ? strtol(env, nullptr, 10) : 0;
++        return n >= 1 && n <= 64 ? (unsigned)n : 0u;
++    }();
++    return value;
++}
++
++static BOOL nm_v2_compile_one_at_a_time(void) {
++    return nm_v2_compile_threads_override() == 1u || nm_v2_is_window_server_proc();
++}
++
++static unsigned nm_v2_compile_width(void) {
++    static const unsigned width = [] {
++        if (nm_v2_compile_threads_override()) return nm_v2_compile_threads_override();
++        if (nm_v2_is_window_server_proc()) return 3u;
++        int cores = 0;
++        size_t size = sizeof(cores);
++        if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, nullptr, 0) != 0 || cores < 1) cores = 3;
++        // With all eight performance cores busy, a frame of the foreground is late now and then. Six cost a fifth
++        // more time (compile_storm, 9.0 instead of 7.4 s) and none was late.
++        return std::min((unsigned)cores, 6u);
++    }();
++    return width;
++}
++
++// QoS for the compile work of the asynchronous library / function / pipeline creation methods
++// (`...completionHandler:`): the caller's QoS, capped at USER_INITIATED, as Metal keeps the caller's QoS when
++// it forwards a request to the compiler service. A background or utility caller's compiles stay at its
++// priority instead of being raised to USER_INITIATED, where they compete with foreground work for the
++// performance cores; a user-interactive caller's compile does not run at the priority of frame work.
++// Threads without a QoS keep USER_INITIATED.
++static qos_class_t nm_v2_async_compile_qos(void) {
+     qos_class_t qos = qos_class_self();
+     if (qos == QOS_CLASS_UNSPECIFIED || qos == QOS_CLASS_USER_INTERACTIVE) {
+         qos = QOS_CLASS_USER_INITIATED;
+     }
+-    return dispatch_get_global_queue(qos, 0);
++    return qos;
++}
++
++static dispatch_queue_t nm_v2_async_compile_queue(void) {
++    return dispatch_get_global_queue(nm_v2_async_compile_qos(), 0);
+ }
+ 
+ static inline NMV2DeviceState *nm_v2_state(id device) {
+@@ -8491,24 +8532,165 @@ static inline double nm_v2_uptime_sec(void) {
+     return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+ }
+ 
+-// Bounded async shader/PSO compile helper: dispatches on the caller's QoS queue (capped at
+-// USER_INITIATED via nm_v2_async_compile_queue) while capping concurrent compilations to 3 so
+-// cold-start / AAA streaming compile storms never starve foreground render/submit threads.
++// Async compiles waiting for one of the nm_v2_compile_width() slots. They wait here rather than on a blocked
++// GCD thread, the highest QoS first. Never destroyed: compiles may still run while the process exits.
++struct NMV2CompileBacklog {
++    std::mutex lock;
++    std::map<unsigned, std::deque<dispatch_block_t>, std::greater<unsigned>> pending; // by QoS
++    unsigned running = 0;
++};
++
++static NMV2CompileBacklog &nm_v2_compile_backlog(void) {
++    static NMV2CompileBacklog *backlog = new NMV2CompileBacklog;
++    return *backlog;
++}
++
++static thread_local bool nm_v2_holds_compile_slot = false;
++
++// Hands the calling thread's slot to the next waiting compile. A compile block calls this before it runs the
++// app's completion handler, which may wait for another compile.
++static void nm_v2_compile_slot_release(void);
++
++static void nm_v2_compile_slot_run(unsigned qos, dispatch_block_t block) {
++    dispatch_async(dispatch_get_global_queue((qos_class_t)qos, 0), ^{
++        nm_v2_holds_compile_slot = true;
++        block();
++        nm_v2_compile_slot_release();
++    });
++}
++
++static void nm_v2_compile_slot_release(void) {
++    if (!nm_v2_holds_compile_slot) return;
++    nm_v2_holds_compile_slot = false;
++    NMV2CompileBacklog &backlog = nm_v2_compile_backlog();
++    dispatch_block_t next = nil;
++    unsigned qos = 0;
++    {
++        std::lock_guard<std::mutex> guard(backlog.lock);
++        if (backlog.pending.empty()) {
++            --backlog.running;
++            return;
++        }
++        auto first = backlog.pending.begin();
++        qos = first->first;
++        next = first->second.front();
++        first->second.pop_front();
++        if (first->second.empty()) backlog.pending.erase(first);
++    }
++    nm_v2_compile_slot_run(qos, next);
++}
++
+ static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+     if (!block) return;
+-    static dispatch_semaphore_t sCompileSem = nil;
+-    static dispatch_once_t sOnce;
+-    dispatch_once(&sOnce, ^{
+-        sCompileSem = dispatch_semaphore_create(3);
+-    });
++    const unsigned qos = (unsigned)nm_v2_async_compile_qos();
+     dispatch_block_t copied = [block copy];
+-    dispatch_async(nm_v2_async_compile_queue(), ^{
+-        dispatch_semaphore_wait(sCompileSem, DISPATCH_TIME_FOREVER);
+-        copied();
+-        dispatch_semaphore_signal(sCompileSem);
+-    });
++    NMV2CompileBacklog &backlog = nm_v2_compile_backlog();
++    {
++        std::lock_guard<std::mutex> guard(backlog.lock);
++        if (backlog.running >= nm_v2_compile_width()) {
++            backlog.pending[qos].push_back(copied);
++            return;
++        }
++        ++backlog.running;
++    }
++    nm_v2_compile_slot_run(qos, copied);
+ }
+ 
++// One compile per key at a time: the first caller compiles, callers that ask for the same key meanwhile wait
++// for its bytes. `domain` separates the MSL and the AIR key spaces.
++struct NMV2CompileFlight {
++    std::mutex running;          // held by the compiling thread; a waiter's lock passes its priority on to it
++    std::vector<uint8_t> result; // empty when the compile failed
++    unsigned waiters = 0;        // guarded by the table's lock
++};
++
++class NMV2SingleFlight {
++public:
++    NMV2SingleFlight(uint8_t domain, const uint8_t key[32]) {
++        _key[0] = domain;
++        memcpy(_key.data() + 1, key, 32);
++        std::lock_guard<std::mutex> guard(table().lock);
++        std::shared_ptr<NMV2CompileFlight> &slot = table().flights[_key];
++        if (slot) {
++            ++slot->waiters;
++        } else {
++            slot = std::make_shared<NMV2CompileFlight>();
++            slot->running.lock();
++            _compiling = true;
++        }
++        _flight = slot;
++    }
++    ~NMV2SingleFlight() {
++        finish([](std::vector<uint8_t> &) {});
++    }
++    NMV2SingleFlight(const NMV2SingleFlight &) = delete;
++
++    bool compiling() const { return _compiling; }
++
++    // Waiter: the other thread's result, empty when its compile failed.
++    const std::vector<uint8_t> &wait() {
++        _flight->running.lock();
++        _flight->running.unlock();
++        return _flight->result;
++    }
++
++    // Compiling thread: `fill` stores the result when somebody waits for it.
++    template <typename Fill> void finish(Fill fill) {
++        if (!_compiling) return;
++        _compiling = false;
++        unsigned waiters = 0;
++        {
++            std::lock_guard<std::mutex> guard(table().lock);
++            waiters = _flight->waiters;
++            table().flights.erase(_key);
++        }
++        if (waiters) fill(_flight->result);
++        _flight->running.unlock();
++    }
++
++private:
++    struct Table {
++        std::mutex lock;
++        std::map<std::array<uint8_t, 33>, std::shared_ptr<NMV2CompileFlight>> flights;
++    };
++    static Table &table() {
++        static Table *t = new Table; // never destroyed: compiles may still run while the process exits
++        return *t;
++    }
++    std::array<uint8_t, 33> _key{};
++    std::shared_ptr<NMV2CompileFlight> _flight;
++    bool _compiling = false;
++};
++
++// One compile on a second thread, with the main thread's stack size and the caller's QoS.
++class NMV2CompileAhead {
++public:
++    void start(dispatch_block_t block) {
++        pthread_attr_t attr;
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, 8u << 20);
++        pthread_attr_set_qos_class_np(&attr, nm_v2_async_compile_qos(), 0);
++        void *context = (void *)CFBridgingRetain([block copy]);
++        _started = pthread_create(&_thread, &attr, [](void *c) -> void * {
++            @autoreleasepool {
++                ((dispatch_block_t)CFBridgingRelease(c))();
++            }
++            return nullptr;
++        }, context) == 0;
++        if (!_started) CFRelease(context);
++        pthread_attr_destroy(&attr);
++    }
++    void join() {
++        if (_started) pthread_join(_thread, nullptr);
++        _started = false;
++    }
++    ~NMV2CompileAhead() { join(); }
++
++private:
++    pthread_t _thread{};
++    bool _started = false;
++};
++
+ static inline uint64_t nm_v2_next_trace_id(void) {
+     static std::atomic<uint64_t> sNextId{1};
+     return sNextId.fetch_add(1, std::memory_order_relaxed);
+@@ -16702,6 +16884,47 @@ BOOL appendStitchedGraph(NMV2Function *fn, NSString *overrideSymbol, NSError **e
+     }
+ };
+ 
++#if NM_V2_HAS_AIR_COMPILER
++// Runs nm_air_compile() on the device's compiler. Compiles of different shaders run at the same time: a compile
++// only reads the compiler object, and Mesa's shared ir3_compiler and glsl type table lock themselves.
++static NmAirStatus nm_v2_air_compile(NMV2DeviceState *st, const NmAirCompileRequest *req,
++                                     NmAirCompiledShader *compiled) {
++    NmAirCompiler *compiler = nullptr;
++    NMV2_AIR_COMPILER_LOCK(st) {
++        if (!st->_airCompiler) {
++            const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
++            (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
++        }
++        compiler = st->_airCompiler;
++        if (compiler) ++st->_airCompilerUsers;
++    }
++    if (!compiler) return NM_AIR_ERR_BACKEND_UNAVAILABLE;
++    NmAirStatus status;
++    {
++        static std::mutex *oneAtATime = new std::mutex; // never destroyed, as the compile backlog
++        std::unique_lock<std::mutex> serial(*oneAtATime, std::defer_lock);
++        if (nm_v2_compile_one_at_a_time()) serial.lock();
++        status = nm_air_compile(compiler, req, compiled);
++    }
++    BOOL needArmTeardown = NO;
++    NMV2_AIR_COMPILER_LOCK(st) {
++        --st->_airCompilerUsers;
++        st->_airCompilerLastUseNs = nm_v2_uptime_ns();
++        if (!st->_airCompilerTeardownPending) {
++            st->_airCompilerTeardownPending = YES;
++            needArmTeardown = YES;
++        }
++    }
++    if (status == NM_AIR_OK) {
++        [st _scheduleDebouncedMallocRelief];
++    }
++    if (needArmTeardown) {
++        [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
++    }
++    return status;
++}
++#endif
++
+ // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
+ // MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
+ // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st` / `st->_airCompilerLock`, never back to `fn`)
+@@ -16947,43 +17170,49 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                                 req.function_name ? req.function_name : "?");
+                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+             } else {
+-                BOOL needArmTeardown = NO;
+-                NMV2_AIR_COMPILER_LOCK(st) {
+-                    if (!st->_airCompiler) {
+-                        const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-                        (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
++                // Threads that ask for the same shader at once compile it once.
++                NmAirCacheKey flightKey = cacheKey;
++                std::optional<NMV2SingleFlight> flight;
++                if (!fn->_tess && !x1e_stage::current() && !x1e_tg::current() && !captureDebug &&
++                    (haveKey || nm_air_cache_compute_key(cacheChipId, &req, &flightKey) == NM_AIR_OK)) {
++                    flight.emplace((uint8_t)'A', flightKey.bytes);
++                    if (!flight->compiling()) {
++                        const std::vector<uint8_t> &blob = flight->wait();
++                        if (!blob.empty() && nm_air_cache_decode_blob(blob.data(), blob.size(), cacheChipId, &flightKey,
++                                                                      &compiled) == NM_AIR_CACHE_HIT) {
++                            ast = NM_AIR_OK;
++                            cacheHit = true;
++                        }
+                     }
+-                    if (st->_airCompiler) {
+-                        st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+-                        ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+-                        st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+-                        if (!st->_airCompilerTeardownPending) {
+-                            st->_airCompilerTeardownPending = YES;
+-                            needArmTeardown = YES;
++                }
++                if (!cacheHit) {
++                    ast = nm_v2_air_compile(st, &req, &compiled);
++                    if (ast == NM_AIR_OK && haveKey) {
++                        if (airPack) {
++                            uint8_t *blob = nullptr;
++                            size_t blobSize = 0;
++                            if (nm_air_cache_encode_blob(&cacheKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
++                                blob && blobSize > 0) {
++                                (void)airPack->store(cacheKey.bytes, blob, blobSize);
++                                free(blob);
++                            }
++                        } else if (cacheDir) {
++                            // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
++                            (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                         }
+-                    } else {
+-                        ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                     }
+                 }
+-                if (ast == NM_AIR_OK && haveKey) {
+-                    if (airPack) {
++                if (flight) {
++                    flight->finish([&](std::vector<uint8_t> &out) {
+                         uint8_t *blob = nullptr;
+                         size_t blobSize = 0;
+-                        if (nm_air_cache_encode_blob(&cacheKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
+-                            blob && blobSize > 0) {
+-                            (void)airPack->store(cacheKey.bytes, blob, blobSize);
++                        if (ast == NM_AIR_OK &&
++                            nm_air_cache_encode_blob(&flightKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
++                            blob) {
++                            out.assign(blob, blob + blobSize);
+                             free(blob);
+                         }
+-                    } else if (cacheDir) {
+-                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+-                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+-                    }
+-                }
+-                if (ast == NM_AIR_OK) {
+-                    [st _scheduleDebouncedMallocRelief];
+-                }
+-                if (needArmTeardown) {
+-                    [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
++                    });
+                 }
+             }
+         }
+@@ -17000,30 +17229,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                             req.function_name ? req.function_name : "?");
+             ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+         } else {
+-            BOOL needArmTeardown = NO;
+-            NMV2_AIR_COMPILER_LOCK(st) {
+-                if (!st->_airCompiler) {
+-                    const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-                    (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+-                }
+-                if (st->_airCompiler) {
+-                    st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+-                    ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+-                    st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+-                    if (!st->_airCompilerTeardownPending) {
+-                        st->_airCompilerTeardownPending = YES;
+-                        needArmTeardown = YES;
+-                    }
+-                } else {
+-                    ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+-                }
+-            }
+-            if (ast == NM_AIR_OK) {
+-                [st _scheduleDebouncedMallocRelief];
+-            }
+-            if (needArmTeardown) {
+-                [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+-            }
++            ast = nm_v2_air_compile(st, &req, &compiled);
+         }
+ #endif
+         if ((ast == NM_AIR_ERR_MISSING_LINKED_FUNCTION || ast == NM_AIR_ERR_MISSING_STAGE_INPUT) &&
+@@ -19329,6 +19535,7 @@ - (void)newFunctionWithName:(NSString *)name
+                 MTLLibraryErrorFunctionNotFound,
+                 [NSString stringWithFormat:@"function '%@' not found", name ?: @""]);
+         }
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(fn, err);
+     });
+ }
+@@ -19358,6 +19565,7 @@ - (void)newFunctionWithName:(NSString *)name
+                                         constantValues:constantValues
+                                        pipelineLibrary:pipelineLibrary
+                                                  error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(fn, err);
+     });
+ }
+@@ -19407,6 +19615,7 @@ - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(fn, err);
+     });
+ }
+@@ -39345,20 +39554,38 @@ static void nm_v2_set_loader_path(id<MTLLibrary> lib, NSString *path) {
+ #if NM_V2_HAS_AIR_COMPILER
+ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t length, const char *message);
+ 
+-static x1e_metal_cache::LargeStackWorker sLargeStackWorker = X1E_LARGE_STACK_WORKER_INIT;
++// A codegen service keeps state while it builds a request (two builds on one service corrupt the heap), so it
++// serves one request at a time. MTLCompilerService creates one service per connection in a single process; do
++// the same for requests that run at the same time. Services are kept: an idle one costs little memory.
++struct NMV2CodeGenServices {
++    std::mutex lock;
++    std::condition_variable freed;
++    std::vector<void *> idle;
++    unsigned created = 0;
++    bool exiting = false;
++    pthread_t exitThread{};
++};
+ 
+-static void nm_v2_run_block_on_worker(void *block) {
+-    @autoreleasepool {
+-        ((__bridge void (^)(void))block)();
+-    }
++static NMV2CodeGenServices &nm_v2_codegen_services(void) {
++    static NMV2CodeGenServices *services = new NMV2CodeGenServices; // never destroyed, as the compile backlog
++    return *services;
++}
++
++// MTLCompiler and LLVM free their globals from exit(), and a build still running on another thread then
++// crashes. Let the running builds finish first, and start no new ones.
++static void nm_v2_finish_codegen_at_exit(void) {
++    NMV2CodeGenServices &services = nm_v2_codegen_services();
++    std::unique_lock<std::mutex> guard(services.lock);
++    services.exiting = true;
++    services.exitThread = pthread_self();
++    services.freed.wait_for(guard, std::chrono::seconds(5),
++                            [&] { return services.idle.size() == services.created; });
+ }
+ 
+-static void nm_v2_on_large_stack(void (^body)(void)) {
+-    if (!body) return;
+-    x1e_metal_cache::large_stack_worker_run(&sLargeStackWorker,
+-                                            nm_v2_run_block_on_worker,
+-                                            (__bridge void *)body,
+-                                            16u << 20);
++// Enough services for every core, so a sync compile does not queue behind the async ones.
++static unsigned nm_v2_codegen_service_limit(void) {
++    if (nm_v2_compile_one_at_a_time()) return 1u;
++    return std::max(nm_v2_compile_width(), (unsigned)NSProcessInfo.processInfo.activeProcessorCount);
+ }
+ 
+ // Extract a single function's wrapped AIR bitcode slice from an MTLB container for MTLCompiler DAG stitching (request 14).
+@@ -39410,10 +39637,9 @@ static void nm_v2_on_large_stack(void (^body)(void)) {
+                                          const std::vector<uint8_t> &request,
+                                          NSString **outWarnings,
+                                          NSString **outFailure) {
+-    static void *sService = nullptr;
++    static void *(*sCreate)(const char *) = nullptr;
+     static void (*sBuild)(void *, void *, uint32_t, const void *, size_t, NMV2CodeGenReply) = nullptr;
+     static dispatch_once_t sOnce;
+-    static std::mutex sLock;
+     dispatch_once(&sOnce, ^{
+         static const char kFramework[] = "/System/Library/PrivateFrameworks/MTLCompiler.framework";
+         std::string path = std::string(kFramework) + "/MTLCompiler";
+@@ -39461,10 +39687,34 @@ static void nm_v2_on_large_stack(void (^body)(void)) {
+         }
+         void *(*createFn)(const char *) = library ? (void *(*)(const char *))dlsym(library, "MTLCodeGenServiceCreate") : nullptr;
+         sBuild = library ? (void (*)(void *, void *, uint32_t, const void *, size_t, NMV2CodeGenReply))dlsym(library, "MTLCodeGenServiceBuildRequest") : nullptr;
+-        sService = (createFn && sBuild) ? createFn("native-metal-v2") : nullptr;
+-        nm_v2_diag_logf("MTLCompiler init path=%s service=%p build=%p", path.c_str(), sService, (void *)sBuild);
++        sCreate = createFn;
++        void *first = (createFn && sBuild) ? createFn("native-metal-v2") : nullptr;
++        if (first) {
++            NMV2CodeGenServices &services = nm_v2_codegen_services();
++            std::lock_guard<std::mutex> guard(services.lock);
++            services.idle.push_back(first);
++            services.created = 1;
++        }
++        nm_v2_diag_logf("MTLCompiler init path=%s service=%p build=%p", path.c_str(), first, (void *)sBuild);
+     });
+-    if (!sService || !sBuild) {
++    NMV2CodeGenServices &services = nm_v2_codegen_services();
++    void *service = nullptr;
++    {
++        std::unique_lock<std::mutex> guard(services.lock);
++        while (services.created != 0 && !service) {
++            if (services.exiting && !pthread_equal(services.exitThread, pthread_self())) {
++                services.freed.wait(guard);
++            } else if (!services.idle.empty()) {
++                service = services.idle.back();
++                services.idle.pop_back();
++            } else if (services.created < nm_v2_codegen_service_limit() && (service = sCreate("native-metal-v2"))) {
++                ++services.created;
++            } else {
++                services.freed.wait(guard);
++            }
++        }
++    }
++    if (!service || !sBuild) {
+         if (outFailure) *outFailure = @"MTLCompiler.framework codegen service unavailable";
+         return nil;
+     }
+@@ -39472,33 +39722,38 @@ static void nm_v2_on_large_stack(void (^body)(void)) {
+     __block NSString *warned = nil;
+     __block NSString *message = nil;
+     __block bool called = false;
+-    {
+-        std::lock_guard<std::mutex> guard(sLock);
+-        nm_v2_on_large_stack(^{
+-            sBuild(sService, nullptr, reqType, request.data(), request.size(),
+-                   ^(int32_t status, const void *reply, size_t length, const char *why) {
+-                called = true;
+-                uint32_t header = 0, warning = 0;
+-                if (reply && length >= 16) {
+-                    memcpy(&header, (const uint8_t *)reply + 8, 4);
+-                    memcpy(&warning, (const uint8_t *)reply + 12, 4);
+-                }
+-                if (status != 0 || !reply || length < 16 || (uint64_t)header + (uint64_t)warning > length) {
+-                    message = (why && *why)
+-                        ? [NSString stringWithUTF8String:why]
+-                        : [NSString stringWithFormat:@"MTLCompiler failed (status=%d)", status];
+-                    return;
+-                }
+-                if (warning > 0) {
+-                    warned = [[NSString alloc] initWithBytes:(const uint8_t *)reply + header
+-                                                      length:warning
+-                                                    encoding:NSUTF8StringEncoding];
+-                }
+-                metallib = [NSData dataWithBytes:(const uint8_t *)reply + header + warning
+-                                          length:length - header - warning];
+-            });
++    @autoreleasepool {
++        sBuild(service, nullptr, reqType, request.data(), request.size(),
++               ^(int32_t status, const void *reply, size_t length, const char *why) {
++            called = true;
++            uint32_t header = 0, warning = 0;
++            if (reply && length >= 16) {
++                memcpy(&header, (const uint8_t *)reply + 8, 4);
++                memcpy(&warning, (const uint8_t *)reply + 12, 4);
++            }
++            if (status != 0 || !reply || length < 16 || (uint64_t)header + (uint64_t)warning > length) {
++                message = (why && *why)
++                    ? [NSString stringWithUTF8String:why]
++                    : [NSString stringWithFormat:@"MTLCompiler failed (status=%d)", status];
++                return;
++            }
++            if (warning > 0) {
++                warned = [[NSString alloc] initWithBytes:(const uint8_t *)reply + header
++                                                  length:warning
++                                                encoding:NSUTF8StringEncoding];
++            }
++            metallib = [NSData dataWithBytes:(const uint8_t *)reply + header + warning
++                                      length:length - header - warning];
+         });
+     }
++    // Registered after a build, so that it runs before the destructors of the statics that builds create.
++    static std::once_flag sAtExit;
++    std::call_once(sAtExit, [] { atexit(nm_v2_finish_codegen_at_exit); });
++    {
++        std::lock_guard<std::mutex> guard(services.lock);
++        services.idle.push_back(service);
++    }
++    services.freed.notify_all();
+     if (!called) message = @"MTLCompiler did not answer";
+     if (outWarnings) *outWarnings = warned;
+     if (outFailure) *outFailure = message;
+@@ -39550,6 +39805,7 @@ static void nm_v2_on_large_stack(void (^body)(void)) {
+             *outCacheKeyArgs = [args componentsJoinedByString:@" "];
+         }
+         nm_v2_diag_logf("nm_v2_msl_compile_args (OpenCL): %.240s", [[args componentsJoinedByString:@" "] UTF8String] ?: "");
++        [args addObject:@"-Wno-stack-exhausted"];
+         return [args componentsJoinedByString:@" "];
+     }
+     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:@"--driver-mode=metal", @"-x", @"metal", nil];
+@@ -39617,6 +39873,9 @@ static void nm_v2_on_large_stack(void (^body)(void)) {
+     if (outCacheKeyArgs) {
+         *outCacheKeyArgs = [args componentsJoinedByString:@" "];
+     }
++    // Clang estimates its stack depth from a global, so compiles running at once report that the stack is
++    // nearly exhausted when it is not, and the text ends up in the app's warnings and errors.
++    [args addObject:@"-Wno-stack-exhausted"];
+     const auto &cacheTarget = nm_v2_select_cache_target();
+     if (!cacheTarget.pcm_dir.empty()) {
+         NSString *modCacheDir = [NSString stringWithUTF8String:cacheTarget.pcm_dir.c_str()];
+@@ -39928,7 +40187,20 @@ static bool nm_v2_publish_cache_file(const char *tmp, const char *path, NSData *
+         };
+         NSString *warnings = nil;
+         NSString *failure = nil;
+-        NSData *metallib = nm_v2_mtlcompiler_codegen(13u, buildReq(compileArgs), &warnings, &failure);
++        NSData *metallib = nil;
++        // Threads that ask for the same library at once compile it once.
++        std::optional<NMV2SingleFlight> flight;
++        if (haveMslKey) {
++            flight.emplace((uint8_t)'M', mslKey);
++            if (!flight->compiling()) {
++                const std::vector<uint8_t> &bytes = flight->wait();
++                if (!bytes.empty()) metallib = [NSData dataWithBytes:bytes.data() length:bytes.size()];
++            }
++        }
++        const BOOL compiledElsewhere = metallib != nil;
++        if (!compiledElsewhere) {
++            metallib = nm_v2_mtlcompiler_codegen(13u, buildReq(compileArgs), &warnings, &failure);
++        }
+         // Zero-risk 1-shot retry without -fmodules-cache-path= if an unseeded combo hits EROFS/EPERM in RO PCM.
+         if ((!metallib || metallib.length < 4u) && usedRoPcm &&
+             !(failure && [failure containsString:@"codegen service unavailable"])) {
+@@ -39937,6 +40209,14 @@ static bool nm_v2_publish_cache_file(const char *tmp, const char *path, NSData *
+             failure = nil;
+             metallib = nm_v2_mtlcompiler_codegen(13u, buildReq(retryArgs), &warnings, &failure);
+         }
++        if (flight) {
++            flight->finish([&](std::vector<uint8_t> &out) {
++                if (metallib.length >= 4u) {
++                    const uint8_t *bytes = (const uint8_t *)metallib.bytes;
++                    out.assign(bytes, bytes + metallib.length);
++                }
++            });
++        }
+         if (metallib && metallib.length >= 4u) {
+             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
+             if (lib) {
+@@ -39948,7 +40228,7 @@ static bool nm_v2_publish_cache_file(const char *tmp, const char *path, NSData *
+                                     warnings.UTF8String ?: "");
+                 }
+                 // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
+-                if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
++                if (!compiledElsewhere && memcmp(metallib.bytes, "MTLB", 4) == 0) {
+                     if (haveMslKey && mslPack) {
+                         (void)mslPack->store(mslKey,
+                                              static_cast<const uint8_t *>(metallib.bytes),
+@@ -40202,6 +40482,7 @@ - (void)newLibraryWithSource:(NSString *)source
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(lib, err);
+     });
+ }
+@@ -40211,6 +40492,7 @@ - (void)newLibraryWithData:(dispatch_data_t)data
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLLibrary> lib = [self newLibraryWithData:data error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(lib, err);
+     });
+ }
+@@ -40711,6 +40993,7 @@ - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descrip
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(lib, err);
+     });
+ }
+@@ -40979,6 +41262,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLLibrary> lib = [self newLibraryWithDescriptor:descriptor error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(lib, err);
+     });
+ }
+@@ -41433,6 +41717,7 @@ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(pso, err);
+     });
+ }
+@@ -41447,6 +41732,7 @@ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                                             options:options
+                                                                          reflection:&refl
+                                                                               error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(pso, refl, err);
+     });
+ }
+@@ -41561,6 +41847,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(pso, err);
+     });
+ }
+@@ -41575,6 +41862,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+                                                                               options:options
+                                                                            reflection:&refl
+                                                                                 error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(pso, refl, err);
+     });
+ }
+@@ -41776,6 +42064,7 @@ - (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescripto
+                                                                                 options:options
+                                                                              reflection:&refl
+                                                                                   error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler)
+             completionHandler(pso, refl, err);
+     });
+@@ -41906,6 +42195,7 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescripto
+                                                                                 options:options
+                                                                              reflection:&refl
+                                                                                   error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler)
+             completionHandler(pso, refl, err);
+     });
+@@ -42045,6 +42335,27 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescripto
+             patchLayout.mask |= 1u << i;
+         }
+     }
++    // A plain pipeline compiles both stages from their AIR alone: on a sync creation the vertex stage compiles
++    // while this thread does the fragment stage. The code below then finds it done, or compiles it itself to
++    // report the error or to specialize it for barycentrics. Async creations already use every slot.
++    NMV2CompileAhead vsAhead;
++    auto fnCompiled = [](NMV2Function *fn) -> BOOL {
++        BOOL compiled = NO;
++        NMV2_LOCK(fn) {
++            compiled = fn->_hasAirCompiled;
++        }
++        return compiled;
++    };
++    if (!nm_v2_holds_compile_slot && !nm_v2_compile_one_at_a_time() && !synthesizedEmptyDepthFs && !nm_archive::current && !icb &&
++        !patchLayout.amplification && !patchLayout.meshPrimitive && !patchLayout.mask &&
++        vsFn.patchType == MTLPatchTypeNone && vsResolvedLinked.count == 0 && vsHasAirSource && fnHasAirSource(fsFn) &&
++        !fnCompiled(vsFn) && !fnCompiled(fsFn)) {
++        NMV2Function *ahead = vsFn;
++        MTLLinkedFunctions *linked = descriptor.vertexLinkedFunctions;
++        vsAhead.start(^{
++            (void)nm_v2_compile_air_function(st, ahead, nil, linked, nullptr, vsPreloaded);
++        });
++    }
+     if (!synthesizedEmptyDepthFs) {
+         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
+         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
+@@ -42074,6 +42385,7 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescripto
+             }
+         }
+     }
++    vsAhead.join();
+     // The two extra outputs are only needed by pipelines using
+     // [[barycentric_coord]]. Keep the application's shared function intact.
+     if (fsFn->_hasAirCompiled) {
+@@ -42959,6 +43271,7 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(pso, err);
+     });
+ }
+@@ -42973,6 +43286,7 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+                                                                             options:options
+                                                                          reflection:&refl
+                                                                               error:&err];
++        nm_v2_compile_slot_release();
+         if (completionHandler) completionHandler(pso, refl, err);
+     });
+ }
+@@ -43682,8 +43996,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     return YES;
+ }
+ 
+-// Holds the lock nm_air_compile() runs under for `holdUs` microseconds, as a cold shader compile on
+-// another thread would; `acquired` runs once the lock is held.
++// Holds the compiler lock for `holdUs` microseconds; `acquired` runs once the lock is held.
+ extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs,
+                                                        void (^acquired)(void)) {
+     NMV2DeviceState *st = nm_v2_state(device);
