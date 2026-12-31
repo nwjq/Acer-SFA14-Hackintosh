@@ -1,0 +1,838 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -483,13 +483,14 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+ // the tiles then skip the rest. Every tile must select its stream after emit_gmem_tile_begin.
+ struct GmemBinning {
+     uint64_t va = 0ULL;
++    uint32_t draw_pitch = 0u, prim_pitch = 0u;             // bytes for each of the 32 pipes
+     uint32_t draw_limit = 0u, prim_limit = 0u;             // bytes a pipe may write
+     uint32_t pipe_w = 0u, pipe_h = 0u;                     // tiles per pipe
+     uint32_t pipes_x = 0u, pipes_y = 0u;
+     bool overflow_check = true; // off only to tell its packets apart from the rest
+ };
+ inline constexpr uint32_t kGmemBinningDwords = 1200u, kGmemBinSelectDwords = 16u;
+-bool plan_gmem_binning(const NmA740GmemTilePlan &plan, uint64_t va, uint32_t bytes, GmemBinning &out);
++bool plan_gmem_binning(const NmA740GmemTilePlan &plan, GmemBinning &out); // the pipes alone
+ // Upper bound of what the draws can write, from the encoding that Mesa's fd6_vsc.cc describes.
+ // This is the protection against an overflow: a stream that really overflowed (limits 0x400 and 0x1000, as Mesa starts
+ // with) hung the X1-85 although the check after the binning pass was there to turn the streams off.
+@@ -501,10 +502,16 @@ struct GmemStreamBound {
+         // Tile mask, last instance, size of the primitive stream (at most 39 bits), checksum.
+         draw_bits += instances * (tiles_per_pipe + 42u);
+     }
+-    bool fits(const GmemBinning &b) const {
+-        return prim_bits / 8u + 64u <= b.prim_limit && draw_bits / 8u + 64u <= b.draw_limit;
++    static constexpr uint64_t pitch(uint64_t bits, uint64_t least) {
++        const uint64_t need = (bits / 8u + 64u + 0x100u + 4095u) & ~4095ULL; // 0x100: what may be written past the limit
++        return need > least ? need : least;
+     }
++    uint64_t draw_pitch() const { return pitch(draw_bits, 0x10000u); }
++    uint64_t prim_pitch() const { return pitch(prim_bits, 0x20000u); }
++    uint64_t total_bytes() const { return 32u * (draw_pitch() + prim_pitch()) + 4096u; }
+ };
++// Lays the streams out in the memory, or returns false and asks for more (nm_pm4_a740_stream_memory).
++bool place_gmem_streams(const GmemStreamBound &bound, uint64_t va, uint32_t bytes, GmemBinning &out);
+ NmEmitStatus emit_gmem_binning_begin(IbWriter &writer, const NmRenderPassBeginPayload &rp,
+                                      const NmA740GmemTilePlan &plan, const GmemBinning &binning);
+ NmEmitStatus emit_gmem_binning_end(IbWriter &writer, const GmemBinning &binning);
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -131,6 +131,10 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
+     NmPm4SegmentedResult *out_result);
+ void nm_pm4_a740_release_borrowed(void);
+ 
++/* Bytes of visibility stream memory that recent passes could use: 8, 16 or 32 MiB. Falls back to 8 MiB ten seconds
++ * after the last pass that needed more. */
++uint32_t nm_pm4_a740_stream_memory(void);
++
+ /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
+ void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
+ 
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -135,10 +135,13 @@ char msaa_binning_mode() {
+ }
+ 
+ // NATIVE_METAL_LOG_MSAA=1: the first 400 multisampled passes, on stderr and in the system log.
+-bool log_msaa_enabled() {
++bool log_msaa_wanted() {
+     static const bool on = [] { const char *e = std::getenv("NATIVE_METAL_LOG_MSAA"); return e && e[0] && e[0] != '0'; }();
++    return on;
++}
++bool log_msaa_enabled() {
+     static std::atomic<uint32_t> lines{0u};
+-    return on && lines.fetch_add(1u, std::memory_order_relaxed) < 400u;
++    return log_msaa_wanted() && lines.fetch_add(1u, std::memory_order_relaxed) < 400u;
+ }
+ void log_msaa(const char *line) {
+     std::fprintf(stderr, "%s\n", line);
+@@ -3063,16 +3066,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+                         // Without a visibility stream every tile replays every draw, and a multisampled pass has many
+                         // tiles. Queries and framebuffer fetch keep the plain replay.
+-                        // Why a multisampled pass replays every draw in every tile, or nullptr when it is binned.
+-                        const char *no_binning = [&]() -> const char * {
+-                            if (rp.sample_count <= 1u) return "single sample";
+-                            if (msaa_binning_mode() == '0') return "switched off";
+-                            if (limits.vsc_scratch_va == 0ULL) return "no stream memory";
+-                            if (rp.reserved > 1u) return "layers";
+-                            if (plan.total_tiles <= 2u) return "few tiles";
+-                            if (!cur_pass_oq.slots.empty()) return "visibility query";
+-                            if (raster_order_feedback || fetch_in_gmem || scan_pass_fb_fetch_mask(ci, end_ci) != 0u) return "framebuffer fetch";
+-                            for (uint32_t j = ci + 1u; j < end_ci; ++j) {
++                        auto body_blocks_binning = [&](uint32_t from, uint32_t to) -> const char * {
++                            if (scan_pass_fb_fetch_mask(from, to) != 0u) return "framebuffer fetch";
++                            for (uint32_t j = from + 1u; j < to; ++j) {
+                                 switch (commands[j].opcode) {
+                                     case NM_CMD_BARRIER: return "barrier";
+                                     case NM_CMD_WRITE_TIMESTAMP: return "timestamp";
+@@ -3082,6 +3078,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 }
+                             }
+                             return nullptr;
++                        };
++                        // Why a multisampled pass replays every draw in every tile, or nullptr when it is binned.
++                        const char *no_binning = [&]() -> const char * {
++                            if (rp.sample_count <= 1u) return "single sample";
++                            if (msaa_binning_mode() == '0') return "switched off";
++                            if (limits.vsc_scratch_va == 0ULL) return "no stream memory";
++                            if (rp.reserved > 1u) return "layers";
++                            if (plan.total_tiles <= 2u) return "few tiles";
++                            if (!cur_pass_oq.slots.empty()) return "visibility query";
++                            if (raster_order_feedback || fetch_in_gmem) return "framebuffer fetch";
++                            return body_blocks_binning(ci, end_ci);
+                         }();
+                         const bool binning_wanted = no_binning == nullptr;
+                         scratch_lim.draws_use_visibility = binning_wanted;
+@@ -3137,10 +3144,47 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 last_work_ci = j;
+                             }
+                         }
++                        // An MTLFence is a full barrier in the command stream here, whichever fence it names.
++                        auto plain_fence = [](const NmCommandRecord &c) -> bool {
++                            return (c.opcode == NM_CMD_WAIT_FENCE || c.opcode == NM_CMD_SIGNAL_FENCE) && c.inline_args[0] == 0ULL;
++                        };
++                        // Why a pass cannot be joined with its neighbours: work that must keep its place, or a shader write.
++                        auto pass_body_stays_apart = [&](uint32_t b_ci, uint32_t e_ci, bool allow_fences) -> const char * {
++                            if (commands[b_ci].inline_args[3] != 0ULL) return "visibility buffer";
++                            const char *fence = nullptr;
++                            for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
++                                const uint16_t op = commands[j].opcode;
++                                if (op == NM_CMD_BARRIER) return "barrier in the pass";
++                                if (op == NM_CMD_WRITE_TIMESTAMP) return "timestamp in the pass";
++                                if (op == NM_CMD_SET_VISIBILITY_RESULT && commands[j].inline_args[0] != NM_VISIBILITY_RESULT_DISABLED) return "query in the pass";
++                                if (op == NM_CMD_WAIT_FENCE || op == NM_CMD_SIGNAL_FENCE) {
++                                    if (!plain_fence(commands[j])) return "event in the pass";
++                                    if (!allow_fences) fence = "fence in the pass";
++                                    continue;
++                                }
++                                // Private per-fiber PVT_MEM scratch BO relocs are not cross-pass UAV writes.
++                                if (op == NM_CMD_BIND_RENDER_PIPELINE) continue;
++                                for (const auto &rel : relocs_by_cmd[j]) {
++                                    // bit 1 = ACCESS_WRITE (prevents cross-tile RAW/WAW/WAR UAV hazards)
++                                    if ((rel.access_flags & 2u) != 0u) {
++                                        return op == NM_CMD_SET_GRAPHICS_BINDLESS ? "write to a bound resource" : "write by another command";
++                                    }
++                                }
++                            }
++                            return fence;
++                        };
++                        // A multisampled pass whose shaders write nothing: only its attachments change, and what reads those is
++                        // checked separately. Its waits can then move ahead of it, and its updates behind it, and neither gets
++                        // weaker: a wait still follows all earlier work, an update still precedes all later work.
++                        const bool move_fences = rp.sample_count > 1u && pass_body_stays_apart(ci, end_ci, true) == nullptr;
+                         bool gmem_hoisted_wait_fence = false;
+                         bool gmem_hoisted_signal_fence = false;
+                         for (uint32_t j = ci + 1u; j < end_ci; ++j) {
+                             const uint16_t op = commands[j].opcode;
++                            if (move_fences && plain_fence(commands[j])) {
++                                (op == NM_CMD_WAIT_FENCE ? gmem_hoisted_wait_fence : gmem_hoisted_signal_fence) = true;
++                                continue;
++                            }
+                             if (op == NM_CMD_WAIT_FENCE && commands[j].inline_args[0] == 0ULL &&
+                                 j < first_work_ci) {
+                                 gmem_hoisted_wait_fence = true;
+@@ -3397,31 +3441,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             (limits.max_dwords_per_ib > preamble_guard_dw)
+                                 ? (limits.max_dwords_per_ib - preamble_guard_dw)
+                                 : 0u;
+-                        auto pass_body_has_sync_or_uav_write = [&](uint32_t b_ci, uint32_t e_ci) -> bool {
+-                            if (commands[b_ci].inline_args[3] != 0ULL) {
+-                                return true;
+-                            }
+-                            for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
+-                                const uint16_t op = commands[j].opcode;
+-                                if (op == NM_CMD_WAIT_FENCE || op == NM_CMD_SIGNAL_FENCE ||
+-                                    op == NM_CMD_BARRIER || op == NM_CMD_WRITE_TIMESTAMP ||
+-                                    (op == NM_CMD_SET_VISIBILITY_RESULT &&
+-                                     commands[j].inline_args[0] != NM_VISIBILITY_RESULT_DISABLED)) {
+-                                    return true;
+-                                }
+-                                if (op == NM_CMD_BIND_RENDER_PIPELINE) {
+-                                    // Private per-fiber PVT_MEM scratch BO relocs are not cross-pass UAV writes.
+-                                    continue;
+-                                }
+-                                for (const auto &rel : relocs_by_cmd[j]) {
+-                                    // bit 1 = ACCESS_WRITE (prevents cross-tile RAW/WAW/WAR UAV hazards)
+-                                    if ((rel.access_flags & 2u) != 0u) {
+-                                        return true;
+-                                    }
+-                                }
+-                            }
+-                            return false;
+-                        };
+ 
+                         // Pass A P1 (Mesa tu_cmd_buffer.cc:3733-3744): commands that have cross-tile
+                         // side-effects if replayed once per GMEM tile (VS/FS UAV writes/atomics,
+@@ -3596,7 +3615,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 r1.render_height != r2.render_height ||
+                                 s1 != s2 ||
+                                 r1.color_count != r2.color_count ||
+-                                r1.has_depth_stencil != r2.has_depth_stencil) {
++                                (r2.has_depth_stencil && !r1.has_depth_stencil)) {
+                                 return false;
+                             }
+                             out_rp = r1;
+@@ -3624,7 +3643,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     (a1.flags & ~NM_ATT_FLAG_HAS_RESOLVE_TARGET) |
+                                     ((rm2 & (1u << k)) ? NM_ATT_FLAG_HAS_RESOLVE_TARGET : 0u);
+                             }
+-                            if (r1.has_depth_stencil) {
++                            if (r1.has_depth_stencil && !r2.has_depth_stencil) {
++                                // The later pass leaves depth alone, so the merged one keeps the first pass's store.
++                                if ((r1.depth_stencil.flags & (NM_ATT_FLAG_HAS_RESOLVE_TARGET | NM_ATT_FLAG_HAS_SEPARATE_STENCIL)) != 0u) return false;
++                            } else if (r1.has_depth_stencil) {
+                                 const auto &d1 = r1.depth_stencil;
+                                 const auto &d2 = r2.depth_stencil;
+                                 if (!att_geom_eq(d1, d2) ||
+@@ -3673,18 +3695,41 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // Record fused pass command spans [begin_ci, end_ci] (initial span is P1).
+                         uint32_t cur_end_ci = end_ci;
+                         bool cur_unsplittable = unsplittable;
++                        // Between passes, a barrier that only orders attachment output after attachment output is there
++                        // because the next pass loads what this one stored. Inside one GMEM pass nothing is left to order.
++                        auto attachment_barrier = [](const NmCommandRecord &c) -> bool {
++                            constexpr uint64_t output = NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL;
++                            return c.opcode == NM_CMD_BARRIER && c.pass_id == 0u && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL &&
++                                   ((c.inline_args[0] | c.inline_args[1]) & ~output) == 0ULL;
++                        };
++                        // One that waits for kernels, copies or shaders waits for work before the joined passes, because their
++                        // own shaders write nothing. It can stand ahead of all of them. One that waits for attachment output
++                        // and lets a shader read stays: the picture it reads may be the one just drawn.
++                        auto earlier_work_barrier = [](const NmCommandRecord &c) -> bool {
++                            constexpr uint64_t work = NM_STAGE_VERTEX | NM_STAGE_FRAGMENT | NM_STAGE_COMPUTE | NM_STAGE_BLIT;
++                            return c.opcode == NM_CMD_BARRIER && c.pass_id == 0u && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL &&
++                                   (c.inline_args[0] & ~work) == 0ULL;
++                        };
++                        char fuse_stop[64] = ""; // why the next pass is not part of this one
+                         if (!fetch_in_gmem && oq_vis_va == 0ULL && cur_pass_oq.slots.empty() &&
+                             gmem_budget.combined_words + 64ULL <= eff_dw_limit &&
+                             unique_bos.size() <= limits.max_bo_refs_per_ib &&
+                             total_pass_relocs <= limits.max_relocs_per_ib &&
+-                            !pass_body_has_sync_or_uav_write(ci, end_ci) &&
++                            pass_body_stays_apart(ci, end_ci, move_fences) == nullptr &&
+                             !pass_body_uses_multi_viewport(ci, end_ci)) {
+                             std::vector<std::pair<uint64_t, uint64_t>> p1_ranges;
+                             if (collect_target_ranges(rp, resolve_colors, resolve_mask, p1_ranges) &&
+                                 !pass_body_overlaps_ranges(ci, end_ci, p1_ranges)) {
+-                                while (cur_end_ci + 1u < hdr.command_count &&
+-                                       commands[cur_end_ci + 1u].opcode == NM_CMD_BEGIN_PASS) {
+-                                    const uint32_t next_ci = cur_end_ci + 1u;
++                                for (;;) {
++                                    uint32_t next_ci = cur_end_ci + 1u;
++                                    bool earlier_wait = false;
++                                    while (rp.sample_count > 1u && next_ci < hdr.command_count) {
++                                        const auto &between = commands[next_ci];
++                                        if (move_fences && earlier_work_barrier(between)) earlier_wait = true;
++                                        else if (!attachment_barrier(between)) break;
++                                        ++next_ci;
++                                    }
++                                    if (next_ci >= hdr.command_count || commands[next_ci].opcode != NM_CMD_BEGIN_PASS) break;
+                                     const auto &next_cmd = commands[next_ci];
+                                     if (next_cmd.payload_bytes < sizeof(NmRenderPassBeginPayload) ||
+                                         next_cmd.inline_args[3] != 0ULL) {
+@@ -3731,7 +3776,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         }
+                                     }
+                                     if (end2 >= hdr.command_count) break;
+-                                    if (pass_body_has_sync_or_uav_write(next_ci, end2)) break;
++                                    if (const char *why = pass_body_stays_apart(next_ci, end2, move_fences)) {
++                                        std::snprintf(fuse_stop, sizeof(fuse_stop), "next has %s", why);
++                                        break;
++                                    }
++                                    if (binning_wanted && body_blocks_binning(next_ci, end2)) break;
+ 
+                                     NmRenderPassBeginPayload cand_rp{};
+                                     if (!try_merge_gmem_rp(rp, resolve_mask, rp2, resolve_mask2, cand_rp)) {
+@@ -3814,19 +3863,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     p2_pstate.rt_w = rp2.render_width;
+                                     p2_pstate.rt_h = rp2.render_height;
+                                     p2_pstate.ds_is_s8_only =
+-                                        cand_rp.has_depth_stencil &&
+-                                        (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
++                                        rp2.has_depth_stencil &&
++                                        (rp2.depth_stencil.pixel_format == NM_FMT_STENCIL8);
+                                     p2_pstate.has_depth_plane =
+-                                        cand_rp.has_depth_stencil && !p2_pstate.ds_is_s8_only;
++                                        rp2.has_depth_stencil && !p2_pstate.ds_is_s8_only;
+                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
+                                     p2_pstate.has_stencil_plane =
+-                                        cand_rp.has_depth_stencil &&
+-                                        (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
+-                                         cand_rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
++                                        rp2.has_depth_stencil &&
++                                        (rp2.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
++                                         rp2.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
+                                     p2_pstate.color_count = cand_rp.color_count;
+                                     p2_pstate.color_mask = pass_color_mask(cand_rp);
+                                     for (uint32_t j = next_ci + 1u; s_st == NM_EMIT_OK && j < end2; ++j) {
++                                        if (move_fences && plain_fence(commands[j])) continue;
+                                         s_st = emit_render_pass_inner_cmd(cand_seam_p2_w, j, true, p2_pstate);
+                                     }
+                                     if (s_st == NM_EMIT_OK) s_st = cand_seam_p2_w.end_pass(next_pid);
+@@ -3886,6 +3936,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     gmem_budget = cand_budget;
+                                     cur_unsplittable = cur_unsplittable || next_unspl;
+                                     fused_spans.push_back({next_ci, end2});
++                                    gmem_hoisted_wait_fence |= earlier_wait;
++                                    for (uint32_t j = next_ci + 1u; j < end2; ++j) {
++                                        gmem_hoisted_wait_fence |= commands[j].opcode == NM_CMD_WAIT_FENCE;
++                                        gmem_hoisted_signal_fence |= commands[j].opcode == NM_CMD_SIGNAL_FENCE;
++                                    }
+                                     cur_end_ci = end2;
+                                     // #250.3A: If P2 touched multi-viewport state (1..15), stop chaining
+                                     // so no subsequent P3 can inherit stale viewports 1..15!
+@@ -3896,6 +3951,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                         }
+ 
++                        if (!fuse_stop[0] && log_msaa_wanted()) {
++                            uint32_t next = cur_end_ci + 1u;
++                            while (next < hdr.command_count && attachment_barrier(commands[next])) ++next;
++                            if (!cur_pass_oq.slots.empty()) std::snprintf(fuse_stop, sizeof(fuse_stop), "query");
++                            else if (const char *why = pass_body_stays_apart(ci, end_ci, move_fences)) std::snprintf(fuse_stop, sizeof(fuse_stop), "%s", why);
++                            else if (next >= hdr.command_count) std::snprintf(fuse_stop, sizeof(fuse_stop), "end of batch");
++                            else std::snprintf(fuse_stop, sizeof(fuse_stop), "op %u args %llx %llx", commands[next].opcode,
++                                               (unsigned long long)commands[next].inline_args[0], (unsigned long long)commands[next].inline_args[1]);
++                        }
++
+                         // Scissor-union render-area clip (freedreno's gallium driver limits restore,
+                         // resolve and binning to the batch's max_scissor, fd_gmem.c). When every
+                         // attachment that is written back is also loaded (Load+Store), pixels outside
+@@ -4067,6 +4132,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
+                             const uint16_t op = commands[j].opcode;
+                             if (op == NM_CMD_BARRIER) {
++                                if (commands[j].pass_id == 0u) continue; // between joined passes
+                                 if (commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
+                                     has_fb_fetch_barrier = true;
+                                     fb_fetch_barrier_count += 1u;
+@@ -4295,18 +4361,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             (gmem_hoisted_signal_fence ? 24ULL : 0ULL);
+                         GmemBinning binning{};
+                         if (!no_binning) {
+-                            if (fused_spans.size() != 1u) no_binning = "fused passes";
+-                            else if (gmem_active_tiles <= 2u) no_binning = "few tiles in the scissor";
++                            if (gmem_active_tiles <= 2u) no_binning = "few tiles in the scissor";
+                             else if (pass_draw_count < 4u) no_binning = "few draws";
+                             else if (is_fb_fetch_pass) no_binning = "framebuffer fetch";
+                             else if (!gmem_budget.use_ib2) no_binning = "no second level commands";
+-                            else if (!plan_gmem_binning(plan, limits.vsc_scratch_va, limits.vsc_scratch_bytes, binning)) no_binning = "pipes";
++                            else if (!plan_gmem_binning(plan, binning)) no_binning = "pipes";
+                         }
+                         bool use_binning = no_binning == nullptr;
++                        uint32_t stream_kib = 0u;
+                         binning.overflow_check = msaa_binning_mode() != '1';
+                         if (use_binning) {
+                             GmemStreamBound bound;
+-                            for (uint32_t j = ci + 1u; j < end_ci; ++j) {
++                            for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
+                                 const auto &c = commands[j];
+                                 const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
+                                 if (!indexed && c.opcode != NM_CMD_DRAW_PRIMITIVES) continue;
+@@ -4316,8 +4382,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 const uint32_t type = static_cast<uint32_t>(indexed ? c.inline_args[1] : c.inline_args[0]);
+                                 bound.add(type == NM_PRIM_TRIANGLE_LIST ? vertices / 3u : vertices, instances, binning.pipe_w * binning.pipe_h);
+                             }
+-                            use_binning = bound.fits(binning);
++                            use_binning = place_gmem_streams(bound, limits.vsc_scratch_va, limits.vsc_scratch_bytes, binning);
+                             if (!use_binning) no_binning = "streams too long";
++                            stream_kib = static_cast<uint32_t>(std::min<uint64_t>(bound.total_bytes() >> 10u, UINT32_MAX));
+                         }
+                         static thread_local SegmentedBatch tls_gmem_binning_batch;
+                         if (tls_gmem_binning_batch.words.capacity() > 262144u) std::vector<uint32_t>().swap(tls_gmem_binning_batch.words);
+@@ -4326,18 +4393,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             st = bin_scratch.ensure_budget(scratch_lim.max_dwords_per_ib > 16u ? scratch_lim.max_dwords_per_ib - 16u : 0u,
+                                                            0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                             if (st == NM_EMIT_OK) st = bin_scratch.begin_pass(pass_id, true);
+-                            PassInnerState bin_pstate{};
+-                            bin_pstate.binning_only = true;
+-                            bin_pstate.rt_w = rp.render_width;
+-                            bin_pstate.rt_h = rp.render_height;
+-                            bin_pstate.ds_is_s8_only = gmem_pstate.ds_is_s8_only;
+-                            bin_pstate.has_depth_plane = gmem_pstate.has_depth_plane;
+-                            bin_pstate.has_stencil_plane = gmem_pstate.has_stencil_plane;
+-                            bin_pstate.color_count = gmem_pstate.color_count;
+-                            bin_pstate.color_mask = gmem_pstate.color_mask;
+-                            for (uint32_t j = ci + 1u; st == NM_EMIT_OK && j < end_ci; ++j) {
+-                                if (commands[j].opcode == NM_CMD_WAIT_FENCE || commands[j].opcode == NM_CMD_SIGNAL_FENCE) continue;
+-                                st = emit_render_pass_inner_cmd(bin_scratch, j, true, bin_pstate);
++                            for (size_t k = 0; st == NM_EMIT_OK && k < fused_spans.size(); ++k) {
++                                const auto [from, to] = fused_spans[k];
++                                // The same start as the recording of the draws above.
++                                if (k != 0u) st = emit_metal_default_dynamic_state(bin_scratch, rp.render_width, rp.render_height);
++                                const NmRenderPassBeginPayload own = k == 0u ? rp : read_render_pass(from);
++                                PassInnerState bin_pstate{};
++                                bin_pstate.binning_only = true;
++                                bin_pstate.rt_w = own.render_width;
++                                bin_pstate.rt_h = own.render_height;
++                                const uint16_t zs = own.has_depth_stencil ? own.depth_stencil.pixel_format : uint16_t(NM_FMT_NONE);
++                                bin_pstate.ds_is_s8_only = zs == NM_FMT_STENCIL8;
++                                bin_pstate.has_depth_plane = own.has_depth_stencil && !bin_pstate.ds_is_s8_only;
++                                bin_pstate.has_stencil_plane = zs == NM_FMT_STENCIL8 || zs == NM_FMT_DEPTH32_FLOAT_STENCIL8 || (k == 0u && has_sep_stencil);
++                                bin_pstate.color_count = own.color_count;
++                                bin_pstate.color_mask = pass_color_mask(own);
++                                for (uint32_t j = from + 1u; st == NM_EMIT_OK && j < to; ++j) {
++                                    if (commands[j].opcode == NM_CMD_WAIT_FENCE || commands[j].opcode == NM_CMD_SIGNAL_FENCE) continue;
++                                    st = emit_render_pass_inner_cmd(bin_scratch, j, true, bin_pstate);
++                                }
+                             }
+                             if (st == NM_EMIT_OK) st = bin_scratch.end_pass(pass_id);
+                             if (st == NM_EMIT_OK) st = bin_scratch.finish(tls_gmem_binning_batch);
+@@ -4377,7 +4451,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             } else {
+                                 return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                             }
+-                        } else if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, cur_end_ci)) {
++                        } else if (plan.total_tiles > 1u &&
++                                   std::any_of(fused_spans.begin(), fused_spans.end(), [&](const auto &sp) {
++                                       return pass_body_unsafe_for_multitile_gmem(sp.first, sp.second);
++                                   })) {
+                             if (can_fallback_to_sysmem(rp)) {
+                                 fallback_sysmem = true;
+                             } else {
+@@ -4447,11 +4524,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             char line[400];
+                             std::snprintf(line, sizeof(line),
+                                 "msaa pass %ux%u x%u tiles=%u draws=%u spans=%zu colors=%u fmt=%u layout=%u load=%u store=%u resolve=%x "
+-                                "depth=%u fmt=%u load=%u store=%u flags=%x words=%zu %s: %s",
++                                "depth=%u fmt=%u load=%u store=%u flags=%x words=%zu streams=%uK of %uK %s: %s, next: %s",
+                                 rp.render_width, rp.render_height, rp.sample_count, gmem_active_tiles, pass_draw_count, fused_spans.size(),
+                                 rp.color_count, c0.pixel_format, c0.layout, c0.load_action, c0.store_action, resolve_mask,
+-                                rp.has_depth_stencil, ds.pixel_format, ds.load_action, ds.store_action, ds.flags, body_batch.words.size(),
+-                                fallback_sysmem ? "sysmem" : "gmem", no_binning ? no_binning : "binned");
++                                rp.has_depth_stencil, ds.pixel_format, ds.load_action, ds.store_action, ds.flags, body_batch.words.size(), stream_kib, limits.vsc_scratch_bytes >> 10u,
++                                fallback_sysmem ? "sysmem" : "gmem", no_binning ? no_binning : "binned", fuse_stop);
+                             log_msaa(line);
+                         }
+                         if (!fallback_sysmem) {
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -10,7 +10,9 @@
+ #include "pm4_a740/ubwc_a740.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <bit>
++#include <chrono>
+ #include <cmath>
+ #include <cstring>
+ #include <initializer_list>
+@@ -2641,33 +2643,57 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
+ // emit_vsc_overflow_test, tu6_emit_tile_select) and tu_util.cc (tu_tiling_config_update_pipe_layout).
+ // Memory: primitive streams, draw streams, draw stream sizes, then a two word command buffer that turns the
+ // streams off for the whole pass when one of them did not fit.
+-constexpr uint32_t kVscPipes = 32u, kVscPad = 0x100u, kVscDrawPitch = 0x10000u, kVscPrimPitch = 0x20000u;
+-constexpr uint32_t kVscDrawOffset = kVscPipes * kVscPrimPitch;
+-constexpr uint32_t kVscSizeOffset = kVscDrawOffset + kVscPipes * kVscDrawPitch;
+-constexpr uint32_t kVscOverrideOffset = kVscSizeOffset + kVscPipes * 4u;
+-constexpr uint32_t kVscBytes = kVscOverrideOffset + 64u;
+-
+-bool plan_gmem_binning(const NmA740GmemTilePlan &plan, uint64_t va, uint32_t bytes, GmemBinning &out) {
+-    if (va == 0ULL || (va & 0xFFFULL) != 0ULL || bytes < kVscBytes || plan.tile_count_x == 0u || plan.tile_count_y == 0u) {
+-        return false;
+-    }
++constexpr uint32_t kVscPipes = 32u, kVscPad = 0x100u;
++static uint32_t vsc_draw_offset(const GmemBinning &b) { return kVscPipes * b.prim_pitch; }
++static uint32_t vsc_size_offset(const GmemBinning &b) { return vsc_draw_offset(b) + kVscPipes * b.draw_pitch; }
++static uint32_t vsc_override_offset(const GmemBinning &b) { return vsc_size_offset(b) + kVscPipes * 4u; }
++
++bool plan_gmem_binning(const NmA740GmemTilePlan &plan, GmemBinning &out) {
+     out = GmemBinning{};
+-    out.va = va;
+-    out.draw_limit = kVscDrawPitch - kVscPad;
+-    out.prim_limit = kVscPrimPitch - kVscPad;
+-    out.pipe_w = out.pipe_h = 1u;
+-    out.pipes_x = plan.tile_count_x;
+-    out.pipes_y = plan.tile_count_y;
+-    while (out.pipes_x * out.pipes_y > kVscPipes) {
+-        if (out.pipe_w < out.pipe_h) {
+-            out.pipe_w += 1u;
+-            out.pipes_x = (plan.tile_count_x + out.pipe_w - 1u) / out.pipe_w;
+-        } else {
+-            out.pipe_h += 1u;
+-            out.pipes_y = (plan.tile_count_y + out.pipe_h - 1u) / out.pipe_h;
++    if (plan.tile_count_x == 0u || plan.tile_count_y == 0u) return false;
++    // Few tiles in each pipe keep the masks in the primitive stream short.
++    uint32_t best = 33u;
++    for (uint32_t h = 1u; h <= 32u; ++h) {
++        for (uint32_t w = 1u; w * h < best; ++w) {
++            const uint32_t x = (plan.tile_count_x + w - 1u) / w, y = (plan.tile_count_y + h - 1u) / h;
++            if (x * y > kVscPipes) continue;
++            best = w * h;
++            out.pipe_w = w;
++            out.pipe_h = h;
++            out.pipes_x = x;
++            out.pipes_y = y;
++            break;
++        }
++    }
++    return best <= 32u;
++}
++
++static std::atomic<uint32_t> g_stream_want{0u};
++static std::atomic<int64_t> g_stream_want_time{0};
++static int64_t stream_clock() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++bool place_gmem_streams(const GmemStreamBound &bound, uint64_t va, uint32_t bytes, GmemBinning &out) {
++    constexpr uint64_t kLeast = 8u << 20u, kMost = 32u << 20u;
++    const uint64_t total = bound.total_bytes();
++    if (total > kMost) return false;
++    if (total > kLeast) {
++        const uint32_t size = total > (kMost / 2u) ? uint32_t(kMost) : uint32_t(kMost / 2u);
++        const int64_t now = stream_clock();
++        // The larger of two recent wishes stays.
++        if (size >= g_stream_want.load(std::memory_order_relaxed) || now - g_stream_want_time.load(std::memory_order_relaxed) > 10000) {
++            g_stream_want.store(size, std::memory_order_relaxed);
++            g_stream_want_time.store(now, std::memory_order_relaxed);
+         }
+     }
+-    return out.pipe_w * out.pipe_h <= 32u;
++    if (va == 0ULL || (va & 0xFFFULL) != 0ULL || total > bytes) return false;
++    out.va = va;
++    out.draw_pitch = static_cast<uint32_t>(bound.draw_pitch());
++    out.prim_pitch = static_cast<uint32_t>(bound.prim_pitch());
++    out.draw_limit = out.draw_pitch - kVscPad;
++    out.prim_limit = out.prim_pitch - kVscPad;
++    return true;
+ }
+ 
+ NmEmitStatus emit_gmem_binning_begin(IbWriter &writer, const NmRenderPassBeginPayload &rp,
+@@ -2679,10 +2705,10 @@ NmEmitStatus emit_gmem_binning_begin(IbWriter &writer, const NmRenderPassBeginPa
+     };
+     auto lo = [&](uint32_t offset) { return static_cast<uint32_t>(b.va + offset); };
+     auto hi = [&](uint32_t offset) { return static_cast<uint32_t>((b.va + offset) >> 32u); };
+-    pkt(CP_MEM_WRITE, {lo(kVscOverrideOffset), hi(kVscOverrideOffset), pm4_pkt7_hdr(CP_SET_VISIBILITY_OVERRIDE, 1u), 0u});
++    pkt(CP_MEM_WRITE, {lo(vsc_override_offset(b)), hi(vsc_override_offset(b)), pm4_pkt7_hdr(CP_SET_VISIBILITY_OVERRIDE, 1u), 0u});
+     pkt(CP_SET_PSEUDO_REG, {
+-        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE), lo(kVscDrawOffset), hi(kVscDrawOffset),
+-        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_SIZE_BASE), lo(kVscSizeOffset), hi(kVscSizeOffset),
++        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE), lo(vsc_draw_offset(b)), hi(vsc_draw_offset(b)),
++        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_SIZE_BASE), lo(vsc_size_offset(b)), hi(vsc_size_offset(b)),
+         A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_PRIM_BASE), lo(0u), hi(0u)});
+     reg(VPC_SO_OVERRIDE(A7XX, .disable = false));
+     reg(GRAS_SC_BIN_CNTL(A7XX, .binw = plan.bin_w, .binh = plan.bin_h, .render_mode = BINNING_PASS,
+@@ -2710,9 +2736,9 @@ NmEmitStatus emit_gmem_binning_begin(IbWriter &writer, const NmRenderPassBeginPa
+         }
+     }
+     if (st == NM_EMIT_OK) st = writer.emit_pkt4(REG_A6XX_VSC_PIPE_CONFIG_REG(0), pipes, kVscPipes);
+-    reg(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(kVscPrimPitch));
++    reg(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(b.prim_pitch));
+     reg(A6XX_VSC_PIPE_DATA_PRIM_LENGTH(b.prim_limit));
+-    reg(A6XX_VSC_PIPE_DATA_DRAW_STRIDE(kVscDrawPitch));
++    reg(A6XX_VSC_PIPE_DATA_DRAW_STRIDE(b.draw_pitch));
+     reg(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(b.draw_limit));
+     reg(VSC_UNKNOWN_0D08(A7XX, 0));
+     // No fragment state may be loaded or left queued from here on: Mesa keeps it out with the BINNING mask of its
+@@ -2737,7 +2763,7 @@ NmEmitStatus emit_gmem_binning_end(IbWriter &writer, const GmemBinning &b) {
+     };
+     pkt(CP_WAIT_FOR_IDLE, {});
+     pkt(CP_WAIT_FOR_ME, {});
+-    const uint64_t override_va = b.va + kVscOverrideOffset + 4u;
++    const uint64_t override_va = b.va + vsc_override_offset(b) + 4u;
+     auto test = [&](uint32_t reg, uint32_t limit) {
+         pkt(CP_COND_WRITE5, {CP_COND_WRITE5_0_FUNCTION(WRITE_GE) | CP_COND_WRITE5_0_WRITE_MEMORY, reg, 0u,
+                              CP_COND_WRITE5_3_REF(limit), CP_COND_WRITE5_4_MASK(~0u),
+@@ -2771,9 +2797,9 @@ NmEmitStatus emit_gmem_bin_select(IbWriter &writer, const NmA740GmemTilePlan &pl
+     if (st != NM_EMIT_OK) return st;
+     const uint32_t bin[4] = {
+         CP_SET_BIN_DATA5_0_VSC_SIZE(w * h) | CP_SET_BIN_DATA5_0_VSC_N(slot) | CP_SET_BIN_DATA5_0_VSC_MASK(1u),
+-        pipe * kVscDrawPitch,
++        pipe * b.draw_pitch,
+         pipe * 4u,
+-        pipe * kVscPrimPitch,
++        pipe * b.prim_pitch,
+     };
+     st = writer.emit_pkt7(CP_SET_BIN_DATA5_OFFSET, bin, 4);
+     if (st != NM_EMIT_OK) return st;
+@@ -2781,7 +2807,7 @@ NmEmitStatus emit_gmem_bin_select(IbWriter &writer, const NmA740GmemTilePlan &pl
+         const uint32_t off = 0u;
+         return writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &off, 1);
+     }
+-    const uint64_t va = b.va + kVscOverrideOffset;
++    const uint64_t va = b.va + vsc_override_offset(b);
+     const uint32_t ib[3] = {static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32u), 2u};
+     return writer.emit_pkt7(CP_INDIRECT_BUFFER, ib, 3);
+ }
+@@ -2901,3 +2927,10 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+ }
+ 
+ } // namespace nm::pm4
++
++extern "C" uint32_t nm_pm4_a740_stream_memory(void) {
++    using namespace nm::pm4;
++    const uint32_t want = g_stream_want.load(std::memory_order_relaxed);
++    const bool recent = stream_clock() - g_stream_want_time.load(std::memory_order_relaxed) <= 10000;
++    return want != 0u && recent ? want : 8u << 20u;
++}
+diff --git a/cpp/pm4-a740/tests/gmem_binning_test.cpp b/cpp/pm4-a740/tests/gmem_binning_test.cpp
+--- a/cpp/pm4-a740/tests/gmem_binning_test.cpp
++++ b/cpp/pm4-a740/tests/gmem_binning_test.cpp
+@@ -25,17 +25,21 @@ template <class T> static void append_pod(std::vector<uint8_t> &to, const T &v)
+     to.insert(to.end(), p, p + sizeof(v));
+ }
+ 
+-static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch, uint32_t scratch_bytes) {
++// between: 0 for one pass, otherwise the stages of the barriers between three passes over the same attachments.
++static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch, uint32_t scratch_bytes, uint32_t between = 0u) {
++    const uint32_t both = NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL;
++    const bool fused = (between & ~both) == 0u;
+     const uint64_t as_gen = 1u;
+     std::vector<uint8_t> pl;
+     std::vector<NmCommandRecord> cmds;
+-    std::vector<NmResourceDescriptor> ress(3);
++    std::vector<NmResourceDescriptor> ress(4);
+     const uint32_t stride = ((W + 15u) & ~15u) * 16u, rows = (H + 3u) & ~3u;
+     const uint64_t sizes[3] = {4096u, 4096u, uint64_t(((W + 15u) & ~15u) * 4u) * rows};
+     ress[0] = make_res(1, NM_RES_SHADER_BINARY, 0x100000000ULL, sizes[0], as_gen);
+     ress[1] = make_res(2, NM_RES_SHADER_BINARY, 0x110000000ULL, sizes[1], as_gen);
+     ress[2] = make_res(3, NM_RES_TEXTURE_2D, 0x120000000ULL, sizes[2], as_gen, NM_FMT_BGRA8_UNORM, W, H,
+                        ((W + 15u) & ~15u) * 4u, NM_LAYOUT_LINEAR);
++    ress[3] = make_res(4, NM_RES_TEXTURE_2D, 0x140000000ULL, uint64_t(stride) * rows, as_gen, NM_FMT_BGRA8_UNORM, W, H, stride, NM_LAYOUT_LINEAR);
+     NmRenderPassBeginPayload rp{};
+     rp.render_mode = NM_RENDER_MODE_GMEM;
+     rp.color_count = 1;
+@@ -56,8 +60,13 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+     bp.opcode = NM_CMD_BEGIN_PASS; bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS; bp.pass_id = 1u;
+     bp.resource_start = 2u; bp.resource_count = 1u; bp.payload_bytes = sizeof(rp) + sizeof(res);
+     bp.inline_args[0] = 1u; bp.inline_args[1] = 1u;
++    if (between) {
++        c.va = ress[3].gpu_addr.va; c.size_bytes = uint64_t(stride) * rows;
++        c.store_action = NM_STORE_ACTION_STORE; c.flags = 0u;
++        bp.payload_bytes = sizeof(rp);
++    }
+     append_pod(pl, rp);
+-    append_pod(pl, res);
++    if (!between) append_pod(pl, res);
+     cmds.push_back(bp);
+     NmRenderPipelinePayload pso{};
+     pso.vs_va = ress[0].gpu_addr.va; pso.vs_instrlen = 1u; pso.vs_constlen_vec4s = 4u; pso.vs_full_regs = 4u;
+@@ -70,7 +79,39 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+     append_pod(pl, pso);
+     cmds.push_back(bind);
+     const uint32_t kDraws = 6u;
++    auto next_pass = [&](bool last) {
++        auto update = command(NM_CMD_SIGNAL_FENCE);
++        update.pass_id = last ? 2u : 1u;
++        cmds.push_back(update);
++        auto end = command(NM_CMD_END_PASS);
++        end.inline_args[0] = end.pass_id = last ? 2u : 1u;
++        cmds.push_back(end);
++        NmCommandRecord barrier{};
++        barrier.opcode = NM_CMD_BARRIER;
++        barrier.inline_args[0] = NM_STAGE_COLOR_OUTPUT; barrier.inline_args[1] = between;
++        cmds.push_back(barrier);
++        barrier.inline_args[0] = NM_STAGE_COMPUTE; barrier.inline_args[1] = NM_STAGE_VERTEX | NM_STAGE_FRAGMENT; // earlier work
++        cmds.push_back(barrier);
++        auto p = bp;
++        auto r2 = rp;
++        r2.colors[0].load_action = NM_LOAD_ACTION_LOAD;
++        if (last) { r2.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE; r2.colors[0].flags = NM_ATT_FLAG_HAS_RESOLVE_TARGET; }
++        while (pl.size() % 8u) pl.push_back(0u);
++        p.pass_id = last ? 3u : 2u; p.inline_args[0] = p.pass_id;
++        p.payload_offset = uint32_t(pl.size()); p.payload_bytes = sizeof(r2) + (last ? sizeof(res) : 0u);
++        append_pod(pl, r2);
++        if (last) append_pod(pl, res);
++        cmds.push_back(p);
++        auto wait = command(NM_CMD_WAIT_FENCE);
++        wait.pass_id = p.pass_id;
++        cmds.push_back(wait);
++    };
+     for (uint32_t d = 0; d < kDraws; ++d) {
++        if (between && d == 4u) {
++            next_pass(false);
++            cmds.push_back(bind);
++            cmds.back().pass_id = 2u;
++        }
+         for (uint32_t stage : {0u, 4u}) { // vertex and fragment constants
+             auto k = command(NM_CMD_SET_GRAPHICS_CONSTANTS);
+             k.inline_args[0] = stage; k.payload_offset = uint32_t(pl.size()); k.payload_bytes = 16u;
+@@ -82,10 +123,24 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+         draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST; draw.inline_args[1] = 3ULL << 32; draw.inline_args[2] = 1ULL;
+         cmds.push_back(draw);
+     }
++    if (between) {
++        for (size_t i = 0, pass = 0; i < cmds.size(); ++i) {
++            if (cmds[i].opcode == NM_CMD_BEGIN_PASS) pass = cmds[i].pass_id;
++            else if (cmds[i].opcode != NM_CMD_BARRIER) cmds[i].pass_id = uint32_t(pass);
++        }
++        next_pass(true); // no draws
++    }
+     auto end = command(NM_CMD_END_PASS);
+-    end.inline_args[0] = 1u;
++    end.inline_args[0] = end.pass_id = between ? 3u : 1u;
+     cmds.push_back(end);
+-    auto bytes = build_batch(as_gen, cmds, ress, {}, {}, pl);
++    std::vector<NmRelocEntry> rels; // each pass writes its attachment, as the driver records it
++    for (uint32_t i = 0; between && i < cmds.size(); ++i) {
++        if (cmds[i].opcode != NM_CMD_BEGIN_PASS) continue;
++        NmRelocEntry e{};
++        e.command_index = i; e.resource_index = 3u; e.expected_va = ress[3].gpu_addr.va; e.access_flags = 2u;
++        rels.push_back(e);
++    }
++    auto bytes = build_batch(as_gen, cmds, ress, rels, {}, pl);
+     nm::pm4::IbLimits lim{};
+     lim.max_dwords_per_ib = 1000000;
+     lim.enable_gmem_ib2 = true;
+@@ -96,8 +151,19 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+     if (st != NM_EMIT_OK) std::printf("emit %d\n", int(st));
+     assert(st == NM_EMIT_OK && b.segments.size() == 1u);
+ 
++    if (!fused) {
++        uint32_t begun = 0u;
++        decode(b.words, 0, b.words.size(), [&](bool reg, uint32_t id, const uint32_t *v, uint32_t, size_t) {
++            begun += !reg && id == CP_SET_MARKER && (v[0] & 0xFu) == RM6_BIN_RENDER_START;
++        });
++        assert(begun == 3u * plan.total_tiles);
++        std::printf("%ux%u: three passes stay apart, ok\n", W, H);
++        return;
++    }
++    uint32_t loads = 0u, stores = 0u;
+     std::map<size_t, std::pair<uint32_t, uint32_t>> calls;
+     for (const auto &p : b.ib2_patches) calls[p.ib1_word_offset] = {p.ib2_word_offset, p.ib2_word_count};
++    uint32_t resolve_op = 0u;
+     enum { Outside, Binning, Tile } where = Outside;
+     uint32_t binnings = 0, tiles = 0, selected = 0, draws_ended = 0, tests = 0, override_calls = 0, prim_pitch = 0, draw_pitch = 0, prim_len = 0, draw_len = 0;
+     uint64_t prim = 0, draw_base = 0, size_base = 0, flag = 0;
+@@ -128,6 +194,7 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+     };
+     decode(b.words, 0, b.words.size(), [&](bool reg, uint32_t id, const uint32_t *v, uint32_t n, size_t at) {
+         if (reg) {
++            if (id == REG_A6XX_RB_RESOLVE_OPERATION) resolve_op = v[0] & 0x3u;
+             if (id == REG_A6XX_VSC_PIPE_DATA_PRIM_STRIDE) prim_pitch = v[0];
+             if (id == REG_A6XX_VSC_PIPE_DATA_PRIM_LENGTH) prim_len = v[0];
+             if (id == REG_A6XX_VSC_PIPE_DATA_DRAW_STRIDE) draw_pitch = v[0];
+@@ -146,6 +213,10 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+             }
+             return;
+         }
++        if (id == CP_EVENT_WRITE7) {
++            loads += (v[0] & 0xFFu) == CCU_RESOLVE && resolve_op == BLIT_EVENT_LOAD;
++            stores += (v[0] & 0xFFu) == CCU_RESOLVE && resolve_op != BLIT_EVENT_LOAD && resolve_op != BLIT_EVENT_CLEAR;
++        }
+         if (id == CP_SET_MARKER) {
+             const uint32_t mode = v[0] & 0xFu;
+             if (mode == RM6_BIN_VISIBILITY) { assert(where == Outside && binning_ended); where = Binning; binning_ended = false; ++binnings; }
+@@ -186,6 +257,7 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+     });
+     assert(where == Outside && binnings == 1u && tiles == plan.total_tiles && selected == tiles && draws_ended == tiles);
+     assert(override_calls == (overflow_check ? tiles : 0u));
++    assert(loads == 0u && stores == tiles); // the four samples never reach memory, only the resolved picture
+     const uint64_t top = scratch + scratch_bytes;
+     assert(prim == scratch && prim + 32ULL * prim_pitch <= draw_base && draw_base + 32ULL * draw_pitch <= size_base);
+     assert(size_base + 128u <= flag && flag + 8u <= top && prim_len < prim_pitch && draw_len < draw_pitch);
+@@ -199,19 +271,37 @@ static void check_bound() {
+     NmA740GmemTilePlan plan{};
+     plan.tile_count_x = 6; plan.tile_count_y = 5; plan.total_tiles = 30; plan.bin_w = 480; plan.bin_h = 384;
+     nm::pm4::GmemBinning b;
+-    assert(nm::pm4::plan_gmem_binning(plan, 0x200000000ULL, 8u << 20, b) && b.pipe_w * b.pipe_h == 1u);
+-    nm::pm4::GmemStreamBound map, big, instanced;
+-    for (int i = 0; i < 660; ++i) map.add(200u, 1u, 1u);
+-    assert(map.fits(b)); // like the map
+-    big.add(300000u, 1u, 1u);
+-    assert(!big.fits(b)); // 4 bits each are more than 128 KiB
+-    instanced.add(1u, 20000u, 1u);
+-    assert(!instanced.fits(b)); // the draw stream has a packet per instance
++    assert(nm::pm4::plan_gmem_binning(plan, b) && b.pipe_w * b.pipe_h == 1u);
++    const uint64_t va = 0x200000000ULL;
++    nm::pm4::GmemStreamBound small, large, huge, instanced;
++    for (int i = 0; i < 660; ++i) small.add(200u, 1u, 1u);
++    assert(nm::pm4::place_gmem_streams(small, va, 8u << 20, b) && nm_pm4_a740_stream_memory() == 8u << 20);
++    large.add(1000000u, 1u, 1u); // 500 KB in each pipe
++    assert(!nm::pm4::place_gmem_streams(large, va, 8u << 20, b) && nm_pm4_a740_stream_memory() == 32u << 20);
++    assert(nm::pm4::place_gmem_streams(large, va, 32u << 20, b) && b.prim_limit >= 500000u);
++    assert(32ULL * (b.prim_pitch + b.draw_pitch) + 136u <= 32u << 20);
++    huge.add(3000000u, 1u, 1u);
++    assert(!nm::pm4::place_gmem_streams(huge, va, 32u << 20, b));
++    instanced.add(1u, 200000u, 1u); // the draw stream has a packet per instance
++    assert(instanced.draw_pitch() * 8u >= 200000u * 43u);
++    // Every grid that a target can have is covered by at most 32 pipes of at most 32 tiles.
++    for (uint32_t x = 1; x <= 40; ++x) for (uint32_t y = 1; y <= 25; ++y) {
++        plan.tile_count_x = x; plan.tile_count_y = y;
++        const bool ok = nm::pm4::plan_gmem_binning(plan, b);
++        if (!ok) { assert(x * y > 32u * 16u); continue; }
++        assert(b.pipes_x * b.pipes_y <= 32u && b.pipe_w * b.pipe_h <= 32u && b.pipes_x * b.pipe_w >= x && b.pipes_y * b.pipe_h >= y);
++        assert((b.pipes_x - 1u) * b.pipe_w < x && (b.pipes_y - 1u) * b.pipe_h < y);
++    }
++    plan.tile_count_x = 10; plan.tile_count_y = 7;
++    assert(nm::pm4::plan_gmem_binning(plan, b) && b.pipe_w * b.pipe_h == 3u); // the map
+ }
+ 
+ int main(int argc, char **argv) {
+     check_bound();
+     const char *mode = argc > 1 ? argv[1] : "2";
+     setenv("NATIVE_METAL_MSAA_BINNING", mode, 1);
+-    for (auto [w, h] : {std::pair{1280u, 800u}, {2844u, 1830u}, {4096u, 4096u}, {1000u, 700u}}) check(w, h, mode[0] != '1', 0x200000000ULL, 8u << 20);
++    for (auto [w, h] : {std::pair{1280u, 800u}, {2844u, 1830u}, {4096u, 4096u}, {1000u, 700u}}) {
++        for (uint32_t between : {0u, uint32_t(NM_STAGE_COLOR_OUTPUT), uint32_t(NM_STAGE_COLOR_OUTPUT | NM_STAGE_FRAGMENT)})
++            check(w, h, mode[0] != '1', 0x200000000ULL, 8u << 20, between);
++    }
+ }
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -281,6 +281,7 @@ unsafe extern "C" {
+         out_result: *mut NmPm4SegmentedResult,
+     ) -> i32;
+     fn nm_pm4_a740_release_borrowed();
++    fn nm_pm4_a740_stream_memory() -> u32;
+     fn nm_pm4_a740_take_last_failure(
+         site_out: *mut core::ffi::c_char,
+         site_cap: usize,
+@@ -8094,8 +8095,9 @@ fn batch_commit_impl(
+                     // 512 KiB per slot hold 3024x1964. Larger targets, up to 4096x4096, get a larger buffer.
+                     let wanted = (2u32 * 1024 * 1024)
+                         .max(prepared.telemetry.lrz_slot_bytes * NM_PM4_LRZ_MAX_SLOTS as u32);
+-                    // Multisampled GMEM passes keep their visibility streams in 8 MiB behind the LRZ slots.
+-                    const VSC_BYTES: u32 = 8 * 1024 * 1024;
++                    // Multisampled GMEM passes keep their visibility streams behind the LRZ slots: 8 MiB, more while
++                    // recent passes have a lot of geometry.
++                    let vsc_wanted = unsafe { nm_pm4_a740_stream_memory() };
+                     static MSAA_BINNING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                     let has_ms_rp = prepared.telemetry.multisample_pass_count > 0
+                         && *MSAA_BINNING.get_or_init(|| {
+@@ -8106,7 +8108,7 @@ fn batch_commit_impl(
+                     let held = matches!(g.lrz_scratch_bo, Some((saved_gen, _, va, _)) if saved_gen == as_gen && va != 0);
+                     let need_alloc = match g.lrz_scratch_bo {
+                         Some((_, _, va, sz))
+-                            if held && (!has_depth_rp || lrz_part >= wanted) && (!has_ms_rp || sz - lrz_part >= VSC_BYTES) =>
++                            if held && (!has_depth_rp || lrz_part >= wanted) && (!has_ms_rp || sz - lrz_part == vsc_wanted) =>
+                         {
+                             if has_depth_rp || has_ms_rp {
+                                 g.lrz_last_used = Some(std::time::Instant::now());
+@@ -8121,7 +8123,7 @@ fn batch_commit_impl(
+                     if need_alloc {
+                         let lrz_part = if held { lrz_part.max(wanted) } else { wanted };
+                         let streams = has_ms_rp || matches!(g.lrz_scratch_bo, Some((_, _, _, sz)) if held && sz > g.lrz_part_bytes);
+-                        let scratch_bytes = lrz_part + if streams { VSC_BYTES } else { 0 };
++                        let scratch_bytes = lrz_part + if streams { vsc_wanted } else { 0 };
+                         if let Some((_, old_tok, _, _)) = g.lrz_scratch_bo.take() {
+                             if g.lrz_commit_pins > 0
+                                 || !g.submitted_fences.is_empty()

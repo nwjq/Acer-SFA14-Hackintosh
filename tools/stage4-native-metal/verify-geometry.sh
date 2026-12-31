@@ -19,7 +19,7 @@ all_probes=(geometry stage_input strides tessellation mesh tile counters icb cop
             raytracing_objects compile_parallel compile_determinism reflection_identity barrier_limit
             depth_views depth_copies declared_writes surface_cache view_swizzle
             tile_passes tile_deferred tile_samples tile_slices random_passes random_targets
-            scheduled_surfaces framebuffer_fetch_overlap)
+            scheduled_surfaces framebuffer_fetch_overlap discard_depth msaa_fences reuse_counters)
 core_probes=(geometry copybuf group_sizes argument_buffers srgb video420 avatars)
 usage() {
     if [ "$#" -gt 0 ]; then echo "$1" >&2; fi

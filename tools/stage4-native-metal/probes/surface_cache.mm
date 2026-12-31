@@ -104,10 +104,9 @@ int main() {
         }
         int failures = 0;
 
-        // A canvas larger than the budget of a client (16 MB) has a slot of its own. Three small surfaces of 6 MB
-        // overflow the budget of the others.
-        IOSurfaceRef canvas = surface(4096, 2048), small[3];
-        for (int i = 0; i < 3; ++i) small[i] = surface(1024 + 4 * i, 1536);
+        // A canvas over 64 MB has a slot of its own. Four surfaces of 60 MB overflow the budget of the others (192 MB).
+        IOSurfaceRef canvas = surface(6020, 3384), small[4];
+        for (int i = 0; i < 4; ++i) small[i] = surface(4100 + 4 * i, 3840);
         useBgra(canvas);
         for (auto s : small) useBgra(s);
         uint64_t canvasMisses = 0, smallMisses = 0;
@@ -120,12 +119,12 @@ int main() {
             canvasMs += (CFAbsoluteTimeGetCurrent() - start) * 1e3;
             canvasMisses += counters().misses - before.misses;
             before = counters();
-            // Two small ones fit the budget and the third puts out the oldest, so in turn none of them is ever kept.
+            // Three small ones fit the budget and the fourth puts out the oldest, so in turn none of them is ever kept.
             for (auto s : small) useBgra(s);
             smallMisses += counters().misses - before.misses;
         }
         printf("canvas among small surfaces: canvas imported again %llu of %d times (%.2f ms a use), small ones %llu of %d\n",
-               canvasMisses, rounds, canvasMs / rounds, smallMisses, 3 * rounds);
+               canvasMisses, rounds, canvasMs / rounds, smallMisses, 4 * rounds);
         failures += canvasMisses > rounds / 10;
         for (auto s : small) CFRelease(s);
         CFRelease(canvas);

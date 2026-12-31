@@ -1,0 +1,230 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -2807,7 +2807,7 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
+     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
+ }
+ static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
+-    return nm_v2_is_window_server_proc() ? 128u : 32u;
++    return 128u;
+ }
+ // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
+ // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
+@@ -2817,7 +2817,10 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
+     return !(env && env[0] == '0');
+ }
+ static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
+-    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
++    // X1E: surfaces used in turn are all kept or, one too many for the budget, none. A page as wide as the screen draws
++    // into three or four of 20 MB, twice that in half float. Their owner keeps the memory anyway, and what it lets go of
++    // leaves with the next surface or after 750 ms. Memory pressure empties the cache. Upstream allows 256 MB.
++    return (nm_v2_is_window_server_proc() ? 160ULL : 192ULL) * 1024ULL * 1024ULL;
+ }
+ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
+     return nm_v2_is_window_server_proc()
+@@ -2825,7 +2828,7 @@ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
+         : (750ULL * 1000ULL * 1000ULL);
+ }
+ static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
+-    return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
++    return 32ULL * 1024ULL * 1024ULL;
+ }
+ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
+ // A surface too big for the idle budget still gets one slot of its own, for a short time. CoreMedia decodes a large
+@@ -2846,9 +2849,25 @@ static inline BOOL nm_v2_iosurface_root_is_large(NMV2IoSurfaceRoot *r) {
+ static inline uint64_t nm_v2_iosurface_root_idle_charge(NMV2IoSurfaceRoot *r) {
+     return nm_v2_iosurface_root_is_large(r) ? 0ULL : r->_totalPinBytes;
+ }
+-static inline uint64_t nm_v2_iosurface_root_idle_ttl_ns(NMV2IoSurfaceRoot *r) {
++// X1E: between two frames nothing in the window server holds the picture of an application's window, so "no owner here"
++// says nothing about the application, which draws into the same two or three pictures in turn. Keep their mappings for a
++// moment: 250 ms is three pictures at 12 frames a second. Upstream keeps them for 1 s. They count against the budget of
++// the cache like all others. The mapping holds the surface, so its number cannot go to another one while it is here.
++// An application knows its own owners: there a surface without one is gone, and its memory goes at once.
++static constexpr uint64_t kNMV2IoSurfaceIdleUnownedTtlNs = 250ULL * 1000ULL * 1000ULL;
++static inline uint64_t nm_v2_iosurface_idle_unowned_ttl_ns(void) {
++    return nm_v2_is_window_server_proc() ? kNMV2IoSurfaceIdleUnownedTtlNs : 0ULL;
++}
++static inline uint64_t nm_v2_iosurface_root_owned_ttl_ns(NMV2IoSurfaceRoot *r) {
+     return nm_v2_iosurface_root_is_large(r) ? kNMV2IoSurfaceIdleLargeTtlNs : nm_v2_iosurface_idle_ttl_ns();
+ }
++static inline uint64_t nm_v2_iosurface_root_idle_ttl_ns(NMV2IoSurfaceRoot *r) {
++    const uint64_t ttl = nm_v2_iosurface_root_owned_ttl_ns(r);
++    return nm_v2_iosurface_has_external_owner(r->_iosurface) ? ttl : std::min(ttl, nm_v2_iosurface_idle_unowned_ttl_ns());
++}
++static inline BOOL nm_v2_iosurface_root_expired(NMV2IoSurfaceRoot *r, uint64_t nowNs) {
++    return !r || (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_idle_ttl_ns(r));
++}
+ 
+ @implementation NMV2DeviceState
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -3622,9 +3641,7 @@ - (void)_sweepExpiredIoSurfaceRoots {
+     }
+     for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; i >= 0; --i) {
+         NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
+-        const BOOL expired = (!r ||
+-                              (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_idle_ttl_ns(r)) ||
+-                              !nm_v2_iosurface_has_external_owner(r->_iosurface));
++        const BOOL expired = nm_v2_iosurface_root_expired(r, nowNs);
+         if (expired) {
+             [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
+             if (r) {
+@@ -5491,9 +5508,10 @@ - (NMV2IoSurfaceRoot *)_acquireIoSurfaceRootForDevice:(id<MTLDevice>)device
+             const BOOL overlaps = (r->_pageAlignedBase < reqEnd && pageAlignedBase < rEnd) ||
+                                   (iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId);
+             if (r->_state == NMV2IoSurfaceRootStateIdle) {
+-                const BOOL expired = (nowNs >= r->_idleSinceNs &&
+-                                      (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_idle_ttl_ns(r)) ||
+-                                     (!overlaps && !nm_v2_iosurface_has_external_owner(r->_iosurface));
++                // The caller is an owner of the surface that it asks for.
++                const BOOL expired = overlaps
++                    ? (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_owned_ttl_ns(r))
++                    : nm_v2_iosurface_root_expired(r, nowNs);
+                 if (expired) {
+                     [_idleIoSurfaceLru removeObjectIdenticalTo:r];
+                     if (_idleIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(r)) _idleIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(r);
+@@ -5876,8 +5894,9 @@ - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root {
+         nm_v2_iosurface_coherency_cacheable(root->_res.coherency_mode) &&
+         (root->_totalPinBytes <= kNMV2IoSurfaceIdleMaxLargeBytes);
+     const BOOL rootIsLarge = nm_v2_iosurface_root_is_large(root);
++    const BOOL keepUnowned = nm_v2_iosurface_idle_unowned_ttl_ns() != 0ULL;
+     BOOL hasExtOwner = cacheCandidate ? nm_v2_iosurface_has_external_owner(root->_iosurface) : NO;
+-    BOOL surfaceNonVolatile = (cacheCandidate && hasExtOwner)
++    BOOL surfaceNonVolatile = (cacheCandidate && (hasExtOwner || keepUnowned))
+         ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
+     BOOL didEvictForBudget = NO;
+ 
+@@ -5897,7 +5916,7 @@ - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root {
+         const uint64_t nowNs = nm_v2_uptime_ns();
+         BOOL rejectedOverlap = NO;
+         BOOL eligibleForIdle =
+-            cacheCandidate && hasExtOwner && surfaceNonVolatile && (_ioSurfaceSweepTimer != nil) &&
++            cacheCandidate && (hasExtOwner || keepUnowned) && surfaceNonVolatile && (_ioSurfaceSweepTimer != nil) &&
+             !_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted &&
+             (root->_cacheEpoch == _ioSurfaceCacheEpoch);
+         if (eligibleForIdle) {
+@@ -5921,9 +5940,7 @@ - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root {
+             // 1. Sweep expired or unowned idle roots first.
+             for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; i >= 0; --i) {
+                 NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
+-                const BOOL deadOrExpired =
+-                    (!r || (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_idle_ttl_ns(r)) ||
+-                     !nm_v2_iosurface_has_external_owner(r->_iosurface));
++                const BOOL deadOrExpired = nm_v2_iosurface_root_expired(r, nowNs);
+                 if (deadOrExpired) {
+                     [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
+                     if (r) {
+@@ -5983,7 +6000,7 @@ - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root {
+                     [_ioSurfaceRootCond unlock];
+                     [self _destroyMarkedIoSurfaceRoots:toEvict];
+                     hasExtOwner = nm_v2_iosurface_has_external_owner(root->_iosurface);
+-                    surfaceNonVolatile = hasExtOwner ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
++                    surfaceNonVolatile = (hasExtOwner || keepUnowned) ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
+                     [_ioSurfaceRootCond lock];
+                     continue;
+                 }
+@@ -6007,6 +6024,8 @@ - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root {
+             root->_state = NMV2IoSurfaceRootStateIdle;
+             root->_idleSinceNs = nowNs;
+             root->_chargedToIdleBudget = YES;
++            // Whoever has it next may draw into it, and the next reader here then has to wait for that.
++            if (!hasExtOwner) root->_x1eWrittenHere.store(false, std::memory_order_relaxed);
+             [_idleIoSurfaceLru addObject:root];
+             _idleIoSurfaceBytes += nm_v2_iosurface_root_idle_charge(root);
+             _idleAndEvictingIoSurfaceBytes += nm_v2_iosurface_root_idle_charge(root);
+@@ -6026,7 +6045,7 @@ - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root {
+             return;
+         }
+         if (cacheCandidate && !_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted) {
+-            if (!hasExtOwner) {
++            if (!hasExtOwner && !keepUnowned) {
+                 _diagIoSurfaceRejNoExt += 1ULL;
+             } else if (!surfaceNonVolatile) {
+                 _diagIoSurfaceRejVolatile += 1ULL;
+@@ -24948,9 +24967,10 @@ - (void)commit {
+         }();
+         const BOOL isPureCompute = (_diagDrawCount == 0u && !_queue->_isOpenGLQueue && !_queue->_openGLModeEnabled);
+         const uint32_t inlineLimit = isPureCompute ? sInlineComputeMaxOps : sInlineMaxOps;
+-        const BOOL isHeavyOrGl =
+-            (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled) ||
+-            ((_diagDispatchCount + _diagDrawCount) >= inlineLimit);
++        const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
++        // Upstream bb12492. The window server's own choice below keeps counting its OpenGL queues as heavy.
++        const BOOL isHeavyOrGl = isGlQueue ? (sGlAsyncCommit || nm_v2_is_window_server_proc())
++                                           : ((_diagDispatchCount + _diagDrawCount) >= inlineLimit);
+         // X1E_WS_CPU_OPT_ASYNC_COMMIT: runtime-togglable WindowServer offload to _rtSubmitExecutor.
+         // Mode 0 (default): keep WindowServer inline (baseline).
+         // Mode 1 (smart): offload heavy non-primary-scanout WindowServer CBs (blur/shadow/offscreen).
+@@ -30048,6 +30068,24 @@ kernel void nmPacked422(texture2d<float,access::read> src [[texture(0)]],
+     }
+ };
+ 
++// X1E: a few hundred bytes that one dispatch reads. They come from the command buffer's arena, as setBytes: does. A block of
++// their own takes 16 KiB, and a program with thousands of dispatches in flight empties the pool of those. From upstream's
++// compute path. Returns the address, 0 without memory; the dispatch has to reference *res.
++static uint64_t nm_v2_cb_small_constants(__unsafe_unretained NMV2CommandBuffer *cb, const void *bytes, size_t length,
++                                         NmV2ResourceInfo *res) {
++    __unsafe_unretained NMV2TransientBO *slice = nil;
++    uint64_t offset = 0;
++    if (!nm_v2_cb_data_arena_slice_fast(cb, bytes, length, length, &slice, &offset) || !slice ||
++        !slice->_res.token_id || !slice->_res.gpu_va) {
++        NMV2TransientBO *own = nm_v2_alloc_pooled_staging_bo(cb->_device, bytes, length, length, YES);
++        if (!own || !own->_res.token_id || !own->_res.gpu_va) return 0;
++        nm_v2_cb_retain_fast(cb, own);
++        slice = own;
++        offset = 0;
++    }
++    *res = slice->_res;
++    return slice->_res.gpu_va + offset;
++}
+ @implementation NMV2ComputeCommandEncoder
+ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+     nm_icb::execute(self, buffer, range);
+@@ -31633,13 +31671,9 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                     region = {{(uint32_t)_imageblockWidth, (uint32_t)_imageblockHeight, imageFn->_explicitBytes},
+                               {0, 0, 0}};
+                 }
+-                auto *bo = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, &region,
+-                                                         sizeof(_stageRegion), 64u, YES);
+-                if (bo && bo->_res.token_id) {
+-                    nm_v2_cb_retain_fast(_cmdBuf, bo);
+-                    pushRef(bo->_res, 0u);
+-                    va = bo->_res.gpu_va;
+-                }
++                NmV2ResourceInfo res{};
++                va = nm_v2_cb_small_constants(_cmdBuf, &region, sizeof(_stageRegion), &res);
++                if (va) pushRef(res, 0u);
+             }
+             if (!va || csPoolBytes < (gridSlot + 1u) * NM_A740_BINDLESS_DESC_BYTES ||
+                 (_tileDispatch ? nm_a740_pack_ubo_descriptor(va, sizeof(_stageRegion), slotPtr(gridSlot)) :
+@@ -31659,17 +31693,16 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             nm_v2_cb_retain_fast(_cmdBuf, _stageIndirect);
+             pushRef(_stageIndirect->_res, 0u);
+         } else if (_pipeline->_usesBufferVaTable) {
+-            NMV2TransientBO *vaBo = nm_v2_alloc_pooled_staging_bo(
+-                _cmdBuf->_device, &addresses, tableBytes, tableBytes, YES);
+-            if (!vaBo || vaBo->_res.token_id == 0 || vaBo->_res.gpu_va == 0ULL) {
++            NmV2ResourceInfo tableRes{};
++            const uint64_t tableVa = nm_v2_cb_small_constants(_cmdBuf, &addresses, tableBytes, &tableRes);
++            if (!tableVa) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+                                                     @"compute buffer VA table staging BO alloc failed");
+                 }
+                 return;
+             }
+-            nm_v2_cb_retain_fast(_cmdBuf, vaBo);
+-            if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va, tableBytes,
++            if (nm_a740_pack_ubo_descriptor(tableVa, tableBytes,
+                                             slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+@@ -31677,7 +31710,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 }
+                 return;
+             }
+-            pushRef(vaBo->_res, 0u);
++            pushRef(tableRes, 0u);
+         }
+ 
+         BOOL anyBoundTex = NO;

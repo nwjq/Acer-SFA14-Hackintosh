@@ -1,0 +1,700 @@
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -4372,12 +4372,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             if (out.raster_order_group) refl.flags |= NM_AIR_REFL_RASTER_ORDER;
+     }
+ 
+-    const bool has_kill = v->has_kill || res.meta.uses_discard;
+     if (v->info.max_half_reg >= 0 || nir_uses_fp16) refl.flags |= NM_AIR_REFL_USES_FP16;
+     if (res.meta.uses_bindless)    refl.flags |= NM_AIR_REFL_USES_BINDLESS;
+     if (v->info.double_threadsize) refl.flags |= NM_AIR_REFL_DOUBLE_THREADSIZE;
+     if (v->writes_pos)             refl.flags |= NM_AIR_REFL_WRITES_POSITION;
+-    if (has_kill)                  refl.flags |= (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL);
++    // From the final instructions: a discard behind a constant false condition is gone by now.
++    if (v->has_kill)               refl.flags |= (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL);
+     if (v->early_preamble)         refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
+     if (res.meta.sets_icb_barrier) refl.flags |= NM_AIR_REFL_ICB_BARRIER;
+     if (res.meta.uses_subgroups)   refl.flags |= NM_AIR_REFL_USES_SUBGROUPS;
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -587,7 +587,8 @@ struct NmSysmemLrzState {
+     bool color_written_with_z_test = false;
+     uint8_t prev_dir = 0u;               // 0=UNKNOWN, 1=LESS(LE), 2=GREATER(GE)
+     // Pipeline-derived LRZ inputs updated on NM_CMD_BIND_RENDER_PIPELINE:
+-    bool pipe_force_late_z = false;      // discard/kill, writes_z, writes_smask, writes_sref, no_earlyz
++    bool pipe_force_late_z = false;      // writes_z, writes_sref, no_earlyz (writes memory)
++    bool pipe_fs_kill_fragments = false; // discard, writes_smask, alpha to coverage: no lrz_write, but LRZ may still reject
+     bool pipe_alpha_to_coverage = false;
+     bool pipe_blend_reads_or_partial = false;
+     bool pipe_all_color_writes_skipped = false;
+@@ -599,6 +600,13 @@ struct NmSysmemLrzState {
+     // Cross-pass persistence metadata (-1 when intra-pass-only):
+     int32_t tracker_slot = -1;
+     bool keep_for_next_pass = false;
++    // Inputs of the depth mode. They matter in every pass, also in GMEM and without LRZ.
++    bool zmode_dirty = false;            // Re-evaluate RB/GRAS DEPTH_PLANE_CNTL before next draw
++    bool has_depth_plane = false;
++    bool ds_is_s8_only = false;
++    bool pipe_sample_shading = false;
++    bool query_active = false;           // An occlusion query may be counting
++    uint32_t last_z_mode = 0u;           // a6xx_ztest_mode in the registers
+ };
+ 
+ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+@@ -607,6 +615,11 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                    NmSysmemLrzState &lrz_out,
+                                    bool is_reuse = false,
+                                    uint32_t saved_clear_depth_bits = 0u);
++// The a6xx_ztest_mode for the next draw.
++uint32_t depth_plane_z_mode(const NmSysmemLrzState &lrz, const NmDepthStencilPayload &ds, bool ds_valid);
++// Writes whatever the pipeline, the depth state or a query left dirty: the depth mode, then LRZ.
++NmEmitStatus emit_depth_mode_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
++                                      const NmDepthStencilPayload &ds, bool ds_valid);
+ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
+                                              const NmDepthStencilPayload &ds, bool ds_valid);
+ NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -959,7 +959,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         a6xx_single_prim_mode fb_order_mode = NO_FLUSH;
+         NmSysmemLrzState lrz{};
+         bool binning_only = false; // no fragment state: the binning pass must not load any
+-        bool pipe_has_a2c_or_sample_shading = false;
++        bool pipe_late_in_query = false; // sample shading or a fixed sample mask
+         bool pipe_base_late_z = false;
+         uint64_t oq_vis_buf_va = 0ULL;
+         uint64_t oq_vis_buf_size = 0ULL;
+@@ -1306,16 +1306,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         const uint32_t n_new_bo = record_only ? 0u : count_new_bos_for(dst_writer, idx);
+         NmEmitStatus rs = NM_EMIT_OK;
+ 
+-        auto sync_oq_z_mode = [&](IbWriter &w, bool oq_on, bool was_on) -> NmEmitStatus {
+-            if (oq_on == was_on || !pstate.pipe_bound || !pstate.pipe_has_a2c_or_sample_shading ||
+-                pstate.pipe_base_late_z) {
+-                return NM_EMIT_OK;
+-            }
+-            const auto zmode = oq_on ? A6XX_LATE_Z : A6XX_EARLY_Z;
+-            NmEmitStatus zs = w.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode));
+-            if (zs != NM_EMIT_OK) return zs;
+-            return w.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = zmode));
+-        };
+         auto ensure_oq_open_for_draw = [&](IbWriter &w) -> NmEmitStatus {
+             if (pstate.oq_slot_idx < 0 || pstate.oq_hw_open || !pstate.oq_slots) return NM_EMIT_OK;
+             auto &slot = (*pstate.oq_slots)[static_cast<size_t>(pstate.oq_slot_idx)];
+@@ -1414,8 +1404,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
+                 if (!record_only) {
+                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
+-                    const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
+-                    const uint32_t pipe_budget = (use_sds_state ? 66u : 406u) + fb_load_budget + oq_z_budget;
++                    const uint32_t pipe_budget = (use_sds_state ? 66u : 406u) + fb_load_budget;
+                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+@@ -1453,21 +1442,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t pipe_d_reg = mrt_ext_ptr ? mrt_ext_ptr->fs_depth_regid : 0xFCu;
+                 const uint32_t pipe_m_reg = mrt_ext_ptr ? mrt_ext_ptr->fs_smask_regid : 0xFCu;
+                 const uint32_t pipe_s_reg = link_ext_ptr ? link_ext_ptr->fs_stencilref_regid : 0xFCu;
+-                const bool pipe_has_a2c_or_ss =
+-                    (ext2_ptr && ((ext2_ptr->ext2_flags & (NM_EXT2_FLAG_ALPHA_TO_COVERAGE | NM_EXT2_FLAG_SAMPLE_MASK)) != 0u)) ||
++                const bool pipe_a2c = ext2_ptr && (ext2_ptr->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u;
++                const bool pipe_late_in_query =
++                    (ext2_ptr && (ext2_ptr->ext2_flags & NM_EXT2_FLAG_SAMPLE_MASK) != 0u) ||
+                     (link_ext_ptr && ((link_ext_ptr->flags & NM_LINK_FLAG_SAMPLE_SHADING) != 0u));
+                 const bool pipe_base_lz =
+                     pstate.ds_is_s8_only ||
+                     (link_ext_ptr && ((link_ext_ptr->flags & NM_LINK_FLAG_FORCE_LATE_Z) != 0u)) ||
+-                    valid_r(pipe_d_reg) || valid_r(pipe_m_reg) || valid_r(pipe_s_reg);
+-                pstate.pipe_has_a2c_or_sample_shading = pipe_has_a2c_or_ss;
++                    valid_r(pipe_d_reg) || valid_r(pipe_s_reg);
++                pstate.pipe_late_in_query = pipe_late_in_query;
+                 pstate.pipe_base_late_z = pipe_base_lz;
+-                if (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss && !pipe_base_lz) {
+-                    rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
+-                    if (rs != NM_EMIT_OK) return rs;
+-                    rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_LATE_Z));
+-                    if (rs != NM_EMIT_OK) return rs;
+-                }
++                pstate.lrz.has_depth_plane = pstate.has_depth_plane;
++                pstate.lrz.ds_is_s8_only = pstate.ds_is_s8_only;
++                pstate.lrz.query_active = pstate.oq_slot_idx >= 0;
++                pstate.lrz.pipe_force_late_z = pipe_base_lz || (pstate.lrz.query_active && pipe_late_in_query);
++                pstate.lrz.pipe_fs_kill_fragments =
++                    (link_ext_ptr && (link_ext_ptr->flags & NM_LINK_FLAG_FS_HAS_KILL) != 0u) || valid_r(pipe_m_reg) || pipe_a2c;
++                pstate.lrz.pipe_sample_shading =
++                    link_ext_ptr && (link_ext_ptr->flags & NM_LINK_FLAG_SAMPLE_SHADING) != 0u;
++                pstate.lrz.last_z_mode = pipe_base_lz || pstate.lrz.pipe_fs_kill_fragments ? A6XX_LATE_Z : A6XX_EARLY_Z;
++                pstate.lrz.zmode_dirty = true;
+                 const bool ordered = (rp_pl.fs_flags & NM_FS_FLAG_RASTER_ORDER) != 0u;
+                 // A barrier precedes every draw that reads the framebuffer, so only primitives of the same draw can still
+                 // depend on each other, and only through an attachment that the draw both reads and writes. Half of the
+@@ -1511,8 +1505,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 pstate.last_pf_valid = false;
+                 pstate.last_vi_valid = false;
+                 if (pstate.lrz.active) {
+-                    pstate.lrz.pipe_force_late_z =
+-                        pstate.pipe_base_late_z || (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss);
+                     pstate.lrz.pipe_alpha_to_coverage =
+                         ext2_ptr && ((ext2_ptr->ext2_flags & (NM_EXT2_FLAG_ALPHA_TO_COVERAGE | NM_EXT2_FLAG_SAMPLE_MASK)) != 0u);
+                     bool blend_or_partial = false;
+@@ -1652,6 +1644,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     pstate.last_ds = ds;
+                     pstate.last_bounds = bounds;
+                     pstate.lrz.depth_bounds = bounds.active();
++                    pstate.lrz.zmode_dirty = pstate.pipe_bound;
+                     if (pstate.lrz.active) {
+                         pstate.lrz.dirty = true;
+                     }
+@@ -1738,12 +1731,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 pstate.oq_mode = new_mode;
+                 pstate.oq_offset = new_offset;
+                 pstate.oq_slot_idx = new_slot_idx;
+-                rs = sync_oq_z_mode(dst_writer, now_active, was_active);
+-                if (rs != NM_EMIT_OK) return rs;
+-                if (pstate.lrz.active && pstate.pipe_has_a2c_or_sample_shading && now_active != was_active) {
++                if (now_active != was_active) {
++                    pstate.lrz.query_active = now_active;
+                     pstate.lrz.pipe_force_late_z =
+-                        pstate.pipe_base_late_z || (now_active && pstate.pipe_has_a2c_or_sample_shading);
+-                    pstate.lrz.dirty = true;
++                        pstate.pipe_base_late_z || (now_active && pstate.pipe_late_in_query);
++                    pstate.lrz.zmode_dirty = pstate.pipe_bound;
++                    pstate.lrz.dirty |= pstate.pipe_late_in_query;
+                 }
+                 return NM_EMIT_OK;
+             }
+@@ -1874,7 +1867,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(34u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1884,10 +1877,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (rs != NM_EMIT_OK) return rs;
+                     pstate.gfx_bindless_dirty = false;
+                 }
+-                if (pstate.lrz.active && pstate.lrz.dirty) {
+-                    rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+-                    if (rs != NM_EMIT_OK) return rs;
+-                }
++                rs = emit_depth_mode_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) {
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1926,7 +1917,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(42u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(46u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1936,10 +1927,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (rs != NM_EMIT_OK) return rs;
+                     pstate.gfx_bindless_dirty = false;
+                 }
+-                if (pstate.lrz.active && pstate.lrz.dirty) {
+-                    rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+-                    if (rs != NM_EMIT_OK) return rs;
+-                }
++                rs = emit_depth_mode_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) {
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1969,7 +1958,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(32u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(36u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1979,10 +1968,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (rs != NM_EMIT_OK) return rs;
+                     pstate.gfx_bindless_dirty = false;
+                 }
+-                if (pstate.lrz.active && pstate.lrz.dirty) {
+-                    rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+-                    if (rs != NM_EMIT_OK) return rs;
+-                }
++                rs = emit_depth_mode_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) {
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -2022,7 +2009,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(42u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -2032,10 +2019,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (rs != NM_EMIT_OK) return rs;
+                     pstate.gfx_bindless_dirty = false;
+                 }
+-                if (pstate.lrz.active && pstate.lrz.dirty) {
+-                    rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+-                    if (rs != NM_EMIT_OK) return rs;
+-                }
++                rs = emit_depth_mode_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) {
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2323,8 +2323,10 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         .frag_writes_sampmask = valid_regid(fs_smask_regid),
+         .frag_writes_stencilref = valid_regid(stencilref_regid),
+     );
++    // Safe with every depth state. emit_depth_mode_for_draw relaxes it for a shader that only discards.
+     const bool force_late_z =
+-        (link_ext && (link_ext->flags & NM_LINK_FLAG_FORCE_LATE_Z) != 0u) ||
++        (link_ext && (link_ext->flags & (NM_LINK_FLAG_FORCE_LATE_Z | NM_LINK_FLAG_FS_HAS_KILL)) != 0u) ||
++        (ext2 && (ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u) ||
+         valid_regid(fs_depth_regid) || valid_regid(fs_smask_regid) || valid_regid(stencilref_regid);
+     const bool prefetch_eoq =
+         link_ext && ((link_ext->flags & NM_LINK_FLAG_PREFETCH_END_OF_QUAD) != 0u);
+@@ -3538,6 +3540,73 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+     return NM_EMIT_OK;
+ }
+ 
++namespace {
++struct StencilEffects {
++    bool may_kill = false;                // the test can reject a fragment
++    bool writes = false;
++    bool written_on_depth_fail = false;   // also when the stencil test itself fails
++    bool written_by_depth_result = false; // a different value for a depth pass and a depth fail
++};
++
++StencilEffects stencil_effects(const NmDepthStencilPayload &ds) {
++    StencilEffects out;
++    if (ds.stencil_enable == 0u) return out;
++    const auto face = [&out](uint32_t word, uint32_t write_mask) {
++        if ((word & (1u << 16)) == 0u) return; // ALWAYS and KEEP
++        const enum adreno_stencil_op fail = map_stencil_op((word >> 4) & 0x7u);
++        const enum adreno_stencil_op zpass = map_stencil_op((word >> 8) & 0x7u);
++        const enum adreno_stencil_op zfail = map_stencil_op((word >> 12) & 0x7u);
++        out.may_kill |= map_compare_func(word & 0x7u) != FUNC_ALWAYS;
++        if (write_mask == 0u) return;
++        out.writes |= fail != STENCIL_KEEP || zpass != STENCIL_KEEP || zfail != STENCIL_KEEP;
++        out.written_on_depth_fail |= fail != STENCIL_KEEP || zfail != STENCIL_KEEP;
++        out.written_by_depth_result |= zpass != zfail;
++    };
++    face(ds.stencil_front_word, (ds.stencil_read_write_mask >> 16) & 0xFFu);
++    face(ds.stencil_back_word, (ds.stencil_read_write_mask >> 24) & 0xFFu);
++    return out;
++}
++} // namespace
++
++// Mesa tu_cmd_buffer.cc tu6_build_depth_plane_z_mode. EARLY_Z_LATE_Z rejects hidden fragments before the shader and
++// writes depth and stencil after it, so a discarded fragment writes nothing.
++uint32_t depth_plane_z_mode(const NmSysmemLrzState &lrz, const NmDepthStencilPayload &ds, bool ds_valid) {
++    if (lrz.ds_is_s8_only || lrz.pipe_force_late_z) return A6XX_LATE_Z;
++    if (!lrz.pipe_fs_kill_fragments) return A6XX_EARLY_Z;
++    if (!lrz.has_depth_plane) return A6XX_LATE_Z;
++    const bool z_test = ds_valid && ds.depth_test_enable != 0u;
++    const bool stencil_test = ds_valid && ds.stencil_enable != 0u;
++    // Without a depth test the comparison counts as ALWAYS.
++    const uint32_t compare = z_test ? ds.depth_compare_func : static_cast<uint32_t>(NM_COMPARE_ALWAYS);
++    const bool depth_write = z_test && ds.depth_write_enable != 0u && compare != NM_COMPARE_NEVER;
++    const StencilEffects stencil = ds_valid ? stencil_effects(ds) : StencilEffects{};
++    // Nothing is written and nothing counts samples: it does not matter that the shader discards later.
++    if (!depth_write && !stencil.writes && !lrz.query_active) return A6XX_EARLY_Z;
++    // Mesa: "This state combination wedges something in GPU causing hang. Forcing A6XX_LATE_Z prevents it."
++    if (!depth_write && lrz.query_active && (compare == NM_COMPARE_ALWAYS || compare == NM_COMPARE_NEVER)) {
++        return A6XX_LATE_Z;
++    }
++    if (stencil.written_on_depth_fail || lrz.pipe_sample_shading || !(z_test || stencil_test)) return A6XX_LATE_Z;
++    return A6XX_EARLY_Z_LATE_Z;
++}
++
++NmEmitStatus emit_depth_mode_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
++                                      const NmDepthStencilPayload &ds, bool ds_valid) {
++    if (lrz.zmode_dirty) {
++        lrz.zmode_dirty = false;
++        const uint32_t mode = depth_plane_z_mode(lrz, ds, ds_valid);
++        if (mode != lrz.last_z_mode) {
++            lrz.last_z_mode = mode;
++            const auto z_mode = static_cast<enum a6xx_ztest_mode>(mode);
++            NmEmitStatus st = writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = z_mode));
++            if (st != NM_EMIT_OK) return st;
++            st = writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = z_mode));
++            if (st != NM_EMIT_OK) return st;
++        }
++    }
++    return emit_sysmem_lrz_update_for_draw(writer, lrz, ds, ds_valid);
++}
++
+ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
+                                              const NmDepthStencilPayload &ds, bool ds_valid) {
+     if (!lrz.active || !lrz.dirty) {
+@@ -3613,38 +3682,14 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+         }
+ 
+         if (sten) {
+-            const bool front_valid = (ds.stencil_front_word & (1u << 16)) != 0u;
+-            const bool back_valid = (ds.stencil_back_word & (1u << 16)) != 0u;
+-            const enum adreno_compare_func f_func =
+-                front_valid ? map_compare_func(ds.stencil_front_word & 0x7u) : FUNC_ALWAYS;
+-            const enum adreno_stencil_op f_fail =
+-                front_valid ? map_stencil_op((ds.stencil_front_word >> 4) & 0x7u) : STENCIL_KEEP;
+-            const enum adreno_stencil_op f_zpass =
+-                front_valid ? map_stencil_op((ds.stencil_front_word >> 8) & 0x7u) : STENCIL_KEEP;
+-            const enum adreno_stencil_op f_zfail =
+-                front_valid ? map_stencil_op((ds.stencil_front_word >> 12) & 0x7u) : STENCIL_KEEP;
+-            const enum adreno_compare_func b_func =
+-                back_valid ? map_compare_func(ds.stencil_back_word & 0x7u) : FUNC_ALWAYS;
+-            const enum adreno_stencil_op b_fail =
+-                back_valid ? map_stencil_op((ds.stencil_back_word >> 4) & 0x7u) : STENCIL_KEEP;
+-            const enum adreno_stencil_op b_zpass =
+-                back_valid ? map_stencil_op((ds.stencil_back_word >> 8) & 0x7u) : STENCIL_KEEP;
+-            const enum adreno_stencil_op b_zfail =
+-                back_valid ? map_stencil_op((ds.stencil_back_word >> 12) & 0x7u) : STENCIL_KEEP;
+-            const uint32_t f_wrmask = (ds.stencil_read_write_mask >> 16) & 0xFFu;
+-            const uint32_t b_wrmask = (ds.stencil_read_write_mask >> 24) & 0xFFu;
+-
+-            if (f_func != FUNC_ALWAYS || b_func != FUNC_ALWAYS) {
++            const StencilEffects effects = stencil_effects(ds);
++            if (effects.may_kill) {
+                 lrz.disable_write_for_rp = true;
+             }
+-            const bool f_on_dfail = (f_wrmask != 0u) && (f_fail != STENCIL_KEEP || f_zfail != STENCIL_KEEP);
+-            const bool b_on_dfail = (b_wrmask != 0u) && (b_fail != STENCIL_KEEP || b_zfail != STENCIL_KEEP);
+-            if (f_on_dfail || b_on_dfail) {
++            if (effects.written_on_depth_fail) {
+                 temporary_disable_lrz = true;
+             }
+-            const bool f_dep_depth = (f_wrmask != 0u) && (f_zpass != f_zfail);
+-            const bool b_dep_depth = (b_wrmask != 0u) && (b_zpass != b_zfail);
+-            if (f_dep_depth || b_dep_depth) {
++            if (effects.written_by_depth_result) {
+                 lrz.disable_write_for_rp = true;
+             }
+         }
+@@ -3668,7 +3713,8 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+         const bool lrz_enabled = lrz.valid && !temporary_disable_lrz;
+         if (lrz_enabled) {
+             const bool lrz_write =
+-                z_write && !lrz.disable_write_for_rp && !lrz.pipe_alpha_to_coverage;
++                z_write && !lrz.disable_write_for_rp && !lrz.pipe_alpha_to_coverage &&
++                !lrz.pipe_fs_kill_fragments;
+             const auto g_cntl = GRAS_LRZ_CNTL(
+                 A7XX,
+                 .enable = true,
+diff --git a/cpp/pm4-a740/tests/depth_mode_test.cpp b/cpp/pm4-a740/tests/depth_mode_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/tests/depth_mode_test.cpp
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: MIT
++// The rules of Mesa's tu6_build_depth_plane_z_mode, one by one. Some of the wrong answers hang the GPU.
++#include "native_metal/command_batch.h"
++#include "pm4_a740/ib_writer.hpp"
++#undef NDEBUG
++#include <cassert>
++#include <cstdio>
++using namespace nm::pm4;
++enum : uint32_t { Early = 0, Late = 1, EarlyLate = 2 }; // a6xx_ztest_mode
++static uint32_t face(uint32_t compare, uint32_t fail, uint32_t zpass, uint32_t zfail) {
++    return compare | fail << 4 | zpass << 8 | zfail << 12 | 1u << 16;
++}
++static NmDepthStencilPayload depth(uint32_t compare, bool write) {
++    NmDepthStencilPayload ds{};
++    ds.depth_test_enable = compare != NM_COMPARE_ALWAYS || write;
++    ds.depth_write_enable = write;
++    ds.depth_compare_func = compare;
++    return ds;
++}
++static NmDepthStencilPayload stencil(NmDepthStencilPayload ds, uint32_t word, uint32_t write_mask = 0xFF) {
++    ds.stencil_enable = 1;
++    ds.stencil_front_word = ds.stencil_back_word = word;
++    ds.stencil_read_write_mask = 0xFFFFu | write_mask << 16 | write_mask << 24;
++    return ds;
++}
++int main() {
++    const auto less = depth(NM_COMPARE_LESS, true), test_only = depth(NM_COMPARE_LESS, false);
++    const auto off = depth(NM_COMPARE_ALWAYS, false), never = depth(NM_COMPARE_NEVER, false);
++    const uint32_t keep = 0, set = 2 /* replace */, always = NM_COMPARE_ALWAYS;
++    NmSysmemLrzState plain{};
++    plain.has_depth_plane = true;
++    auto kill = plain;
++    kill.pipe_fs_kill_fragments = true;
++    auto query = kill;
++    query.query_active = true;
++    const auto mode = [](const NmSysmemLrzState &s, const NmDepthStencilPayload &ds) { return depth_plane_z_mode(s, ds, true); };
++
++    assert(mode(plain, less) == Early);
++    assert(mode(kill, less) == EarlyLate);
++    assert(mode(kill, test_only) == Early); // nothing to write
++    assert(mode(kill, off) == Early);
++    assert(depth_plane_z_mode(kill, less, false) == Early); // no depth state set
++
++    // Queries count what the shader keeps.
++    assert(mode(query, test_only) == EarlyLate);
++    // Hangs the GPU with EARLY_Z_LATE_Z.
++    assert(mode(query, off) == Late);
++    assert(mode(query, never) == Late);
++    assert(mode(query, depth(NM_COMPARE_NEVER, true)) == Late); // NEVER writes nothing
++    assert(mode(query, stencil(off, face(always, keep, set, keep))) == Late);
++    assert(mode(query, depth(NM_COMPARE_ALWAYS, true)) == EarlyLate);
++
++    // Stencil.
++    assert(mode(kill, stencil(test_only, face(NM_COMPARE_EQUAL, keep, keep, keep))) == Early);
++    assert(mode(kill, stencil(test_only, face(always, keep, set, keep))) == EarlyLate);
++    assert(mode(kill, stencil(less, face(always, keep, set, keep))) == EarlyLate);
++    assert(mode(kill, stencil(less, face(always, keep, keep, set))) == Late);
++    assert(mode(kill, stencil(less, face(NM_COMPARE_EQUAL, set, keep, keep))) == Late);
++    assert(mode(kill, stencil(less, face(NM_COMPARE_EQUAL, set, keep, set), 0)) == EarlyLate); // masked
++
++    // One invocation per sample.
++    auto sampled = kill;
++    sampled.pipe_sample_shading = true;
++    assert(mode(sampled, less) == Late);
++    sampled.pipe_fs_kill_fragments = false;
++    assert(mode(sampled, less) == Early);
++
++    // No depth attachment, only stencil, and shaders that write depth or memory.
++    auto none = kill;
++    none.has_depth_plane = false;
++    assert(mode(none, off) == Late);
++    auto s8 = plain;
++    s8.ds_is_s8_only = true;
++    assert(mode(s8, off) == Late);
++    auto force = kill;
++    force.pipe_force_late_z = true;
++    for (const auto &ds : {less, test_only, off, never}) assert(mode(force, ds) == Late);
++    puts("PASS depth_mode");
++}
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13425,12 +13425,8 @@ void test_occlusion_queries() {
+         const Pm4Stats st = scan_res(r_with_cfg);
+         assert(st.sample_cntl_writes == 0u && st.zpass_begin == 0u && st.zpass_end == 0u);
+         assert(st.mem_write_zero_scratch == 0u && st.m2m_1src == 0u && st.cond_write5 == 0u);
+-        // Non-OQ A2C/SampleShading PSO MUST stay A6XX_EARLY_Z (no non-OQ perf degradation).
+-        bool saw_late_z = false;
+-        for (uint32_t zv : st.depth_plane_zmodes) {
+-            if ((zv & A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__MASK) == A6XX_LATE_Z) saw_late_z = true;
+-        }
+-        assert(!saw_late_z);
++        // Alpha to coverage discards samples, but nothing writes depth or counts them.
++        assert((st.depth_plane_zmodes.back() & A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__MASK) == A6XX_EARLY_Z);
+         nm_pm4_a740_result_free(&r_none);
+         nm_pm4_a740_result_free(&r_with_cfg);
+     }
+@@ -13524,12 +13520,8 @@ void test_occlusion_queries() {
+         assert(st.sample_cntl_copy == 2u && st.sample_cntl_reset >= 1u);
+         assert(st.m2m_1src == 2u && st.m2m_2src == 0u && st.cond_write5 == 0u);
+         assert(st.cache_inv7 >= 2u);
+-        // A2C pipe must flip EARLY_Z -> LATE_Z on OQ enable, then back to EARLY_Z on Disabled!
+-        assert(st.depth_plane_zmodes.size() >= 3u);
+-        assert((st.depth_plane_zmodes[st.depth_plane_zmodes.size() - 2u] &
+-                A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__MASK) == A6XX_LATE_Z);
+-        assert((st.depth_plane_zmodes.back() &
+-                A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__MASK) == A6XX_EARLY_Z);
++        // See depth_mode_test.cpp for the modes with a depth attachment.
++        assert((st.depth_plane_zmodes.back() & A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__MASK) == A6XX_LATE_Z);
+         bool saw_oq_bo = false;
+         for (uint32_t bi = 0; bi < res.bo_ref_count; ++bi) {
+             if (res.bo_refs[bi].id == oq_tok.id) saw_oq_bo = true;
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -4519,6 +4519,12 @@ impl CommandPlan {
+                             && pl.depth_stencil.pixel_format != PixelFormat::Stencil8 as u16
+                         {
+                             telemetry.depth_pass_count += 1;
++                            // The emitter may still move a GMEM pass to SYSMEM, so count both.
++                            if pl.sample_count <= 1 && pl.reserved <= 1 {
++                                telemetry.lrz_slot_bytes = telemetry
++                                    .lrz_slot_bytes
++                                    .max(lrz_slot_bytes(pl.render_width, pl.render_height));
++                            }
+                         }
+                         if pl.sample_count > 1 {
+                             telemetry.multisample_pass_count += 1;
+@@ -7354,6 +7360,15 @@ impl PreparedInProcessBatch {
+     }
+ }
+ 
++/// Memory for the low resolution depth of one 1x pass, 0 above the size of a 4096x4096 one: larger passes go without.
++/// The same layout as `emit_sysmem_lrz_begin`: two buffers of 16 bits per 8x8 block and 6 KiB of fast clear state.
++fn lrz_slot_bytes(width: u32, height: u32) -> u32 {
++    const LARGEST: u64 = 512 * 512 * 4 + 0x1800;
++    let blocks = |size: u32| (u64::from(size).div_ceil(8) + 31) & !31;
++    let bytes = blocks(width) * blocks(height) * 4 + 0x1800;
++    if bytes > LARGEST { 0 } else { (bytes as u32 + 0xFFF) & !0xFFF }
++}
++
+ /// Phase 5 lightweight per-batch telemetry counters (zero-overhead integer tallies).
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ pub struct BatchTelemetryStats {
+@@ -7363,6 +7378,8 @@ pub struct BatchTelemetryStats {
+     pub ubwc_pass_count: u64,
+     pub depth_pass_count: u64,
+     pub multisample_pass_count: u64,
++    /// Largest [`lrz_slot_bytes`] of the depth passes that may use LRZ.
++    pub lrz_slot_bytes: u32,
+     pub cache_clean_calls: u64,
+     pub cache_clean_bytes: u64,
+     pub cache_invalidate_calls: u64,
+@@ -8946,6 +8963,15 @@ mod patch_prepass_tests {
+         assert!(matches!(plan.pass_visibility[..], [(1, _, VisibilityResultType::Reset), (2, _, VisibilityResultType::Accumulate)]));
+     }
+ 
++    #[test]
++    fn lrz_slots_hold_up_to_4096_squared() {
++        assert_eq!(lrz_slot_bytes(3024, 1964), 384 * 256 * 4 + 0x2000);
++        assert_eq!(lrz_slot_bytes(3840, 2160), 480 * 288 * 4 + 0x2000);
++        assert_eq!(lrz_slot_bytes(4096, 4096), 512 * 512 * 4 + 0x2000);
++        assert_eq!(lrz_slot_bytes(4097, 4096), 0);
++        assert_eq!(lrz_slot_bytes(16384, 16384), 0);
++    }
++
+     #[test]
+     fn split_pass_refuses_a_depth_plane_it_cannot_store() {
+         let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -461,9 +461,11 @@ struct DeviceInner {
+     root_dirty_byte_range: metal_plan::FxHashMap<u64, Option<(u64, u64)>>,
+     /// R15-1: Reusable Phase 3 set of verified Managed NoCopy root IDs for O(1) lookup.
+     managed_roots_phase3: metal_plan::FxHashSet<u64>,
+-    /// Lazily allocated persistent 2 MiB zeroed scratch BO for Sysmem Hardware LRZ:
++    /// Lazily allocated persistent zeroed scratch BO, 2 MiB or more for large targets, for Sysmem Hardware LRZ:
+     /// `(as_generation, token, gpu_va, size_bytes)`.
+     lrz_scratch_bo: Option<(u64, NmResourceToken, u64, u32)>,
++    /// How much of `lrz_scratch_bo` is for LRZ. The rest holds visibility streams.
++    lrz_part_bytes: u32,
+     lrz_last_used: Option<std::time::Instant>,
+     /// Active commits that captured `lrz_scratch_bo` VA in Phase 1 before Phase 3 fence push.
+     lrz_commit_pins: u32,
+@@ -968,6 +970,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             root_dirty_byte_range: metal_plan::FxHashMap::default(),
+             managed_roots_phase3: metal_plan::FxHashSet::default(),
+             lrz_scratch_bo: None,
++            lrz_part_bytes: 0,
+             lrz_last_used: None,
+             lrz_commit_pins: 0,
+             pending_lrz_bo_frees: Vec::new(),
+@@ -8085,31 +8088,40 @@ fn batch_commit_impl(
+                     matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+                 });
+                 if !lrz_disabled {
+-                    // Only allocate the 2 MiB wired LRZ scratch BO when a batch actually contains
++                    // Only allocate the wired LRZ scratch BO when a batch actually contains
+                     // a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
+                     let has_depth_rp = prepared.telemetry.depth_pass_count > 0;
++                    // 512 KiB per slot hold 3024x1964. Larger targets, up to 4096x4096, get a larger buffer.
++                    let wanted = (2u32 * 1024 * 1024)
++                        .max(prepared.telemetry.lrz_slot_bytes * NM_PM4_LRZ_MAX_SLOTS as u32);
+                     // Multisampled GMEM passes keep their visibility streams in 8 MiB behind the LRZ slots.
+-                    const LRZ_BYTES: u32 = 2 * 1024 * 1024;
+                     const VSC_BYTES: u32 = 8 * 1024 * 1024;
+                     static MSAA_BINNING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                     let has_ms_rp = prepared.telemetry.multisample_pass_count > 0
+                         && *MSAA_BINNING.get_or_init(|| {
+                             !matches!(std::env::var("NATIVE_METAL_MSAA_BINNING").as_deref(), Ok(v) if v.starts_with('0'))
+                         });
++                    // The border between the two stays where it is for the life of a buffer: earlier batches may still use it.
++                    let lrz_part = g.lrz_part_bytes;
++                    let held = matches!(g.lrz_scratch_bo, Some((saved_gen, _, va, _)) if saved_gen == as_gen && va != 0);
+                     let need_alloc = match g.lrz_scratch_bo {
+-                        Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0
+-                            && (sz > LRZ_BYTES || !has_ms_rp) => {
++                        Some((_, _, va, sz))
++                            if held && (!has_depth_rp || lrz_part >= wanted) && (!has_ms_rp || sz - lrz_part >= VSC_BYTES) =>
++                        {
+                             if has_depth_rp || has_ms_rp {
+                                 g.lrz_last_used = Some(std::time::Instant::now());
+                             }
+                             lrz_va = va;
+-                            lrz_bytes = LRZ_BYTES;
+-                            vsc_bytes = sz - LRZ_BYTES;
++                            lrz_bytes = lrz_part;
++                            vsc_bytes = sz - lrz_part;
+                             false
+                         }
+                         _ => has_depth_rp || has_ms_rp,
+                     };
+                     if need_alloc {
++                        let lrz_part = if held { lrz_part.max(wanted) } else { wanted };
++                        let streams = has_ms_rp || matches!(g.lrz_scratch_bo, Some((_, _, _, sz)) if held && sz > g.lrz_part_bytes);
++                        let scratch_bytes = lrz_part + if streams { VSC_BYTES } else { 0 };
+                         if let Some((_, old_tok, _, _)) = g.lrz_scratch_bo.take() {
+                             if g.lrz_commit_pins > 0
+                                 || !g.submitted_fences.is_empty()
+@@ -8119,16 +8131,15 @@ fn batch_commit_impl(
+                             }
+                             g.lrz_last_used = None;
+                         }
+-                        let scratch_bytes = u64::from(LRZ_BYTES + if has_ms_rp { VSC_BYTES } else { 0 });
+                         let req = ResourceAllocRequest {
+                             kind: ResourceKind::Buffer as u16,
+-                            size_bytes: scratch_bytes,
++                            size_bytes: u64::from(scratch_bytes),
+                             align_bytes: 4096,
+                             layout: ImageLayout::Linear as u16,
+                             pixel_format: 0,
+-                            width: scratch_bytes as u32,
++                            width: scratch_bytes,
+                             height: 1,
+-                            stride_bytes: scratch_bytes as u32,
++                            stride_bytes: scratch_bytes,
+                             visibility: NmVisibilityContract {
+                                 coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                                 cpu_access_mask: 3,
+@@ -8148,10 +8159,11 @@ fn batch_commit_impl(
+                             }
+                             let _ = g.backend.make_gpu_visible(desc.token);
+                             lrz_va = desc.gpu_addr.va;
+-                            lrz_bytes = LRZ_BYTES;
+-                            vsc_bytes = scratch_bytes as u32 - LRZ_BYTES;
++                            lrz_bytes = lrz_part;
++                            vsc_bytes = scratch_bytes - lrz_part;
++                            g.lrz_part_bytes = lrz_part;
+                             lrz_reset = true;
+-                            g.lrz_scratch_bo = Some((as_gen, desc.token, lrz_va, scratch_bytes as u32));
++                            g.lrz_scratch_bo = Some((as_gen, desc.token, lrz_va, scratch_bytes));
+                             g.lrz_last_used = Some(std::time::Instant::now());
+                         }
+                     } else if g.lrz_scratch_bo.is_some() && lrz_va == 0 {
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -541,6 +541,7 @@ typedef struct NmRenderPipelineMrtState {
+ #define NM_LINK_FLAG_DUAL_SRC_BLEND      (1u << 6)
+ #define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
+ #define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
++#define NM_LINK_FLAG_FS_HAS_KILL         (1u << 9) /* discards fragments or samples, no other side effects */
+ 
+ /* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
+ #define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -292,6 +292,7 @@ pub mod linkage_flags {
+     pub const DUAL_SRC_BLEND: u32 = 1 << 6;
+     pub const FORCE_LATE_Z: u32 = 1 << 7;
+     pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
++    pub const FS_HAS_KILL: u32 = 1 << 9;
+ }
+ 
+ /// Flag bits for `NmRenderPipelineExt2Payload.ext2_flags` (PVT_MEM, clip/cull, VS driver params, MSAA alpha).

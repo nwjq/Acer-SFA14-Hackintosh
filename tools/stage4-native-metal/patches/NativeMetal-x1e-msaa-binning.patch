@@ -1,0 +1,1055 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -32,6 +32,9 @@ struct IbLimits {
+     uint64_t lrz_scratch_va = 0ULL;
+     uint32_t lrz_scratch_bytes = 0u;
+     NmPm4LrzTracker *lrz_tracker = nullptr;
++    uint64_t vsc_scratch_va = 0ULL;
++    uint32_t vsc_scratch_bytes = 0u;
++    bool draws_use_visibility = false; // draws skip what the visibility stream of the tile leaves out
+     uint64_t oq_scratch_va = 0ULL;
+     uint32_t oq_scratch_bytes = 0u;
+     NmResourceToken oq_scratch_token{};
+@@ -315,6 +318,7 @@ public:
+     NmEmitStatus emit_a740_ray_tracing_invalidate();
+     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
+     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
++    [[nodiscard]] bool draws_use_visibility() const { return limits_.draws_use_visibility; }
+     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+ 
+     // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
+@@ -475,6 +479,38 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   bool disable_sample_counter = false,
+                                   const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
+                                   const RasterRateTile *rate = nullptr); // replaces tx and ty
++// Hardware binning: one pass over the geometry records which draws and primitives touch each tile, and
++// the tiles then skip the rest. Every tile must select its stream after emit_gmem_tile_begin.
++struct GmemBinning {
++    uint64_t va = 0ULL;
++    uint32_t draw_limit = 0u, prim_limit = 0u;             // bytes a pipe may write
++    uint32_t pipe_w = 0u, pipe_h = 0u;                     // tiles per pipe
++    uint32_t pipes_x = 0u, pipes_y = 0u;
++    bool overflow_check = true; // off only to tell its packets apart from the rest
++};
++inline constexpr uint32_t kGmemBinningDwords = 1200u, kGmemBinSelectDwords = 16u;
++bool plan_gmem_binning(const NmA740GmemTilePlan &plan, uint64_t va, uint32_t bytes, GmemBinning &out);
++// Upper bound of what the draws can write, from the encoding that Mesa's fd6_vsc.cc describes.
++// This is the protection against an overflow: a stream that really overflowed (limits 0x400 and 0x1000, as Mesa starts
++// with) hung the X1-85 although the check after the binning pass was there to turn the streams off.
++struct GmemStreamBound {
++    uint64_t draw_bits = 0u, prim_bits = 0u;
++    void add(uint64_t primitives, uint64_t instances, uint32_t tiles_per_pipe) {
++        // Worst case: each primitive has its own packet of a tile mask, the count 1 and a checksum.
++        prim_bits += (primitives * instances * (tiles_per_pipe + 3u) + 63u) & ~31ULL;
++        // Tile mask, last instance, size of the primitive stream (at most 39 bits), checksum.
++        draw_bits += instances * (tiles_per_pipe + 42u);
++    }
++    bool fits(const GmemBinning &b) const {
++        return prim_bits / 8u + 64u <= b.prim_limit && draw_bits / 8u + 64u <= b.draw_limit;
++    }
++};
++NmEmitStatus emit_gmem_binning_begin(IbWriter &writer, const NmRenderPassBeginPayload &rp,
++                                     const NmA740GmemTilePlan &plan, const GmemBinning &binning);
++NmEmitStatus emit_gmem_binning_end(IbWriter &writer, const GmemBinning &binning);
++NmEmitStatus emit_gmem_bin_select(IbWriter &writer, const NmA740GmemTilePlan &plan, const GmemBinning &binning,
++                                  uint32_t tx, uint32_t ty);
++NmEmitStatus emit_gmem_draws_end(IbWriter &writer); // after the draws of a tile that selected a stream
+ // Hardware offset between window and physical coordinates of a rate map bin, or none.
+ NmEmitStatus emit_raster_rate_offset(IbWriter &writer, const RasterRateTile *rate);
+ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
+@@ -494,6 +530,11 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                     const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
+ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
+ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
++// The vertex half alone, for the binning pass, which must not load any fragment state.
++NmEmitStatus emit_render_pipeline_state_vertex(IbWriter &writer, const NmRenderPipelinePayload &pl,
++                                               const NmRenderPipelineMrtExtPayload *mrt_ext,
++                                               const NmRenderPipelineLinkageExtPayload *link_ext,
++                                               const NmRenderPipelineExt2Payload *ext2);
+ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
+                                         const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+                                         const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -54,7 +54,7 @@ typedef struct NmPm4EmitConfig {
+     uint32_t flags;   /* bitmask of NM_PM4_EMIT_FLAG_* */
+     uint64_t lrz_scratch_va;    /* optional 4 KiB-aligned GPU VA for intra-pass Sysmem HW LRZ */
+     uint32_t lrz_scratch_bytes; /* byte capacity of lrz_scratch_va (0 disables HW LRZ) */
+-    uint32_t reserved_lrz;
++    uint32_t vsc_scratch_bytes; /* bytes right after the LRZ memory for GMEM visibility streams (0 = no binning) */
+     NmPm4LrzTracker *lrz_tracker; /* optional cross-pass persistent LRZ slot tracker (NULL = intra-pass only) */
+ } NmPm4EmitConfig;
+ 
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -128,6 +128,25 @@ extern "C" uint32_t x1e_ws_trackA_flags(void) {
+ }
+ namespace {
+ 
++// NATIVE_METAL_MSAA_BINNING: 0 replays every draw in every tile, 1 leaves out the overflow check.
++char msaa_binning_mode() {
++    static const char mode = [] { const char *e = std::getenv("NATIVE_METAL_MSAA_BINNING"); return e && e[0] ? e[0] : '2'; }();
++    return mode;
++}
++
++// NATIVE_METAL_LOG_MSAA=1: the first 400 multisampled passes, on stderr and in the system log.
++bool log_msaa_enabled() {
++    static const bool on = [] { const char *e = std::getenv("NATIVE_METAL_LOG_MSAA"); return e && e[0] && e[0] != '0'; }();
++    static std::atomic<uint32_t> lines{0u};
++    return on && lines.fetch_add(1u, std::memory_order_relaxed) < 400u;
++}
++void log_msaa(const char *line) {
++    std::fprintf(stderr, "%s\n", line);
++#if defined(__APPLE__)
++    os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", line);
++#endif
++}
++
+ bool pre_vsc_fb_guard_disabled() {
+     const uint32_t m = x1e_ws_gmem_live_mode();
+     if (m == 1u || m == 2u) return true;
+@@ -939,6 +958,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool fb_order_toggle = false;
+         a6xx_single_prim_mode fb_order_mode = NO_FLUSH;
+         NmSysmemLrzState lrz{};
++        bool binning_only = false; // no fragment state: the binning pass must not load any
+         bool pipe_has_a2c_or_sample_shading = false;
+         bool pipe_base_late_z = false;
+         uint64_t oq_vis_buf_va = 0ULL;
+@@ -1390,7 +1410,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rp_pl.mrt0_format = NM_FMT_NONE;
+                     mask_unbound = true;
+                 }
+-                const bool use_sds_state = (sds_va != 0ULL) && !mask_unbound;
++                const bool use_sds_state = (sds_va != 0ULL) && !mask_unbound && !pstate.binning_only;
+                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
+                 if (!record_only) {
+                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
+@@ -1417,7 +1437,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         pstate.last_sds_va = 0ULL;
+                         pstate.last_sds_dwords = 0u;
+                     }
+-                    rs = emit_render_pipeline_state(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
++                    rs = (pstate.binning_only ? emit_render_pipeline_state_vertex : emit_render_pipeline_state)(
++                        dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+                 // Mesa tu_cmd_buffer.cc:8306: standalone STENCIL8 (implemented as DEPTH6_32 + separate S8)
+@@ -1728,6 +1749,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             }
+             case NM_CMD_SET_BLEND_COLOR: {
+                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (pstate.binning_only) return NM_EMIT_OK;
+                 if (pstate.last_blend_valid &&
+                     pstate.last_blend_a0 == c.inline_args[0] &&
+                     pstate.last_blend_a1 == c.inline_args[1]) {
+@@ -1758,6 +1780,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t stage = static_cast<uint32_t>(c.inline_args[0]);
+                 const uint32_t dst_off = static_cast<uint32_t>(c.inline_args[1]);
+                 if (record_only && stage == 5u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (pstate.binning_only && stage == 4u) return NM_EMIT_OK;
+                 if (stage != 5u && !dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 const uint32_t vec4s = (c.payload_bytes + 15u) / 16u;
+                 if (!record_only) {
+@@ -1803,6 +1826,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint64_t ubo_va = c.inline_args[2];
+                 const uint64_t ubo_bytes = c.inline_args[3];
+                 if (record_only && stage == 5u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (pstate.binning_only && stage == 4u) return NM_EMIT_OK;
+                 if (stage != 5u && !dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 if (!record_only) {
+                     const uint32_t seg_flag = (stage == 5u)
+@@ -1819,6 +1843,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmFsPrefetchPayload)) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
++                if (pstate.binning_only) return NM_EMIT_OK;
+                 const uint8_t *cur_pf_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                 if (pstate.last_pf_valid &&
+                     c.payload_bytes == pstate.last_pf_len &&
+@@ -3051,6 +3076,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         if (st != NM_EMIT_OK) return st;
+                         SegmentedBatch &preamble_batch = tls_gmem_preamble_batch;
+ 
++                        // Without a visibility stream every tile replays every draw, and a multisampled pass has many
++                        // tiles. Queries and framebuffer fetch keep the plain replay.
++                        // Why a multisampled pass replays every draw in every tile, or nullptr when it is binned.
++                        const char *no_binning = [&]() -> const char * {
++                            if (rp.sample_count <= 1u) return "single sample";
++                            if (msaa_binning_mode() == '0') return "switched off";
++                            if (limits.vsc_scratch_va == 0ULL) return "no stream memory";
++                            if (rp.reserved > 1u) return "layers";
++                            if (plan.total_tiles <= 2u) return "few tiles";
++                            if (!cur_pass_oq.slots.empty()) return "visibility query";
++                            if (raster_order_feedback || fetch_in_gmem || scan_pass_fb_fetch_mask(ci, end_ci) != 0u) return "framebuffer fetch";
++                            for (uint32_t j = ci + 1u; j < end_ci; ++j) {
++                                switch (commands[j].opcode) {
++                                    case NM_CMD_BARRIER: return "barrier";
++                                    case NM_CMD_WRITE_TIMESTAMP: return "timestamp";
++                                    case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
++                                    case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return "indirect draw";
++                                    default: break;
++                                }
++                            }
++                            return nullptr;
++                        }();
++                        const bool binning_wanted = no_binning == nullptr;
++                        scratch_lim.draws_use_visibility = binning_wanted;
+                         IbWriter body_scratch(scratch_lim, std::move(tls_gmem_body_batch));
+                         st = body_scratch.ensure_budget(
+                             scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
+@@ -4259,6 +4308,67 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         const uint64_t hoisted_fence_dw =
+                             (gmem_hoisted_wait_fence ? 24ULL : 0ULL) +
+                             (gmem_hoisted_signal_fence ? 24ULL : 0ULL);
++                        GmemBinning binning{};
++                        if (!no_binning) {
++                            if (fused_spans.size() != 1u) no_binning = "fused passes";
++                            else if (gmem_active_tiles <= 2u) no_binning = "few tiles in the scissor";
++                            else if (pass_draw_count < 4u) no_binning = "few draws";
++                            else if (is_fb_fetch_pass) no_binning = "framebuffer fetch";
++                            else if (!gmem_budget.use_ib2) no_binning = "no second level commands";
++                            else if (!plan_gmem_binning(plan, limits.vsc_scratch_va, limits.vsc_scratch_bytes, binning)) no_binning = "pipes";
++                        }
++                        bool use_binning = no_binning == nullptr;
++                        binning.overflow_check = msaa_binning_mode() != '1';
++                        if (use_binning) {
++                            GmemStreamBound bound;
++                            for (uint32_t j = ci + 1u; j < end_ci; ++j) {
++                                const auto &c = commands[j];
++                                const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
++                                if (!indexed && c.opcode != NM_CMD_DRAW_PRIMITIVES) continue;
++                                // Any type has at most as many primitives as vertices.
++                                const uint64_t vertices = indexed ? c.inline_args[2] & 0xFFFFFFFFu : c.inline_args[1] >> 32;
++                                const uint64_t instances = indexed ? c.inline_args[2] >> 32 : c.inline_args[2] & 0xFFFFFFFFu;
++                                const uint32_t type = static_cast<uint32_t>(indexed ? c.inline_args[1] : c.inline_args[0]);
++                                bound.add(type == NM_PRIM_TRIANGLE_LIST ? vertices / 3u : vertices, instances, binning.pipe_w * binning.pipe_h);
++                            }
++                            use_binning = bound.fits(binning);
++                            if (!use_binning) no_binning = "streams too long";
++                        }
++                        static thread_local SegmentedBatch tls_gmem_binning_batch;
++                        if (tls_gmem_binning_batch.words.capacity() > 262144u) std::vector<uint32_t>().swap(tls_gmem_binning_batch.words);
++                        if (use_binning) {
++                            IbWriter bin_scratch(scratch_lim, std::move(tls_gmem_binning_batch));
++                            st = bin_scratch.ensure_budget(scratch_lim.max_dwords_per_ib > 16u ? scratch_lim.max_dwords_per_ib - 16u : 0u,
++                                                           0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                            if (st == NM_EMIT_OK) st = bin_scratch.begin_pass(pass_id, true);
++                            PassInnerState bin_pstate{};
++                            bin_pstate.binning_only = true;
++                            bin_pstate.rt_w = rp.render_width;
++                            bin_pstate.rt_h = rp.render_height;
++                            bin_pstate.ds_is_s8_only = gmem_pstate.ds_is_s8_only;
++                            bin_pstate.has_depth_plane = gmem_pstate.has_depth_plane;
++                            bin_pstate.has_stencil_plane = gmem_pstate.has_stencil_plane;
++                            bin_pstate.color_count = gmem_pstate.color_count;
++                            bin_pstate.color_mask = gmem_pstate.color_mask;
++                            for (uint32_t j = ci + 1u; st == NM_EMIT_OK && j < end_ci; ++j) {
++                                if (commands[j].opcode == NM_CMD_WAIT_FENCE || commands[j].opcode == NM_CMD_SIGNAL_FENCE) continue;
++                                st = emit_render_pass_inner_cmd(bin_scratch, j, true, bin_pstate);
++                            }
++                            if (st == NM_EMIT_OK) st = bin_scratch.end_pass(pass_id);
++                            if (st == NM_EMIT_OK) st = bin_scratch.finish(tls_gmem_binning_batch);
++                            if (st != NM_EMIT_OK) { // the plain replay still works
++                                use_binning = false;
++                                no_binning = "recording failed";
++                            }
++                        }
++                        const std::vector<uint32_t> &binning_words = tls_gmem_binning_batch.words;
++                        if (use_binning) {
++                            const uint64_t dw = kGmemBinningDwords + kGmemBinSelectDwords * uint64_t(gmem_active_tiles) +
++                                tile_reset_dwords(tile_reset_mask);
++                            gmem_budget.ib1_words += dw + (gmem_budget.use_ib2 ? 4ULL : binning_words.size());
++                            if (gmem_budget.use_ib2) gmem_budget.ib2_words += binning_words.size() + 16ULL;
++                            gmem_budget.combined_words += dw + binning_words.size() + 48ULL;
++                        }
+                         const uint64_t oq_gmem_dw = cur_pass_oq.slots.empty()
+                             ? 0ULL
+                             : (static_cast<uint64_t>(cur_pass_oq.extra_host_dwords()) +
+@@ -4346,6 +4456,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                         }
+ 
++                        if (rp.sample_count > 1u && log_msaa_enabled()) {
++                            const auto &c0 = rp.colors[0];
++                            const auto &ds = rp.depth_stencil;
++                            char line[400];
++                            std::snprintf(line, sizeof(line),
++                                "msaa pass %ux%u x%u tiles=%u draws=%u spans=%zu colors=%u fmt=%u layout=%u load=%u store=%u resolve=%x "
++                                "depth=%u fmt=%u load=%u store=%u flags=%x words=%zu %s: %s",
++                                rp.render_width, rp.render_height, rp.sample_count, gmem_active_tiles, pass_draw_count, fused_spans.size(),
++                                rp.color_count, c0.pixel_format, c0.layout, c0.load_action, c0.store_action, resolve_mask,
++                                rp.has_depth_stencil, ds.pixel_format, ds.load_action, ds.store_action, ds.flags, body_batch.words.size(),
++                                fallback_sysmem ? "sysmem" : "gmem", no_binning ? no_binning : "binned");
++                            log_msaa(line);
++                        }
+                         if (!fallback_sysmem) {
+                             if (is_fb_fetch_pass) {
+                                 g_fb_guard_gmem_kept.fetch_add(1u, std::memory_order_relaxed);
+@@ -4421,6 +4544,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             const NmA740GmemClipRect *tile_clip =
+                                 scissor_clip.active ? &scissor_clip.rect : nullptr;
+                             bool is_first_tile = true;
++                            if (use_binning) {
++                                st = emit_gmem_binning_begin(writer, rp, plan, binning);
++                                if (st != NM_EMIT_OK) return st;
++                                const uint32_t count = static_cast<uint32_t>(binning_words.size());
++                                if (gmem_budget.use_ib2) {
++                                    uint32_t offset = 0u;
++                                    st = writer.append_ib2_block(binning_words.data(), count, &offset);
++                                    if (st == NM_EMIT_OK) st = writer.emit_ib2_call(offset, count);
++                                } else {
++                                    st = writer.emit_raw_words(binning_words.data(), count);
++                                }
++                                if (st != NM_EMIT_OK) return st;
++                                st = emit_gmem_binning_end(writer, binning);
++                                if (st != NM_EMIT_OK) return st;
++                                is_first_tile = false; // the draws have changed the state
++                            }
+                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
+                                 for (uint32_t ix = 0; ix < plan.tile_count_x; ++ix) {
+                                     const uint32_t tx = (ty & 1u) ? (plan.tile_count_x - 1u - ix) : ix;
+@@ -4434,6 +4573,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                                               gmem_has_oq, sep_stencil_ptr);
+                                     is_first_tile = false;
+                                     if (st != NM_EMIT_OK) return st;
++                                    if (use_binning) {
++                                        st = emit_gmem_bin_select(writer, plan, binning, tx, ty);
++                                        if (st != NM_EMIT_OK) return st;
++                                    }
+                                     if (split_body_for_fb_load) {
+                                         for (const auto &ch : body_chunks) {
+                                             if (ch.count > 0u) {
+@@ -4457,6 +4600,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         }
+                                         if (st != NM_EMIT_OK) return st;
+                                     }
++                                    if (use_binning) {
++                                        st = emit_gmem_draws_end(writer);
++                                        if (st != NM_EMIT_OK) return st;
++                                    }
+                                     st = emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
+                                                                 tile_clip, gmem_has_oq, sep_stencil_ptr);
+                                     if (st != NM_EMIT_OK) return st;
+@@ -7582,6 +7729,10 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+             limits.lrz_scratch_va = config->lrz_scratch_va;
+             limits.lrz_scratch_bytes = config->lrz_scratch_bytes;
+             limits.lrz_tracker = config->lrz_tracker;
++            if (config->lrz_scratch_va != 0ULL && config->vsc_scratch_bytes != 0u) {
++                limits.vsc_scratch_va = config->lrz_scratch_va + config->lrz_scratch_bytes;
++                limits.vsc_scratch_bytes = config->vsc_scratch_bytes;
++            }
+         }
+         if (oq_config) {
+             limits.oq_scratch_va = oq_config->scratch_va;
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -13,6 +13,7 @@
+ #include <bit>
+ #include <cmath>
+ #include <cstring>
++#include <initializer_list>
+ #include <utility>
+ #include <vector>
+ 
+@@ -2636,6 +2637,155 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
+     return emit_gmem_tile_end_mrt(writer, rp, plan, mask ? resolves : nullptr, mask, clip);
+ }
+ 
++// Visibility streams, after Mesa tu_cmd_buffer.cc (tu_emit_vsc, update_vsc_pipe, tu6_emit_binning_pass,
++// emit_vsc_overflow_test, tu6_emit_tile_select) and tu_util.cc (tu_tiling_config_update_pipe_layout).
++// Memory: primitive streams, draw streams, draw stream sizes, then a two word command buffer that turns the
++// streams off for the whole pass when one of them did not fit.
++constexpr uint32_t kVscPipes = 32u, kVscPad = 0x100u, kVscDrawPitch = 0x10000u, kVscPrimPitch = 0x20000u;
++constexpr uint32_t kVscDrawOffset = kVscPipes * kVscPrimPitch;
++constexpr uint32_t kVscSizeOffset = kVscDrawOffset + kVscPipes * kVscDrawPitch;
++constexpr uint32_t kVscOverrideOffset = kVscSizeOffset + kVscPipes * 4u;
++constexpr uint32_t kVscBytes = kVscOverrideOffset + 64u;
++
++bool plan_gmem_binning(const NmA740GmemTilePlan &plan, uint64_t va, uint32_t bytes, GmemBinning &out) {
++    if (va == 0ULL || (va & 0xFFFULL) != 0ULL || bytes < kVscBytes || plan.tile_count_x == 0u || plan.tile_count_y == 0u) {
++        return false;
++    }
++    out = GmemBinning{};
++    out.va = va;
++    out.draw_limit = kVscDrawPitch - kVscPad;
++    out.prim_limit = kVscPrimPitch - kVscPad;
++    out.pipe_w = out.pipe_h = 1u;
++    out.pipes_x = plan.tile_count_x;
++    out.pipes_y = plan.tile_count_y;
++    while (out.pipes_x * out.pipes_y > kVscPipes) {
++        if (out.pipe_w < out.pipe_h) {
++            out.pipe_w += 1u;
++            out.pipes_x = (plan.tile_count_x + out.pipe_w - 1u) / out.pipe_w;
++        } else {
++            out.pipe_h += 1u;
++            out.pipes_y = (plan.tile_count_y + out.pipe_h - 1u) / out.pipe_h;
++        }
++    }
++    return out.pipe_w * out.pipe_h <= 32u;
++}
++
++NmEmitStatus emit_gmem_binning_begin(IbWriter &writer, const NmRenderPassBeginPayload &rp,
++                                     const NmA740GmemTilePlan &plan, const GmemBinning &b) {
++    NmEmitStatus st = NM_EMIT_OK;
++    auto reg = [&](fd_reg_pair r) { if (st == NM_EMIT_OK) st = writer.emit_reg32(r); };
++    auto pkt = [&](enum adreno_pm4_type3_packets op, std::initializer_list<uint32_t> words) {
++        if (st == NM_EMIT_OK) st = writer.emit_pkt7(op, words.size() ? words.begin() : nullptr, static_cast<uint32_t>(words.size()));
++    };
++    auto lo = [&](uint32_t offset) { return static_cast<uint32_t>(b.va + offset); };
++    auto hi = [&](uint32_t offset) { return static_cast<uint32_t>((b.va + offset) >> 32u); };
++    pkt(CP_MEM_WRITE, {lo(kVscOverrideOffset), hi(kVscOverrideOffset), pm4_pkt7_hdr(CP_SET_VISIBILITY_OVERRIDE, 1u), 0u});
++    pkt(CP_SET_PSEUDO_REG, {
++        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE), lo(kVscDrawOffset), hi(kVscDrawOffset),
++        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_SIZE_BASE), lo(kVscSizeOffset), hi(kVscSizeOffset),
++        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_PRIM_BASE), lo(0u), hi(0u)});
++    reg(VPC_SO_OVERRIDE(A7XX, .disable = false));
++    reg(GRAS_SC_BIN_CNTL(A7XX, .binw = plan.bin_w, .binh = plan.bin_h, .render_mode = BINNING_PASS,
++                         .buffers_location = BUFFERS_IN_GMEM, .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_LATE_Z));
++    reg(RB_CNTL(A7XX, .binw = plan.bin_w, .binh = plan.bin_h, .render_mode = BINNING_PASS,
++                .buffers_location = BUFFERS_IN_GMEM, .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_LATE_Z));
++    reg(RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h));
++    reg(GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = 0u, .y = 0u));
++    reg(GRAS_SC_WINDOW_SCISSOR_BR(A7XX, .x = rp.render_width - 1u, .y = rp.render_height - 1u));
++    pkt(CP_SET_MARKER, {pack_marker(RM6_BIN_VISIBILITY, false)});
++    pkt(CP_SET_VISIBILITY_OVERRIDE, {1u});
++    pkt(CP_SET_MODE, {1u});
++    pkt(CP_WAIT_FOR_IDLE, {});
++    reg(A6XX_VFD_RENDER_MODE(.render_mode = BINNING_PASS));
++    reg(VSC_BIN_SIZE(A7XX, .binw = plan.bin_w, .binh = plan.bin_h));
++    reg(A6XX_VSC_EXPANDED_BIN_CNTL(.nx = plan.tile_count_x, .ny = plan.tile_count_y));
++    uint32_t pipes[kVscPipes]{};
++    for (uint32_t y = 0u; y < b.pipes_y; ++y) {
++        for (uint32_t x = 0u; x < b.pipes_x; ++x) {
++            const uint32_t tx = x * b.pipe_w, ty = y * b.pipe_h;
++            pipes[y * b.pipes_x + x] =
++                A6XX_VSC_PIPE_CONFIG_REG_X(tx) | A6XX_VSC_PIPE_CONFIG_REG_Y(ty) |
++                A6XX_VSC_PIPE_CONFIG_REG_W(std::min(b.pipe_w, plan.tile_count_x - tx)) |
++                A6XX_VSC_PIPE_CONFIG_REG_H(std::min(b.pipe_h, plan.tile_count_y - ty));
++        }
++    }
++    if (st == NM_EMIT_OK) st = writer.emit_pkt4(REG_A6XX_VSC_PIPE_CONFIG_REG(0), pipes, kVscPipes);
++    reg(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(kVscPrimPitch));
++    reg(A6XX_VSC_PIPE_DATA_PRIM_LENGTH(b.prim_limit));
++    reg(A6XX_VSC_PIPE_DATA_DRAW_STRIDE(kVscDrawPitch));
++    reg(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(b.draw_limit));
++    reg(VSC_UNKNOWN_0D08(A7XX, 0));
++    // No fragment state may be loaded or left queued from here on: Mesa keeps it out with the BINNING mask of its
++    // draw states. Upstream's branch night/tile-debug (ab82d70) clears what an earlier pass queued in the same way.
++    if (st == NM_EMIT_OK) st = writer.emit_disable_all_draw_states();
++    reg(SP_UPDATE_CNTL(A7XX, .fs_state = true));
++    reg(A6XX_SP_PS_CNTL_0(.dword = 0u));
++    reg(A6XX_SP_PS_CONFIG(.enabled = false));
++    reg(SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false));
++    if (st == NM_EMIT_OK) st = emit_event_write7(writer, VSC_BINNING_START);
++    reg(A6XX_RB_WINDOW_OFFSET(.x = 0, .y = 0));
++    reg(A6XX_TPL1_WINDOW_OFFSET(.x = 0, .y = 0));
++    return st;
++}
++
++NmEmitStatus emit_gmem_binning_end(IbWriter &writer, const GmemBinning &b) {
++    NmEmitStatus st = emit_event_write7(writer, VSC_BINNING_END);
++    // The binner writes through UCHE, and the CP reads the streams from memory.
++    if (st == NM_EMIT_OK) st = emit_event_write7(writer, CACHE_CLEAN);
++    auto pkt = [&](enum adreno_pm4_type3_packets op, std::initializer_list<uint32_t> words) {
++        if (st == NM_EMIT_OK) st = writer.emit_pkt7(op, words.size() ? words.begin() : nullptr, static_cast<uint32_t>(words.size()));
++    };
++    pkt(CP_WAIT_FOR_IDLE, {});
++    pkt(CP_WAIT_FOR_ME, {});
++    const uint64_t override_va = b.va + kVscOverrideOffset + 4u;
++    auto test = [&](uint32_t reg, uint32_t limit) {
++        pkt(CP_COND_WRITE5, {CP_COND_WRITE5_0_FUNCTION(WRITE_GE) | CP_COND_WRITE5_0_WRITE_MEMORY, reg, 0u,
++                             CP_COND_WRITE5_3_REF(limit), CP_COND_WRITE5_4_MASK(~0u),
++                             static_cast<uint32_t>(override_va), static_cast<uint32_t>(override_va >> 32u),
++                             CP_COND_WRITE5_7_WRITE_DATA(1u)});
++    };
++    for (uint32_t i = 0u; i < b.pipes_x * b.pipes_y; ++i) {
++        test(REG_A6XX_VSC_PIPE_DATA_DRAW_SIZE(i), b.draw_limit);
++        test(REG_A6XX_VSC_PIPE_DATA_PRIM_SIZE(i), b.prim_limit);
++    }
++    pkt(CP_WAIT_MEM_WRITES, {});
++    pkt(CP_WAIT_FOR_ME, {});
++    pkt(CP_SET_MODE, {0u});
++    pkt(CP_SET_MARKER, {pack_marker(RM7_BIN_VISIBILITY_END, false)});
++    if (st == NM_EMIT_OK) st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
++    return st;
++}
++
++NmEmitStatus emit_gmem_draws_end(IbWriter &writer) {
++    const uint32_t marker = pack_marker(RM6_BIN_END_OF_DRAWS, true);
++    return writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
++}
++
++NmEmitStatus emit_gmem_bin_select(IbWriter &writer, const NmA740GmemTilePlan &plan, const GmemBinning &b,
++                                  uint32_t tx, uint32_t ty) {
++    const uint32_t px = tx / b.pipe_w, py = ty / b.pipe_h, pipe = py * b.pipes_x + px;
++    const uint32_t x0 = px * b.pipe_w, y0 = py * b.pipe_h;
++    const uint32_t w = std::min(b.pipe_w, plan.tile_count_x - x0), h = std::min(b.pipe_h, plan.tile_count_y - y0);
++    const uint32_t slot = (ty - y0) * w + (tx - x0);
++    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t bin[4] = {
++        CP_SET_BIN_DATA5_0_VSC_SIZE(w * h) | CP_SET_BIN_DATA5_0_VSC_N(slot) | CP_SET_BIN_DATA5_0_VSC_MASK(1u),
++        pipe * kVscDrawPitch,
++        pipe * 4u,
++        pipe * kVscPrimPitch,
++    };
++    st = writer.emit_pkt7(CP_SET_BIN_DATA5_OFFSET, bin, 4);
++    if (st != NM_EMIT_OK) return st;
++    if (!b.overflow_check) {
++        const uint32_t off = 0u;
++        return writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &off, 1);
++    }
++    const uint64_t va = b.va + kVscOverrideOffset;
++    const uint32_t ib[3] = {static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32u), 2u};
++    return writer.emit_pkt7(CP_INDIRECT_BUFFER, ib, 3);
++}
++
+ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
+     // Phase A + nm04a (Mesa tu_cmd_buffer.cc:350-420, 717): Transition directly from GMEM pass #k
+     // to GMEM pass #(k+1) without bouncing RB_CCU_CACHE_CNTL back to SYSMEM and immediately back
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1914,7 +1914,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+                                              const NmRenderPipelineLinkageExtPayload *link_ext,
+                                              const NmRenderPipelineExt2Payload *ext2,
+                                              bool emit_immutable,
+-                                             bool emit_dynamic) {
++                                             bool emit_dynamic,
++                                             bool vertex_only = false) {
+     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
+     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+@@ -2528,12 +2529,14 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+             {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
+             {ds_ccfg.reg, static_cast<uint32_t>(ds_ccfg.value)},
+             {gs_ccfg.reg, static_cast<uint32_t>(gs_ccfg.value)},
+-            {ps_ccfg.reg, static_cast<uint32_t>(ps_ccfg.value)},
++            {ps_ccfg.reg, vertex_only ? static_cast<uint32_t>(SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false).value)
++                                      : static_cast<uint32_t>(ps_ccfg.value)},
+             {vs_cfg.reg, static_cast<uint32_t>(vs_cfg.value)},
+             {hs_cfg.reg, static_cast<uint32_t>(hs_cfg.value)},
+             {ds_cfg.reg, static_cast<uint32_t>(ds_cfg.value)},
+             {gs_cfg.reg, static_cast<uint32_t>(gs_cfg.value)},
+-            {ps_cfg.reg, static_cast<uint32_t>(ps_cfg.value)},
++            {ps_cfg.reg, vertex_only ? static_cast<uint32_t>(A6XX_SP_PS_CONFIG(.enabled = false).value)
++                                     : static_cast<uint32_t>(ps_cfg.value)},
+         };
+         st = writer.emit_context_reg_bunch(prog_cfg_crb, sizeof(prog_cfg_crb) / sizeof(prog_cfg_crb[0]));
+         if (st != NM_EMIT_OK) return st;
+@@ -2571,7 +2574,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+             {ps_pvt_off.reg, static_cast<uint32_t>(ps_pvt_off.value)},
+             {ps_vgs.reg, static_cast<uint32_t>(ps_vgs.value)},
+         };
+-        st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
++        if (!vertex_only) st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
+         if (st != NM_EMIT_OK) return st;
+ 
+         // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
+@@ -2587,8 +2590,10 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         vpc_crb[vpc_crb_n++] = {vpc_siv2.reg, static_cast<uint32_t>(vpc_siv2.value)};
+         vpc_crb[vpc_crb_n++] = {gras_siv.reg, static_cast<uint32_t>(gras_siv.value)};
+         vpc_crb[vpc_crb_n++] = {pc_vs.reg, static_cast<uint32_t>(pc_vs.value)};
+-        vpc_crb[vpc_crb_n++] = {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)};
+-        vpc_crb[vpc_crb_n++] = {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)};
++        if (!vertex_only) {
++            vpc_crb[vpc_crb_n++] = {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)};
++            vpc_crb[vpc_crb_n++] = {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)};
++        }
+         // Full VS -> VPC linkage (tu_pipeline.cc:910-935, P0-1): emit up to 16 SP_VS_OUTPUT_REG & 8 SP_VS_VPC_DEST_REG
+         // so pipelines with >8 VS outputs never truncate trailing outputs (such as [[position]]).
+         if (link_ext) {
+@@ -2619,7 +2624,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+                 }
+             }
+         }
+-        for (uint32_t i = 0; i < 8u; ++i) {
++        for (uint32_t i = 0; i < 8u && !vertex_only; ++i) {
+             // Mesa fd6_view.cc:555-558 & tu_clear_blit.cc:2063-2066 (#240.1):
+             // SP_PS_MRT_REG must set .color_sint / .color_uint on pure integer MRTs.
+             const auto sp_mrt = A6XX_SP_PS_MRT_REG(
+@@ -2663,7 +2668,16 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+             gras_lrz_ps_sf,
+             rb_blend,
+         };
++        const struct fd_reg_pair vertex_pkt4_imm[] = {
++            vpc_rast_stream, vpc_rast_stream2, vpc_stereo, pc_stereo, vfd_stereo, gras_pt_mm, gras_pt_sz,
++        };
++        for (const auto &r : vertex_pkt4_imm) {
++            if (!vertex_only) break;
++            st = writer.emit_reg32(r);
++            if (st != NM_EMIT_OK) return st;
++        }
+         for (const auto &r : pipe_pkt4_imm) {
++            if (vertex_only) break;
+             st = writer.emit_reg32(r);
+             if (st != NM_EMIT_OK) return st;
+         }
+@@ -2683,6 +2697,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+             gras_z_plane,
+         };
+         for (const auto &r : pipe_pkt4_dyn) {
++            if (vertex_only && r.reg == sp_init_tex.reg) continue;
+             st = writer.emit_reg32(r);
+             if (st != NM_EMIT_OK) return st;
+         }
+@@ -2698,12 +2713,13 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+     }
+ 
+     // Contiguous PKT4: SP_REG_PROG_ID_0..3 (0xa9c8..0xa9cb)
+-    const uint32_t prog_ids[4] = {
++    uint32_t prog_ids[4] = {
+         static_cast<uint32_t>(prog0.value),
+         static_cast<uint32_t>(prog1.value),
+         static_cast<uint32_t>(prog2.value),
+         static_cast<uint32_t>(prog3.value),
+     };
++    if (vertex_only) std::fill(std::begin(prog_ids), std::end(prog_ids), 0xFCFCFCFCu);
+     st = writer.emit_pkt4(prog0.reg, prog_ids, 4);
+     if (st != NM_EMIT_OK) return st;
+ 
+@@ -2716,14 +2732,14 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         static_cast<uint32_t>(vfd3.value),
+         static_cast<uint32_t>(vfd4.value),
+         static_cast<uint32_t>(vfd5.value),
+-        static_cast<uint32_t>(vfd6.value),
++        vertex_only ? 0u : static_cast<uint32_t>(vfd6.value),
+     };
+     if (emit_dynamic) {
+         st = writer.emit_pkt4(vfd0.reg, vfd_cntls, 7);
+     } else {
+         st = writer.emit_pkt4(vfd1.reg, vfd_cntls + 1, 6);
+     }
+-    if (st != NM_EMIT_OK) return st;
++    if (st != NM_EMIT_OK || vertex_only) return st;
+ 
+     // Contiguous PKT4: SP_PS_OUTPUT_REG(0..7) (0xa98e..0xa995) + per-MRT RB_MRT_CONTROL/BLEND_CONTROL.
+     // Always emit all 8 MRT slots (even on depth-only or single-MRT PSOs) so switching from Multi-MRT
+@@ -2830,6 +2846,13 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
+     return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, true, true);
+ }
+ 
++NmEmitStatus emit_render_pipeline_state_vertex(IbWriter &writer, const NmRenderPipelinePayload &pl,
++                                               const NmRenderPipelineMrtExtPayload *mrt_ext,
++                                               const NmRenderPipelineLinkageExtPayload *link_ext,
++                                               const NmRenderPipelineExt2Payload *ext2) {
++    return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, true, true, true);
++}
++
+ NmEmitStatus emit_render_pipeline_state_immutable(
+     IbWriter &writer, const NmRenderPipelinePayload &pl,
+     const NmRenderPipelineMrtExtPayload *mrt_ext,
+@@ -3953,7 +3976,7 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
+     const auto d0 = CP_DRAW_INDX_OFFSET_0(
+         .prim_type = pt,
+         .source_select = DI_SRC_SEL_AUTO_INDEX,
+-        .vis_cull = IGNORE_VISIBILITY,
++        .vis_cull = writer.draws_use_visibility() ? USE_VISIBILITY : IGNORE_VISIBILITY,
+     );
+     const uint32_t pkt[3] = {
+         static_cast<uint32_t>(d0.value),
+@@ -4022,7 +4045,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type,
+     const auto d0 = CP_DRAW_INDX_OFFSET_0(
+         .prim_type = pt,
+         .source_select = DI_SRC_SEL_DMA,
+-        .vis_cull = IGNORE_VISIBILITY,
++        .vis_cull = writer.draws_use_visibility() ? USE_VISIBILITY : IGNORE_VISIBILITY,
+         .index_size = is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT,
+     );
+     // Word 6 is MAX_INDICES (element count, NOT byte length; Mesa tu_cmd_buffer.cc:9085, #336 P0 #4).
+@@ -4072,7 +4095,7 @@ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+     const uint32_t w0 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
+-        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(IGNORE_VISIBILITY);
++        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(writer.draws_use_visibility() ? USE_VISIBILITY : IGNORE_VISIBILITY);
+     const uint32_t w1 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_dp_dst_off);
+@@ -4140,7 +4163,7 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
+     const uint32_t w0 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_DMA) |
+-        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(IGNORE_VISIBILITY) |
++        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(writer.draws_use_visibility() ? USE_VISIBILITY : IGNORE_VISIBILITY) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_INDEX_SIZE(is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT);
+     const uint32_t w1 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |
+diff --git a/cpp/pm4-a740/tests/gmem_binning_test.cpp b/cpp/pm4-a740/tests/gmem_binning_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/tests/gmem_binning_test.cpp
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: MIT
++// Decodes the command stream of a multisampled GMEM pass with hardware binning: the binning pass loads no fragment
++// state, the markers pair up, the streams lie inside their memory, every tile selects its own, an overflow turns them off.
++#include <cstdlib>
++#define main pm4_a740_test_main
++#include "pm4_a740_test.cpp"
++#undef main
++#include <functional>
++#include <map>
++#include <set>
++
++using Words = std::vector<uint32_t>;
++static void decode(const Words &w, size_t from, size_t count, const std::function<void(bool, uint32_t, const uint32_t *, uint32_t, size_t)> &f) {
++    for (size_t i = from; i < from + count;) {
++        const uint32_t h = w[i], type = h >> 28u;
++        assert(type == 4u || type == 7u);
++        const uint32_t n = type == 4u ? (h & 0x7Fu) : (h & 0x3FFFu);
++        f(type == 4u, type == 4u ? (h >> 8u) & 0x3FFFFu : (h >> 16u) & 0x7Fu, w.data() + i + 1u, n, i);
++        i += 1u + n;
++    }
++}
++
++template <class T> static void append_pod(std::vector<uint8_t> &to, const T &v) {
++    const auto *p = reinterpret_cast<const uint8_t *>(&v);
++    to.insert(to.end(), p, p + sizeof(v));
++}
++
++static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch, uint32_t scratch_bytes) {
++    const uint64_t as_gen = 1u;
++    std::vector<uint8_t> pl;
++    std::vector<NmCommandRecord> cmds;
++    std::vector<NmResourceDescriptor> ress(3);
++    const uint32_t stride = ((W + 15u) & ~15u) * 16u, rows = (H + 3u) & ~3u;
++    const uint64_t sizes[3] = {4096u, 4096u, uint64_t(((W + 15u) & ~15u) * 4u) * rows};
++    ress[0] = make_res(1, NM_RES_SHADER_BINARY, 0x100000000ULL, sizes[0], as_gen);
++    ress[1] = make_res(2, NM_RES_SHADER_BINARY, 0x110000000ULL, sizes[1], as_gen);
++    ress[2] = make_res(3, NM_RES_TEXTURE_2D, 0x120000000ULL, sizes[2], as_gen, NM_FMT_BGRA8_UNORM, W, H,
++                       ((W + 15u) & ~15u) * 4u, NM_LAYOUT_LINEAR);
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = NM_RENDER_MODE_GMEM;
++    rp.color_count = 1;
++    rp.sample_count = 4;
++    rp.render_width = W;
++    rp.render_height = H;
++    auto &c = rp.colors[0];
++    c.width = W; c.height = H; c.stride_bytes = stride; c.pixel_format = NM_FMT_BGRA8_UNORM; c.layout = NM_LAYOUT_LINEAR;
++    c.sample_count = 4; c.load_action = NM_LOAD_ACTION_CLEAR; c.store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
++    c.flags = NM_ATT_FLAG_HAS_RESOLVE_TARGET;
++    NmRenderPassAttachmentDesc res{};
++    res.va = ress[2].gpu_addr.va; res.size_bytes = sizes[2]; res.width = W; res.height = H;
++    res.stride_bytes = ((W + 15u) & ~15u) * 4u; res.pixel_format = NM_FMT_BGRA8_UNORM; res.layout = NM_LAYOUT_LINEAR; res.sample_count = 1;
++    NmA740GmemTilePlan plan{};
++    assert(nm_a740_plan_gmem_tiles_mrt(&rp, &res, 1u, &plan) == NM_EMIT_OK);
++
++    NmCommandRecord bp{};
++    bp.opcode = NM_CMD_BEGIN_PASS; bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS; bp.pass_id = 1u;
++    bp.resource_start = 2u; bp.resource_count = 1u; bp.payload_bytes = sizeof(rp) + sizeof(res);
++    bp.inline_args[0] = 1u; bp.inline_args[1] = 1u;
++    append_pod(pl, rp);
++    append_pod(pl, res);
++    cmds.push_back(bp);
++    NmRenderPipelinePayload pso{};
++    pso.vs_va = ress[0].gpu_addr.va; pso.vs_instrlen = 1u; pso.vs_constlen_vec4s = 4u; pso.vs_full_regs = 4u;
++    pso.fs_va = ress[1].gpu_addr.va; pso.fs_instrlen = 1u; pso.fs_constlen_vec4s = 4u; pso.fs_full_regs = 4u;
++    pso.mrt0_format = NM_FMT_BGRA8_UNORM; pso.color_write_mask = 0xFu; pso.sample_count = 4u; pso.vs_out_count = 1u;
++    pso.vfd_vertex_regid = pso.vfd_instance_regid = pso.ps_ij_persp_pixel_regid = 0xFCu;
++    auto command = [&](uint16_t op) { NmCommandRecord r{}; r.opcode = op; r.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS; r.pass_id = 1u; return r; };
++    auto bind = command(NM_CMD_BIND_RENDER_PIPELINE);
++    bind.resource_count = 2u; bind.payload_offset = uint32_t(pl.size()); bind.payload_bytes = sizeof(pso);
++    append_pod(pl, pso);
++    cmds.push_back(bind);
++    const uint32_t kDraws = 6u;
++    for (uint32_t d = 0; d < kDraws; ++d) {
++        for (uint32_t stage : {0u, 4u}) { // vertex and fragment constants
++            auto k = command(NM_CMD_SET_GRAPHICS_CONSTANTS);
++            k.inline_args[0] = stage; k.payload_offset = uint32_t(pl.size()); k.payload_bytes = 16u;
++            const uint32_t v[4] = {d, stage, 0u, 0u};
++            append_pod(pl, v);
++            cmds.push_back(k);
++        }
++        auto draw = command(NM_CMD_DRAW_PRIMITIVES);
++        draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST; draw.inline_args[1] = 3ULL << 32; draw.inline_args[2] = 1ULL;
++        cmds.push_back(draw);
++    }
++    auto end = command(NM_CMD_END_PASS);
++    end.inline_args[0] = 1u;
++    cmds.push_back(end);
++    auto bytes = build_batch(as_gen, cmds, ress, {}, {}, pl);
++    nm::pm4::IbLimits lim{};
++    lim.max_dwords_per_ib = 1000000;
++    lim.enable_gmem_ib2 = true;
++    lim.vsc_scratch_va = scratch;
++    lim.vsc_scratch_bytes = scratch_bytes;
++    nm::pm4::SegmentedBatch b{};
++    const auto st = nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, b);
++    if (st != NM_EMIT_OK) std::printf("emit %d\n", int(st));
++    assert(st == NM_EMIT_OK && b.segments.size() == 1u);
++
++    std::map<size_t, std::pair<uint32_t, uint32_t>> calls;
++    for (const auto &p : b.ib2_patches) calls[p.ib1_word_offset] = {p.ib2_word_offset, p.ib2_word_count};
++    enum { Outside, Binning, Tile } where = Outside;
++    uint32_t binnings = 0, tiles = 0, selected = 0, draws_ended = 0, tests = 0, override_calls = 0, prim_pitch = 0, draw_pitch = 0, prim_len = 0, draw_len = 0;
++    uint64_t prim = 0, draw_base = 0, size_base = 0, flag = 0;
++    bool binning_ended = true, fs_off = false;
++    std::map<uint32_t, uint32_t> pipe_tiles;
++    std::set<std::pair<uint32_t, uint32_t>> bins;
++    auto body = [&](uint32_t offset, uint32_t count, bool binning) {
++        uint32_t draws = 0;
++        decode(b.ib2_words, offset, count, [&](bool reg, uint32_t id, const uint32_t *v, uint32_t n, size_t) {
++            if (reg) {
++                for (uint32_t k = 0; k < n; ++k) assert(!binning || (id + k != REG_A6XX_SP_PS_BASE && id + k != REG_A6XX_SP_PS_CNTL_0));
++                return;
++            }
++            if (id == CP_CONTEXT_REG_BUNCH) {
++                for (uint32_t k = 0; k + 1 < n; k += 2) {
++                    if (!binning) continue;
++                    assert(v[k] != REG_A6XX_SP_PS_BASE && v[k] != REG_A6XX_SP_PS_CNTL_0);
++                    if (v[k] == REG_A6XX_SP_PS_CONFIG) assert(v[k + 1] == 0u);
++                }
++            }
++            assert(!binning || (id != CP_LOAD_STATE6_FRAG && id != CP_SET_DRAW_STATE));
++            if (id == CP_DRAW_INDX_OFFSET) {
++                ++draws;
++                assert((v[0] & CP_DRAW_INDX_OFFSET_0_VIS_CULL__MASK) == CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY));
++            }
++        });
++        assert(draws == kDraws); // the stream counts draws, so both passes must have the same ones
++    };
++    decode(b.words, 0, b.words.size(), [&](bool reg, uint32_t id, const uint32_t *v, uint32_t n, size_t at) {
++        if (reg) {
++            if (id == REG_A6XX_VSC_PIPE_DATA_PRIM_STRIDE) prim_pitch = v[0];
++            if (id == REG_A6XX_VSC_PIPE_DATA_PRIM_LENGTH) prim_len = v[0];
++            if (id == REG_A6XX_VSC_PIPE_DATA_DRAW_STRIDE) draw_pitch = v[0];
++            if (id == REG_A6XX_VSC_PIPE_DATA_DRAW_LENGTH) draw_len = v[0];
++            if (id == REG_A6XX_SP_PS_CONFIG) fs_off = v[0] == 0u;
++            if (id == REG_A6XX_VSC_PIPE_CONFIG_REG(0)) {
++                assert(n == 32u);
++                for (uint32_t p = 0; p < n; ++p) {
++                    const uint32_t x = v[p] & 0x3FFu, y = (v[p] >> 10u) & 0x3FFu, w = (v[p] >> 20u) & 0x3Fu, h = (v[p] >> 26u) & 0x3Fu;
++                    assert(w * h <= 32u);
++                    pipe_tiles[p] = w * h;
++                    for (uint32_t ty = y; ty < y + h; ++ty) for (uint32_t tx = x; tx < x + w; ++tx) assert(bins.insert({tx, ty}).second);
++                }
++                assert(bins.size() == plan.total_tiles);
++                bins.clear();
++            }
++            return;
++        }
++        if (id == CP_SET_MARKER) {
++            const uint32_t mode = v[0] & 0xFu;
++            if (mode == RM6_BIN_VISIBILITY) { assert(where == Outside && binning_ended); where = Binning; binning_ended = false; ++binnings; }
++            else if (mode == RM7_BIN_VISIBILITY_END) { assert(where == Binning); where = Outside; binning_ended = true; }
++            else if (mode == RM6_BIN_RENDER_START) { assert(where == Outside && binning_ended); where = Tile; ++tiles; }
++            else if (mode == RM6_BIN_END_OF_DRAWS) { assert(where == Tile && ++draws_ended == selected); }
++            else if (mode == RM6_BIN_RENDER_END) { assert(where == Tile); where = Outside; }
++        } else if (id == CP_SET_PSEUDO_REG) {
++            for (uint32_t k = 0; k < n; k += 3) {
++                const uint64_t a = v[k + 1] | uint64_t(v[k + 2]) << 32;
++                if (v[k] == VSC_PIPE_DATA_DRAW_BASE) draw_base = a;
++                if (v[k] == VSC_SIZE_BASE) size_base = a;
++                if (v[k] == VSC_PIPE_DATA_PRIM_BASE) prim = a;
++            }
++        } else if (id == CP_MEM_WRITE && where == Outside && n == 4u && (v[2] >> 28) == 7u) {
++            flag = v[0] | uint64_t(v[1]) << 32;
++            assert(v[2] == pm4_pkt7_hdr(CP_SET_VISIBILITY_OVERRIDE, 1u) && v[3] == 0u);
++        } else if (id == CP_COND_WRITE5) {
++            ++tests;
++            assert((v[5] | uint64_t(v[6]) << 32) == flag + 4u && v[7] == 1u);
++            assert(v[3] == (v[1] >= REG_A6XX_VSC_PIPE_DATA_DRAW_SIZE(0) ? draw_len : prim_len));
++        } else if (id == CP_SET_BIN_DATA5_OFFSET) {
++            assert(where == Tile && n == 4u);
++            const uint32_t pipe = v[2] / 4u, slot = (v[0] >> 22u) & 31u;
++            assert(pipe < 32u && v[1] == pipe * draw_pitch && v[3] == pipe * prim_pitch);
++            assert(((v[0] >> 16u) & 63u) == (pipe_tiles[pipe] & 63u) && slot < pipe_tiles[pipe] && (v[0] & 0xFFFFu) == 1u);
++            assert(bins.insert({pipe, slot}).second);
++            ++selected;
++        } else if (id == CP_INDIRECT_BUFFER) {
++            if (auto call = calls.find(at + 1u); call != calls.end()) {
++                assert(where != Outside && (where != Binning || fs_off));
++                body(call->second.first, call->second.second, where == Binning);
++            } else {
++                assert(where == Tile && (v[0] | uint64_t(v[1]) << 32) == flag && v[2] == 2u);
++                ++override_calls;
++            }
++        }
++    });
++    assert(where == Outside && binnings == 1u && tiles == plan.total_tiles && selected == tiles && draws_ended == tiles);
++    assert(override_calls == (overflow_check ? tiles : 0u));
++    const uint64_t top = scratch + scratch_bytes;
++    assert(prim == scratch && prim + 32ULL * prim_pitch <= draw_base && draw_base + 32ULL * draw_pitch <= size_base);
++    assert(size_base + 128u <= flag && flag + 8u <= top && prim_len < prim_pitch && draw_len < draw_pitch);
++    uint32_t used = 0;
++    for (auto &p : pipe_tiles) used += p.second != 0u;
++    assert(tests == 2u * used);
++    std::printf("%ux%u: %u tiles of %ux%u, %u pipes, %zu words, ok\n", W, H, plan.total_tiles, plan.bin_w, plan.bin_h, used, b.words.size());
++}
++
++static void check_bound() {
++    NmA740GmemTilePlan plan{};
++    plan.tile_count_x = 6; plan.tile_count_y = 5; plan.total_tiles = 30; plan.bin_w = 480; plan.bin_h = 384;
++    nm::pm4::GmemBinning b;
++    assert(nm::pm4::plan_gmem_binning(plan, 0x200000000ULL, 8u << 20, b) && b.pipe_w * b.pipe_h == 1u);
++    nm::pm4::GmemStreamBound map, big, instanced;
++    for (int i = 0; i < 660; ++i) map.add(200u, 1u, 1u);
++    assert(map.fits(b)); // like the map
++    big.add(300000u, 1u, 1u);
++    assert(!big.fits(b)); // 4 bits each are more than 128 KiB
++    instanced.add(1u, 20000u, 1u);
++    assert(!instanced.fits(b)); // the draw stream has a packet per instance
++}
++
++int main(int argc, char **argv) {
++    check_bound();
++    const char *mode = argc > 1 ? argv[1] : "2";
++    setenv("NATIVE_METAL_MSAA_BINNING", mode, 1);
++    for (auto [w, h] : {std::pair{1280u, 800u}, {2844u, 1830u}, {4096u, 4096u}, {1000u, 700u}}) check(w, h, mode[0] != '1', 0x200000000ULL, 8u << 20);
++}
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -4520,6 +4520,9 @@ impl CommandPlan {
+                         {
+                             telemetry.depth_pass_count += 1;
+                         }
++                        if pl.sample_count > 1 {
++                            telemetry.multisample_pass_count += 1;
++                        }
+                         while payload.len() % 8 != 0 {
+                             payload.push(0);
+                         }
+@@ -7359,6 +7362,7 @@ pub struct BatchTelemetryStats {
+     pub sysmem_pass_count: u64,
+     pub ubwc_pass_count: u64,
+     pub depth_pass_count: u64,
++    pub multisample_pass_count: u64,
+     pub cache_clean_calls: u64,
+     pub cache_clean_bytes: u64,
+     pub cache_invalidate_calls: u64,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -147,7 +147,7 @@ struct NmPm4EmitConfig {
+     flags: u32,
+     lrz_scratch_va: u64,
+     lrz_scratch_bytes: u32,
+-    reserved_lrz: u32,
++    vsc_scratch_bytes: u32,
+     lrz_tracker: *mut NmPm4LrzTracker,
+ }
+ 
+@@ -8020,7 +8020,7 @@ fn batch_commit_impl(
+         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
+         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the 2 MiB LRZ BO.
+         let oq_scratch = taken_plan.oq_scratch();
+-        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals) = {
++        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, vsc_scratch_bytes, lrz_reset_tracker, lrz_invals) = {
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+             };
+@@ -8070,6 +8070,8 @@ fn batch_commit_impl(
+             #[allow(unused_mut)]
+             let mut lrz_bytes = 0u32;
+             #[allow(unused_mut)]
++            let mut vsc_bytes = 0u32;
++            #[allow(unused_mut)]
+             let mut lrz_reset = false;
+             let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
+                 Vec::new()
+@@ -8086,16 +8088,26 @@ fn batch_commit_impl(
+                     // Only allocate the 2 MiB wired LRZ scratch BO when a batch actually contains
+                     // a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
+                     let has_depth_rp = prepared.telemetry.depth_pass_count > 0;
++                    // Multisampled GMEM passes keep their visibility streams in 8 MiB behind the LRZ slots.
++                    const LRZ_BYTES: u32 = 2 * 1024 * 1024;
++                    const VSC_BYTES: u32 = 8 * 1024 * 1024;
++                    static MSAA_BINNING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                    let has_ms_rp = prepared.telemetry.multisample_pass_count > 0
++                        && *MSAA_BINNING.get_or_init(|| {
++                            !matches!(std::env::var("NATIVE_METAL_MSAA_BINNING").as_deref(), Ok(v) if v.starts_with('0'))
++                        });
+                     let need_alloc = match g.lrz_scratch_bo {
+-                        Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
+-                            if has_depth_rp {
++                        Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0
++                            && (sz > LRZ_BYTES || !has_ms_rp) => {
++                            if has_depth_rp || has_ms_rp {
+                                 g.lrz_last_used = Some(std::time::Instant::now());
+                             }
+                             lrz_va = va;
+-                            lrz_bytes = sz;
++                            lrz_bytes = LRZ_BYTES;
++                            vsc_bytes = sz - LRZ_BYTES;
+                             false
+                         }
+-                        _ => has_depth_rp,
++                        _ => has_depth_rp || has_ms_rp,
+                     };
+                     if need_alloc {
+                         if let Some((_, old_tok, _, _)) = g.lrz_scratch_bo.take() {
+@@ -8107,16 +8119,16 @@ fn batch_commit_impl(
+                             }
+                             g.lrz_last_used = None;
+                         }
+-                        const LRZ_SCRATCH_BYTES: u64 = 2 * 1024 * 1024;
++                        let scratch_bytes = u64::from(LRZ_BYTES + if has_ms_rp { VSC_BYTES } else { 0 });
+                         let req = ResourceAllocRequest {
+                             kind: ResourceKind::Buffer as u16,
+-                            size_bytes: LRZ_SCRATCH_BYTES,
++                            size_bytes: scratch_bytes,
+                             align_bytes: 4096,
+                             layout: ImageLayout::Linear as u16,
+                             pixel_format: 0,
+-                            width: LRZ_SCRATCH_BYTES as u32,
++                            width: scratch_bytes as u32,
+                             height: 1,
+-                            stride_bytes: LRZ_SCRATCH_BYTES as u32,
++                            stride_bytes: scratch_bytes as u32,
+                             visibility: NmVisibilityContract {
+                                 coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                                 cpu_access_mask: 3,
+@@ -8127,7 +8139,7 @@ fn batch_commit_impl(
+                         };
+                         if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                             if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
+-                                let zero_n = len.min(LRZ_SCRATCH_BYTES as usize);
++                                let zero_n = len.min(scratch_bytes as usize);
+                                 if !ptr.is_null() && zero_n > 0 {
+                                     unsafe {
+                                         core::ptr::write_bytes(ptr, 0, zero_n);
+@@ -8136,9 +8148,10 @@ fn batch_commit_impl(
+                             }
+                             let _ = g.backend.make_gpu_visible(desc.token);
+                             lrz_va = desc.gpu_addr.va;
+-                            lrz_bytes = LRZ_SCRATCH_BYTES as u32;
++                            lrz_bytes = LRZ_BYTES;
++                            vsc_bytes = scratch_bytes as u32 - LRZ_BYTES;
+                             lrz_reset = true;
+-                            g.lrz_scratch_bo = Some((as_gen, desc.token, lrz_va, lrz_bytes));
++                            g.lrz_scratch_bo = Some((as_gen, desc.token, lrz_va, scratch_bytes as u32));
+                             g.lrz_last_used = Some(std::time::Instant::now());
+                         }
+                     } else if g.lrz_scratch_bo.is_some() && lrz_va == 0 {
+@@ -8160,7 +8173,7 @@ fn batch_commit_impl(
+                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
+             }
+             let wire_buf = g.checkout_wire_buf();
+-            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals)
++            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, vsc_bytes, lrz_reset, lrz_invals)
+         };
+         struct LrzCommitPin<'a> {
+             inner: &'a std::sync::Mutex<DeviceInner>,
+@@ -8186,6 +8199,7 @@ fn batch_commit_impl(
+         let _ = (
+             lrz_scratch_va,
+             lrz_scratch_bytes,
++            vsc_scratch_bytes,
+             lrz_reset_tracker,
+             lrz_invals,
+             build_nm_pm4_oq_config(oq_scratch),
+@@ -8259,7 +8273,7 @@ fn batch_commit_impl(
+                     | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES,
+                 lrz_scratch_va,
+                 lrz_scratch_bytes,
+-                reserved_lrz: 0,
++                vsc_scratch_bytes,
+                 lrz_tracker: lrz_tracker_ptr,
+             };
+             let mut seg_res = NmPm4SegmentedResult {

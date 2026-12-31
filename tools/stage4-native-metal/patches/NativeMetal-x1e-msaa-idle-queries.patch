@@ -1,0 +1,42 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -3150,7 +3150,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         };
+                         // Why a pass cannot be joined with its neighbours: work that must keep its place, or a shader write.
+                         auto pass_body_stays_apart = [&](uint32_t b_ci, uint32_t e_ci, bool allow_fences) -> const char * {
+-                            if (commands[b_ci].inline_args[3] != 0ULL) return "visibility buffer";
++                            // A visibility buffer that no draw counts into is never written; counting draws are found below.
++                            if (commands[b_ci].inline_args[3] != 0ULL && rp.sample_count <= 1u) return "visibility buffer";
+                             const char *fence = nullptr;
+                             for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
+                                 const uint16_t op = commands[j].opcode;
+@@ -3711,7 +3712,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                    (c.inline_args[0] & ~work) == 0ULL;
+                         };
+                         char fuse_stop[64] = ""; // why the next pass is not part of this one
+-                        if (!fetch_in_gmem && oq_vis_va == 0ULL && cur_pass_oq.slots.empty() &&
++                        if (!fetch_in_gmem && (oq_vis_va == 0ULL || rp.sample_count > 1u) && cur_pass_oq.slots.empty() &&
+                             gmem_budget.combined_words + 64ULL <= eff_dw_limit &&
+                             unique_bos.size() <= limits.max_bo_refs_per_ib &&
+                             total_pass_relocs <= limits.max_relocs_per_ib &&
+@@ -3732,7 +3733,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     if (next_ci >= hdr.command_count || commands[next_ci].opcode != NM_CMD_BEGIN_PASS) break;
+                                     const auto &next_cmd = commands[next_ci];
+                                     if (next_cmd.payload_bytes < sizeof(NmRenderPassBeginPayload) ||
+-                                        next_cmd.inline_args[3] != 0ULL) {
++                                        (next_cmd.inline_args[3] != 0ULL && rp.sample_count <= 1u)) {
+                                         break;
+                                     }
+                                     const uint32_t next_pid = static_cast<uint32_t>(next_cmd.inline_args[0]);
+diff --git a/cpp/pm4-a740/tests/gmem_binning_test.cpp b/cpp/pm4-a740/tests/gmem_binning_test.cpp
+--- a/cpp/pm4-a740/tests/gmem_binning_test.cpp
++++ b/cpp/pm4-a740/tests/gmem_binning_test.cpp
+@@ -60,6 +60,7 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+     bp.opcode = NM_CMD_BEGIN_PASS; bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS; bp.pass_id = 1u;
+     bp.resource_start = 2u; bp.resource_count = 1u; bp.payload_bytes = sizeof(rp) + sizeof(res);
+     bp.inline_args[0] = 1u; bp.inline_args[1] = 1u;
++    if (between) { bp.inline_args[3] = 0x130000000ULL; bp.inline_args[4] = 4096u; } // bound, but nothing counts
+     if (between) {
+         c.va = ress[3].gpu_addr.va; c.size_bytes = uint64_t(stride) * rows;
+         c.store_action = NM_STORE_ACTION_STORE; c.flags = 0u;
