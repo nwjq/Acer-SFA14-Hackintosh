@@ -18,7 +18,8 @@ all_probes=(geometry stage_input strides tessellation mesh tile counters icb cop
             raytracing_core raytracing_trace raytracing_functions raytracing_shapes raytracing_mps raytracing_scene
             raytracing_objects compile_parallel compile_determinism reflection_identity barrier_limit
             depth_views depth_copies declared_writes surface_cache view_swizzle
-            tile_passes tile_deferred tile_samples tile_slices)
+            tile_passes tile_deferred tile_samples tile_slices random_passes random_targets
+            scheduled_surfaces)
 core_probes=(geometry copybuf group_sizes argument_buffers srgb video420 avatars)
 usage() {
     if [ "$#" -gt 0 ]; then echo "$1" >&2; fi
@@ -337,7 +338,7 @@ for probe in mps_reduce compiler_cases library_loading argument_table large_surf
              framebuffer_fetch_order transient_sizes rate_map format_views transient_attachments backdrop_vibrancy \
              surface_memory raytracing_core raytracing_trace raytracing_functions raytracing_shapes raytracing_mps \
              reflection_identity barrier_limit depth_views depth_copies declared_writes view_swizzle \
-             tile_passes tile_deferred tile_samples tile_slices; do
+             tile_passes tile_deferred tile_samples tile_slices scheduled_surfaces; do
     run_status "$probe"
 done
 if [ "$1" = check ]; then
@@ -357,6 +358,9 @@ else
 fi
 if [ "$1" = check ]; then run metal3 57; else run metal3 49; fi
 run webkit_icb 5
+# Random passes against an exact CPU model. A failing seed is printed and can be run alone.
+run_status random_passes 1000 300 debcskpmau
+run_status random_targets 1 150
 run linear_subrect 54
 run list_restart 20
 run srgb_resolve 24

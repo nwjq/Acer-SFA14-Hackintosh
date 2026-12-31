@@ -1,0 +1,95 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -1455,6 +1455,7 @@ @interface NMV2IoSurfaceRoot : NSObject {
+     BOOL _chargedToIdleBudget;
+     BOOL _destroyInFlight;
+     BOOL _isNoCopyReservation;
++    std::atomic<bool> _x1eWrittenHere; // a command buffer of this process has written it: see x1e_wait_for_other_writers
+     std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
+ }
+ @end
+@@ -23729,6 +23730,74 @@ - (void)_deliverPresentsAndFinishCompletion:(NSArray<NMV2PendingPresent *> *)pre
+         [self _startCompletedDeliveryOnQueue:cbQ];
+     }
+ }
++// The window server has a GPU ring of its own (x1e-gpu-preempt=3) that runs before those of the applications. A layer whose
++// contents are an IOSurface arrives as soon as its drawing is submitted, so without this the compositor reads what was in the
++// surface before, and shows it until something redraws that place. CAMetalLayer asks for an event that the
++// kernel driver signals when the surface is drawn, other layers do not.
++// NATIVE_METAL_SURFACE_WAIT=1 / =0 turns it on / off for a process.
++static bool x1e_waits_for_other_writers(void) {
++    static const bool on = [] {
++        const char *e = getenv("NATIVE_METAL_SURFACE_WAIT");
++        return e && *e ? *e != '0' : nm_v2_is_window_server_proc() == YES;
++    }();
++    return on;
++}
++static void x1e_wait_for_other_writers(NMV2DeviceState *st, const std::vector<NMV2DirectAccessRecord> &tail,
++                                       NSArray<NMV2CmdSegment *> *segs) {
++    std::vector<uint32_t> reads, writes;
++    auto sort = [&](const std::vector<NMV2DirectAccessRecord> &accesses) {
++        for (const NMV2DirectAccessRecord &d : accesses) {
++            if (!d.range.iosurfaceId) continue;
++            std::vector<uint32_t> &ids = d.isWrite ? writes : reads;
++            if (std::find(ids.begin(), ids.end(), d.range.iosurfaceId) == ids.end()) ids.push_back(d.range.iosurfaceId);
++        }
++    };
++    sort(tail);
++    for (NMV2CmdSegment *seg in segs) if (seg) sort(seg->_directAccesses);
++    if (reads.empty() && writes.empty()) return;
++    std::vector<IOSurfaceRef> others;
++    [st->_ioSurfaceRootCond lock];
++    for (NMV2IoSurfaceRoot *r in st->_liveIoSurfaceRoots) {
++        if (!r || !r->_iosurface || !r->_iosurfaceId) continue;
++        // What this process draws itself is on the same ring, in order. Waiting for that would stop the pipeline.
++        if (std::find(writes.begin(), writes.end(), r->_iosurfaceId) != writes.end())
++            r->_x1eWrittenHere.store(true, std::memory_order_relaxed);
++        else if (!r->_x1eWrittenHere.load(std::memory_order_relaxed) &&
++                 std::find(reads.begin(), reads.end(), r->_iosurfaceId) != reads.end())
++            others.push_back((IOSurfaceRef)CFRetain(r->_iosurface));
++    }
++    [st->_ioSurfaceRootCond unlock];
++    if (others.empty()) return;
++    using SignalFn = kern_return_t (*)(IOSurfaceRef, id, uint64_t, uint64_t);
++    static const SignalFn signal = (SignalFn)dlsym(RTLD_DEFAULT, "IOSurfaceSignalEvent");
++    struct Waiter {     // one for each thread, so that nobody else signals its event
++        id<NMV2IOSurfaceSharedEventProtocol> event = [[NSClassFromString(@"IOSurfaceSharedEvent") alloc] init];
++        uint64_t value = 0;
++    };
++    static thread_local Waiter waiter;
++    id<NMV2IOSurfaceSharedEventProtocol> event = waiter.event;
++    std::vector<IOSurfaceRef> busy;
++    for (IOSurfaceRef surface : others) {
++        if (signal && event && signal(surface, event, ++waiter.value, 0) == KERN_SUCCESS && [event signaledValue] < waiter.value)
++            busy.push_back(surface);
++        else
++            CFRelease(surface);
++    }
++    if (busy.empty()) return;
++    // The signals of all applications come in one line, so a slow one of somebody else can be in front. A lock waits for this
++    // surface alone but has no time limit, hence the other thread. The display waits 50 ms for a frame that it was promised
++    // (_x1eFrameHold): after 40 ms the frame goes on as it is.
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++        for (IOSurfaceRef surface : busy) {
++            if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess)
++                IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
++            CFRelease(surface);
++        }
++        dispatch_semaphore_signal(done);
++    });
++    (void)dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC));
++}
+ - (void)_x1eCloseFrameHold {
+     const uint64_t ticket = _x1eFrameHold.exchange(0ULL, std::memory_order_acq_rel);
+     if (!ticket) return;
+@@ -23829,6 +23898,8 @@ - (void)_x1eExecuteCommit {
+         }
+     }
+ 
++    if (!hasExistingError && st && x1e_waits_for_other_writers()) x1e_wait_for_other_writers(st, tailDirectAccesses, segs);
++
+     if (gX1EPendingRetireCount.load(std::memory_order_acquire) != 0u) {
+         std::vector<NMV2PhysRange> x1eMine;
+         BOOL x1eWaitAll = (tailDeferredUboCopies.count > 0);

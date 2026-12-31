@@ -1,0 +1,142 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10250,6 +10250,9 @@ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
+     BOOL _submitWorkerDispatched;                        // YES while a _drainSubmitWorker block is queued/running on _submitQueue
+     uint64_t _surfaceWriterSeq;
+     uint64_t _surfaceWriterFence;
++    uint64_t _x1eSurfaceFence; // of the last command buffer that wrote an IOSurface: see _x1eOpenSurfaces
++    dispatch_queue_t _x1eHandoverQueue; // delivers scheduled handlers behind that work
++    std::atomic<uint32_t> _x1eHandovers; // those on their way
+     uint64_t _issuedSubmitSeq;                           // Monotonic seq assigned on entering _readyToSubmit
+     uint64_t _finishedSubmitSeq;                         // Highest seq whose _executeCommitOnSubmitQueue returned
+     uint32_t _pendingSubmitCount;                        // Ready + running CB count (protected by _queueCond)
+@@ -10590,6 +10593,7 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     BOOL _queuedForSubmit;
+     BOOL _waitFlagAtCommit;
+     BOOL _hasSegmentsAtCommit;
++    uint64_t _x1eSurfaceFence; // the queue's, as it was when this was submitted
+     std::atomic<uint64_t> _x1eFrameHold; // display frame hold to close once submitted (0: none)
+     BOOL _hasShadowAtCommit; // #510: frozen at commit; forces _submitQueue (never inline on caller thread)
+     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+@@ -22823,7 +22827,10 @@ - (void)_registerCommittedShadowWritesIfNeeded {
+             collectEntries(seg->_shadowSyncs);
+             if (seg->_kind == kNMV2SegGpuBatch) {
+                 for (const NMV2DirectAccessRecord &d : seg->_directAccesses) {
+-                    if (d.isWrite && d.range.byteExtent > 0ULL) writeRanges.push_back(d.range);
++                    if (d.isWrite && d.range.byteExtent > 0ULL) {
++                        writeRanges.push_back(d.range);
++                        if (d.range.iosurfaceId || d.range.fallbackSurfPtr) _writesDirectSurface = YES;
++                    }
+                 }
+             } else if (seg->_kind == kNMV2SegCpuBlit && seg->_cpuWritePhysRange.byteExtent > 0ULL) {
+                 writeRanges.push_back(seg->_cpuWritePhysRange);
+@@ -23791,7 +23798,8 @@ static void x1e_wait_for_other_writers(NMV2DeviceState *st, const std::vector<NM
+     if (busy.empty()) return;
+     // The signals of all applications come in one line, so a slow one of somebody else can be in front. A lock waits for this
+     // surface alone but has no time limit, hence the other thread. The display waits 50 ms for a frame that it was promised
+-    // (_x1eFrameHold): after 40 ms the frame goes on as it is.
++    // (_x1eFrameHold): after 40 ms the frame goes on as it is. All windows wait with it, so a program that does this all the
++    // time gets 4 ms of every frame. Its next frame is soon there; a single one that is late would stay wrong on the screen.
+     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+         for (IOSurfaceRef surface : busy) {
+@@ -23801,7 +23809,15 @@ static void x1e_wait_for_other_writers(NMV2DeviceState *st, const std::vector<NM
+         }
+         dispatch_semaphore_signal(done);
+     });
+-    (void)dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC));
++    static std::atomic<int64_t> credit{80 * NSEC_PER_MSEC};     // comes back at 50 ms a second
++    static std::atomic<uint64_t> counted{0};
++    const uint64_t begin = nm_v2_uptime_ns(), before = counted.load(), since = begin - std::min(before, begin);
++    const int64_t have = std::min<int64_t>(credit.load() + (int64_t)(since / 20), 80 * NSEC_PER_MSEC);
++    const int64_t least = since > 4 * NSEC_PER_MSEC ? 4 * NSEC_PER_MSEC : 0;    // once, not for each command buffer of the frame
++    (void)dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, std::clamp<int64_t>(have, least, 40 * NSEC_PER_MSEC)));
++    const uint64_t end = nm_v2_uptime_ns();
++    credit.store(std::max<int64_t>(have - (int64_t)(end - begin), 0));
++    counted.store(end);
+ }
+ - (void)_x1eCloseFrameHold {
+     const uint64_t ticket = _x1eFrameHold.exchange(0ULL, std::memory_order_acq_rel);
+@@ -24318,6 +24334,10 @@ - (void)_x1eExecuteCommit {
+         NMV2_LOCK(st) {
+             subNo = ++st->_diagSubmitCount;
+         }
++        if (_queue) {
++            if (commitRc == NM_V2_OK && submittedFence && _writesDirectSurface) _queue->_x1eSurfaceFence = submittedFence;
++            _x1eSurfaceFence = _queue->_x1eSurfaceFence;
++        }
+         if (commitRc != NM_V2_OK) {
+             char errBuf[512];
+             const char *detail = nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf));
+@@ -24405,7 +24425,10 @@ - (void)_x1eExecuteCommit {
+     }
+     if (needSchedDrainer) {
+         [self _markSubmitDoneWithQueue:cbQ];
+-        [self _runScheduledDrainerOnQueue:cbQ afterFence:callbackFence];
++        if (callbackFence || !_queue || (!_queue->_x1eHandovers.load(std::memory_order_acquire) && ![self _x1eOpenSurfaces]))
++            [self _runScheduledDrainerOnQueue:cbQ afterFence:callbackFence];
++        else
++            [self _x1eRunScheduledDrainerWithSurfacesOnQueue:cbQ];
+     } else {
+         // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
+         [self _markScheduledHandlersDoneWithQueue:cbQ];
+@@ -25022,6 +25045,40 @@ - (BOOL)_isOccupyingCallbackQueueLocked {
+     }
+     return NO;
+ }
++// Programs wait until a command buffer is scheduled, with waitUntilScheduled or a handler, before they give an IOSurface to
++// CoreAnimation or to another process. On an Apple GPU the compositor's work then runs behind the drawing. Here it would overtake
++// it (x1e_wait_for_other_writers), and waiting in the window server holds up every window. So for the program scheduled means that
++// its surfaces are drawn, and the layer keeps the last picture until then. Returns the fence to wait for, or 0.
++// NATIVE_METAL_SURFACE_HANDOVER=0 turns it off.
++- (uint64_t)_x1eOpenSurfaces {
++    static const bool on = [] {
++        const char *e = getenv("NATIVE_METAL_SURFACE_HANDOVER");
++        return !(e && *e == '0') && !nm_v2_is_window_server_proc();
++    }();
++    const uint64_t fence = on ? _x1eSurfaceFence : 0ULL;
++    NMV2DeviceState *st = fence ? (_deviceState ?: nm_v2_state(_device)) : nil;
++    return st && st->_dev && nm_v2_wait_fence(st->_dev, fence, 0) != NM_V2_OK ? fence : 0ULL;
++}
++- (void)_x1eFinishSurfaces {
++    const uint64_t fence = [self _x1eOpenSurfaces];
++    if (!fence) return;
++    // In short waits: the kernel driver takes a wait of 500 ms that runs out for a hang and resets the GPU, but the work of other
++    // programs in front of this can take that long.
++    NmV2Device *dev = (_deviceState ?: nm_v2_state(_device))->_dev;
++    for (uint32_t i = 0; i < 20u && nm_v2_wait_fence(dev, fence, 50ULL * NSEC_PER_MSEC) == NM_V2_ERR_TIMEOUT; ++i) {
++    }
++}
++// Not in the callback queue: the completed handlers of the command buffers before wait there as well. (A method of its own, because
++// photos/frontend.patch turns the place that calls it into a lambda, and a block in there would hold self by reference.)
++- (void)_x1eRunScheduledDrainerWithSurfacesOnQueue:(dispatch_queue_t)cbQ {
++    NMV2CommandQueue *queue = _queue;
++    queue->_x1eHandovers.fetch_add(1u, std::memory_order_relaxed);
++    dispatch_async(queue->_x1eHandoverQueue, ^{
++        [self _x1eFinishSurfaces];
++        [self _runScheduledDrainerOnQueue:cbQ afterFence:0];
++        queue->_x1eHandovers.fetch_sub(1u, std::memory_order_release);
++    });
++}
+ - (void)_ensureSubmittedIfOnSubmitQueue {
+     NMV2CommandQueue *q = _queue;
+     if (!q ||
+@@ -25065,6 +25122,9 @@ - (void)waitUntilScheduled {
+     for (;;) {
+         const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+         if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
++            [_waitCond unlock];
++            [self _x1eFinishSurfaces];
++            [_waitCond lock];
+             break;
+         }
+         _waitCondWaiters += 1u;
+@@ -40221,6 +40281,7 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
+         DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+     q->_submitQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.submit", qAttr);
+     q->_callbackQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.callback", qAttr);
++    q->_x1eHandoverQueue = dispatch_queue_create("org.x1e.NativeAdrenoMetalV2.handover", qAttr);
+     if (!q->_submitQueue || !q->_callbackQueue) {
+         return nil;
+     }
