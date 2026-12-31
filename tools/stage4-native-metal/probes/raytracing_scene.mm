@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: MIT
 // A small scene the way an application would trace it: instanced meshes with per-primitive colors,
 // spheres from an intersection function, curves, two reflections and a shadow ray for each hit.
-//   raytracing_scene write FILE     render and store the image as raw RGBA8
-//   raytracing_scene compare FILE   render and compare with an image from another GPU
-//   raytracing_scene                render, and report rays per second
+//   raytracing_scene write FILE [NAME...]     render and store the image as raw RGBA8
+//   raytracing_scene compare FILE [NAME...]   render and compare with an image from another GPU
+//   raytracing_scene                render, and report the best of a few frames
+//   raytracing_scene time [NAME...] the median of many frames at full clock, with macros that leave out parts:
+//                                   NO_HAIR, NO_SHADOW, NO_HAIR_SHADOW, ONE_BOUNCE, NO_TABLE, NO_SHADE, PAD_INSIDE=1 to 8, PAD_BEFORE,
+//                                   or add shadow rays to more lamps: LAMPS=1 to 3
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/sysctl.h>
 #include <vector>
 
 static NSString *const source = @R"MSL(
@@ -18,6 +23,21 @@ static NSString *const source = @R"MSL(
 #include <metal_raytracing>
 using namespace metal;
 using namespace metal::raytracing;
+#ifdef ONE_BOUNCE
+#define BOUNCES 1
+#else
+#define BOUNCES 3
+#endif
+#ifdef NO_TABLE
+#define TABLE
+#else
+#define TABLE , table, normal
+#endif
+// Code that never runs, to see what the size of a shader costs. PAD: how many times 64 operations.
+#define PAD4(x) x x x x
+#define COLD(n) if (image.get_width() == 7) { uint a = at.x, b = at.y; switch (n) { \
+    case 8: MORE case 7: MORE case 6: MORE case 5: MORE case 4: MORE case 3: MORE case 2: MORE case 1: MORE } color += a + b; }
+#define MORE PAD4(PAD4(a = (a ^ b) + 3; b = (b ^ a) + 5;))
 #define TAGS triangle_data, instancing, world_space_data
 struct Ball { packed_float3 c; float r; };
 struct Hit { bool accept [[accept_intersection]]; float t [[distance]]; };
@@ -43,15 +63,30 @@ kernel void render(texture2d<float, access::write> image [[texture(0)]], instanc
     ray r(float3(0, 2.2, -7), normalize(float3(p.x, -p.y - .25f, 1.7f)), 0, 100);
     const float3 light = normalize(float3(.6, 1, -.5));
     float3 color = 0, weight = 1;
-    for (int bounce = 0; bounce < 3; ++bounce) {
+#ifdef PAD_BEFORE
+    COLD(PAD_BEFORE)
+#endif
+    for (int bounce = 0; bounce < BOUNCES; ++bounce) {
+#ifdef PAD_INSIDE
+        COLD(PAD_INSIDE)
+#endif
         intersector<TAGS> it;
         float3 normal = 0;
-        auto h = it.intersect(r, scene, 0xff, table, normal);
+        auto h = it.intersect(r, scene, 0xff TABLE);
         intersector<curve_data> strands;
         strands.assume_geometry_type(geometry_type::curve);
         ray near = r;
         if (h.type != intersection_type::none) near.max_distance = h.distance;
+#ifdef NO_HAIR
+        intersector<curve_data>::result_type s;
+        s.type = intersection_type::none;
+#else
         auto s = strands.intersect(near, hair);
+#endif
+#ifdef NO_SHADE
+        color += h.distance + s.distance;
+        break;
+#endif
         float3 base;
         float mirror = 0, t = h.distance;
         if (s.type == intersection_type::curve) {
@@ -82,13 +117,40 @@ kernel void render(texture2d<float, access::write> image [[texture(0)]], instanc
         intersector<TAGS> shadow;
         shadow.accept_any_intersection(true);
         float3 unused = 0;
+#ifdef NO_SHADOW
+        bool dark = false;
+#elif defined(SKIP_SHADOW)
+        bool dark = image.get_width() == 7 && shadow.intersect(ray(x, light, 0, 100), scene, 0x1, table, unused).type != intersection_type::none;
+#elif defined(NO_TABLE)
+        bool dark = shadow.intersect(ray(x, light, 0, 100), scene, 0x1).type != intersection_type::none;
+#else
         bool dark = shadow.intersect(ray(x, light, 0, 100), scene, 0x1, table, unused).type != intersection_type::none;
+#endif
+#ifndef NO_HAIR_SHADOW
+#ifdef SKIP_HAIR_SHADOW
+        if (image.get_width() == 7) {
+#else
+        {
+#endif
         intersection_params any;
         any.accept_any_intersection(true);
         any.assume_geometry_type(geometry_type::curve);
         intersection_query<curve_data> q(ray(x, light, .02f, 100), hair, any);
         q.next();
         dark = dark || q.get_committed_intersection_type() != intersection_type::none;
+        }
+#endif
+#define LAMP(...) { const float3 to = normalize(float3(__VA_ARGS__)); \
+        if (shadow.intersect(ray(x, to, 0, 100), scene, 0x1 TABLE).type == intersection_type::none) color += weight * base * .1f * saturate(dot(normal, to)); }
+#ifdef LAMPS
+        LAMP(-.6, 1, -.3)
+#if LAMPS > 1
+        LAMP(.1, 1, .6)
+#endif
+#if LAMPS > 2
+        LAMP(-.2, 1, -.8)
+#endif
+#endif
         float lit = .2f + (dark ? 0 : .8f * saturate(dot(normal, light)));
         color += weight * base * lit * (1 - mirror);
         weight *= base * mirror;
@@ -224,8 +286,16 @@ int main(int argc, char **argv) {
         top.instancedAccelerationStructures = parts;
         id<MTLAccelerationStructure> scene = build(cb, top);
 
+        const bool timing = argc > 1 && !strcmp(argv[1], "time");
+        auto *options = [MTLCompileOptions new];
+        NSMutableDictionary *macros = [NSMutableDictionary dictionary];
+        for (int i = timing ? 2 : 3; i < argc; ++i) {
+            const char *value = strchr(argv[i], '=');
+            macros[value ? [[NSString alloc] initWithBytes:argv[i] length:value - argv[i] encoding:NSUTF8StringEncoding] : @(argv[i])] = value ? @(value + 1) : @"1";
+        }
+        options.preprocessorMacros = macros;
         NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+        id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
         if (!library) die(error.description.UTF8String);
         auto *pd = [MTLComputePipelineDescriptor new];
         pd.computeFunction = [library newFunctionWithName:@"render"];
@@ -246,7 +316,9 @@ int main(int argc, char **argv) {
         id<MTLTexture> image = [device newTextureWithDescriptor:td];
         id<MTLBuffer> out = [device newBufferWithLength:side * side * 4 options:0];
         double best = 1e9;
-        for (int round = 0; round < 5; ++round) {
+        std::vector<double> times;
+        std::vector<double> cycles, clocks; // in millions, MHz
+        for (int round = 0; round < (timing ? 160 : 5); ++round) {
             if (!cb) cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             [e setComputePipelineState:p];
@@ -258,10 +330,24 @@ int main(int argc, char **argv) {
             [e dispatchThreads:MTLSizeMake(side, side, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [e endEncoding];
             [cb commit];
+            char state[1024];
+            size_t length = sizeof state;
+            double mhz = 0;
+            if (timing && !sysctlbyname("debug.x1e_gpu_slumber_stats", state, &length, nullptr, 0))
+                if (const char *p = strstr(state, "cur_mhz=")) mhz = atof(p + 8);
             [cb waitUntilCompleted];
             if (cb.error) die(cb.error.description.UTF8String);
+            if (round >= 60) times.push_back(cb.GPUEndTime - cb.GPUStartTime), cycles.push_back(times.back() * mhz), clocks.push_back(mhz);
             best = std::min(best, cb.GPUEndTime - cb.GPUStartTime);
             cb = nil;
+        }
+        if (timing) {
+            std::sort(times.begin(), times.end());
+            std::sort(cycles.begin(), cycles.end());
+            std::sort(clocks.begin(), clocks.end());
+            printf("%s: median %.3f ms, best %.3f ms, median %.2f million cycles at %.0f to %.0f MHz\n", device.name.UTF8String,
+                   times[times.size() / 2] * 1e3, times[0] * 1e3, cycles[cycles.size() / 2], clocks[0], clocks.back());
+            return 0;
         }
         cb = [queue commandBuffer];
         id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];

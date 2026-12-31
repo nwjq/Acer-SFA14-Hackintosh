@@ -1,0 +1,1668 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EAccel.hpp b/cpp/air-to-nir/include/air_to_nir/X1EAccel.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EAccel.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EAccel.hpp
+@@ -114,7 +114,7 @@ struct LeafNode {
+     uint32_t shape;     // byte 44: 0 for a plain box, else a Shape and its bits
+     uint32_t shapeData; // offset from the header
+     uint32_t bvhOffset; // of this structure, to find the header from the nodes
+-    uint32_t reserved;
++    uint32_t functionTableOffset; // that of the geometry
+     uint32_t typeFlags; // byte 60
+ };
+ 
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -21,7 +21,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v94-x1e-tile-samples+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v95-x1e-rt-size+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/x1e_accel.cpp b/cpp/air-to-nir/src/x1e_accel.cpp
+--- a/cpp/air-to-nir/src/x1e_accel.cpp
++++ b/cpp/air-to-nir/src/x1e_accel.cpp
+@@ -8,13 +8,21 @@
+ //     © 2024 Valve Corporation
+ //   src/vulkan/runtime/bvh/leaf.h (instance bounds, inactive primitives)
+ //     Copyright © 2022 Konstantin Seurer
+-// The binned SAH binary builder replaces Mesa's GPU builders.
++// The binned SAH binary builder replaces Mesa's GPU builders. Which of its nodes become nodes of
++// the eight-wide tree is chosen as in Ylitie et al., Efficient Incoherent Ray Traversal on GPUs
++// Through Compressed Wide BVHs (2017), section 3.1.
++//
++// Work is split into parts of fixed size, so the result does not depend on the number of threads.
+ #include "air_to_nir/X1EAccel.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
++#include <dispatch/dispatch.h>
+ #include <limits>
++#include <memory>
+ #include <new>
+ #include <vector>
+ 
+@@ -48,6 +56,26 @@ struct Box {
+     }
+ };
+ 
++// f(first, end, part) for parts of a range, on several threads if there are several parts. It must
++// not throw.
++template <class F> void parallel(size_t count, size_t part, const F &f) {
++    const size_t parts = (count + part - 1) / part;
++    if (parts < 2) {
++        if (count) f(size_t(0), count, size_t(0));
++        return;
++    }
++    dispatch_apply(parts, DISPATCH_APPLY_AUTO, ^(size_t i) { f(i * part, std::min(count, (i + 1) * part), i); });
++}
++
++// Memory that is not cleared: the threads that fill it also take its page faults.
++template <class T> struct Array {
++    std::unique_ptr<T, decltype(&std::free)> data;
++    explicit Array(size_t count) : data(static_cast<T *>(std::malloc(std::max<size_t>(count, 1) * sizeof(T))), std::free) {
++        if (!data) throw std::bad_alloc();
++    }
++    T &operator[](size_t i) const { return data.get()[i]; }
++};
++
+ bool usable(float v) { return std::fabs(v) < coordinateLimit; } // false for NaN
+ 
+ template <class T> T load(const void *p) {
+@@ -403,11 +431,38 @@ Status fetch(const Geometry &g, uint32_t index, Primitive &out, uint8_t *shape)
+ 
+ // ------------------------------------------------------------------ hierarchy
+ 
++using Vec = float __attribute__((ext_vector_type(4))); // the fourth lane has no meaning
++
+ struct Ref {
+-    Box box;
+-    uint32_t id, geometry;
+-    float centre(int a) const { return box.lo[a] + box.hi[a]; } // doubled
++    float lo[3];
++    uint32_t id;
++    float hi[3];
++    uint32_t unused;
+ };
++static_assert(sizeof(Ref) == 32);
++
++struct Bounds {
++    Vec lo = infinity, hi = -infinity;
++    void add(const Ref &r) {
++        lo = __builtin_elementwise_min(lo, load<Vec>(r.lo));
++        hi = __builtin_elementwise_max(hi, load<Vec>(r.hi));
++    }
++    void add(Vec p) {
++        lo = __builtin_elementwise_min(lo, p);
++        hi = __builtin_elementwise_max(hi, p);
++    }
++    void add(const Bounds &b) {
++        lo = __builtin_elementwise_min(lo, b.lo);
++        hi = __builtin_elementwise_max(hi, b.hi);
++    }
++    // Half the surface in units that keep the largest box from overflowing.
++    float area(float unit) const {
++        const Vec d = (hi - lo) * unit;
++        return d.x * d.y + d.y * d.z + d.z * d.x;
++    }
++    Box box() const { return {{lo.x, lo.y, lo.z}, {hi.x, hi.y, hi.z}}; }
++};
++Vec centre(const Ref &r) { return load<Vec>(r.lo) * .5f + load<Vec>(r.hi) * .5f; }
+ 
+ struct Binary {
+     Box box;
+@@ -415,159 +470,425 @@ struct Binary {
+     uint32_t child;        // children are child and child + 1; 0 for a leaf
+ };
+ 
++// The cheapest way to cover what is below a binary node with 1 to 7 nodes or leaves of the wide
++// tree, where visiting a node costs its surface.
++struct Cover {
++    float cost[8];   // [n] with at most n
++    uint8_t left[9]; // [n]: how many of n go to the left child, 0 for the same as with n - 1
++};
++
+ constexpr int binCount = 16;
+ constexpr uint32_t maxSahDepth = 48;
++constexpr uint32_t sweepLimit = 8;       // ranges up to this size try every split
++constexpr size_t part = 2048;            // of a loop over primitives or nodes
++constexpr size_t instancePart = 512;     // of a loop over instances
+ 
+-// Top-down binned SAH down to one primitive per leaf (hardware leaf size).
+-std::vector<Binary> buildBinary(std::vector<Ref> &refs) {
+-    std::vector<Binary> nodes;
+-    nodes.reserve(refs.size() * 2);
+-    Box all;
+-    for (const Ref &r : refs) all.add(r.box);
+-    nodes.push_back({all, 0, uint32_t(refs.size()), 0});
+-    std::vector<uint32_t> depth{0};
+-    depth.reserve(refs.size() * 2);
+-
+-    for (size_t n = 0; n < nodes.size(); ++n) {
+-        const uint32_t first = nodes[n].first, count = nodes[n].count;
+-        if (count < 2) continue;
+-        Ref *range = refs.data() + first;
+-        uint32_t middle = 0;
+-        Box left, right;
++struct Bins {
++    Bounds bounds[3][binCount];
++    uint32_t counts[3][binCount] = {};
++};
+ 
+-        if (count > 2 && depth[n] < maxSahDepth) {
+-            float lo[3] = {infinity, infinity, infinity};
+-            float hi[3] = {-infinity, -infinity, -infinity};
+-            for (uint32_t i = 0; i < count; ++i)
+-                for (int a = 0; a < 3; ++a) {
+-                    lo[a] = std::min(lo[a], range[i].centre(a));
+-                    hi[a] = std::max(hi[a], range[i].centre(a));
+-                }
+-            double scale[3];
+-            for (int a = 0; a < 3; ++a) {
+-                double extent = double(hi[a]) - lo[a];
+-                scale[a] = extent > 0 ? binCount / extent : 0;
++class Builder {
++public:
++    // Every split has its own position in the order of the refs. That makes it a place for the
++    // two children which no other thread uses.
++    Builder(Array<Ref> &refs, uint32_t count)
++        : refs(refs), count(count), nodes(std::max(2 * size_t(count), size_t(1))), covers(count), serialLimit(std::min(std::max(count / 32, 1024u), 65536u)),
++          other(count > serialLimit ? count : 0) {}
++
++    void build() {
++        Bounds all;
++        Bounds extent; // of the centres
++        std::vector<Bounds> bounds(count / part + 1), centres(count / part + 1);
++        parallel(count, part, [&](size_t i, size_t end, size_t p) {
++            Bounds b, c;
++            for (; i < end; ++i) b.add(refs[i]), c.add(centre(refs[i]));
++            bounds[p] = b;
++            centres[p] = c;
++        });
++        for (const Bounds &b : bounds) all.add(b);
++        for (const Bounds &c : centres) extent.add(c);
++        const Vec d = all.hi - all.lo;
++        const float size = std::max(d.x, std::max(d.y, d.z));
++        unit = size > 0 && std::isfinite(1 / size) ? 1 / size : 1;
++        nodes[0] = {all.box(), 0, count, 0};
++
++        // Threads share the work on the large nodes, then each one takes whole branches. Waking
++        // threads costs more than their work on one node, so they do a whole level at a time.
++        // Dividing a large node moves its refs to the other array.
++        std::vector<Task> large, small, level;
++        (count > serialLimit ? level : small).push_back({0, 0, extent, false});
++        while (!level.empty()) {
++            const size_t start = large.size();
++            large.insert(large.end(), level.begin(), level.end());
++            level.clear();
++            divide(large.data() + start, large.size() - start);
++            for (size_t i = start; i < large.size(); ++i) {
++                const Task &t = large[i];
++                for (uint32_t c : {0, 1})
++                    (nodes[t.child + c].count > serialLimit ? level : small).push_back({t.child + c, t.depth + 1, t.below[c], t.moved});
+             }
+-            auto binOf = [&](const Ref &r, int a) {
+-                return std::min(binCount - 1, int((double(r.centre(a)) - lo[a]) * scale[a]));
+-            };
+-            Box boxes[3][binCount];
+-            uint32_t counts[3][binCount] = {};
+-            for (uint32_t i = 0; i < count; ++i)
++        }
++        std::sort(small.begin(), small.end(), [&](const Task &x, const Task &y) {
++            return nodes[x.node].count != nodes[y.node].count ? nodes[x.node].count > nodes[y.node].count : x.node < y.node;
++        });
++        parallel(small.size(), 1, [&](size_t i, size_t, size_t) {
++            const Task &t = small[i];
++            const Binary &n = nodes[t.node];
++            if (t.moved) std::memcpy(&refs[n.first], &other[n.first], n.count * sizeof(Ref));
++            branch(t.node, t.depth, t.extent);
++        });
++        for (size_t i = large.size(); i-- > 0;) cover(large[i].node);
++    }
++
++    const Binary &operator[](uint32_t node) const { return nodes[node]; }
++    // The children of a node of the wide tree.
++    uint32_t children(uint32_t node, uint32_t *out) const {
++        uint32_t n = 0;
++        gather(node, 8, out, n);
++        return n;
++    }
++
++private:
++    struct Task {
++        uint32_t node, depth;
++        Bounds extent; // of the centres
++        bool moved;    // the refs are in the other array
++        uint32_t child = 0;
++        Bounds below[2] = {};
++    };
++    // The bins of a node.
++    struct Grid {
++        Vec lo, scale = 0;
++        explicit Grid(const Bounds &extent) : lo(extent.lo) {
++            const Vec size = extent.hi - extent.lo;
++            for (int a = 0; a < 3; ++a)
++                if (const float s = binCount / size[a]; size[a] > 0 && std::isfinite(s)) scale[a] = s;
++        }
++        using Lanes = int32_t __attribute__((ext_vector_type(4)));
++        Lanes operator()(const Ref &r) const {
++            Vec at = __builtin_elementwise_min((centre(r) - lo) * scale, Vec(binCount - 1));
++            at.w = 0;
++            return __builtin_convertvector(at, Lanes);
++        }
++        void fill(const Ref *r, const Ref *end, Bins &bins) const {
++            for (; r < end; ++r) {
++                const Lanes b = (*this)(*r);
+                 for (int a = 0; a < 3; ++a) {
+-                    int b = binOf(range[i], a);
+-                    boxes[a][b].add(range[i].box);
+-                    ++counts[a][b];
+-                }
+-            double best = std::numeric_limits<double>::infinity();
+-            int bestAxis = -1, bestBin = 0;
+-            for (int a = 0; a < 3; ++a) {
+-                if (scale[a] == 0) continue;
+-                double rightCost[binCount] = {};
+-                Box sweep;
+-                uint32_t total = 0;
+-                for (int b = binCount - 1; b > 0; --b) {
+-                    sweep.add(boxes[a][b]);
+-                    total += counts[a][b];
+-                    rightCost[b] = total ? sweep.halfArea() * total : 0;
+-                }
+-                sweep = Box{};
+-                total = 0;
+-                for (int b = 0; b < binCount - 1; ++b) {
+-                    sweep.add(boxes[a][b]);
+-                    total += counts[a][b];
+-                    if (!total || total == count) continue;
+-                    double cost = sweep.halfArea() * total + rightCost[b + 1];
+-                    if (cost < best) {
+-                        best = cost;
+-                        bestAxis = a;
+-                        bestBin = b;
+-                    }
++                    bins.bounds[a][b[a]].add(*r);
++                    ++bins.counts[a][b[a]];
+                 }
+             }
+-            if (bestAxis >= 0) {
+-                Ref *split = std::partition(range, range + count, [&](const Ref &r) {
+-                    return binOf(r, bestAxis) <= bestBin;
+-                });
+-                middle = uint32_t(split - range);
+-                for (int b = 0; b < binCount; ++b)
+-                    (b <= bestBin ? left : right).add(boxes[bestAxis][b]);
++        }
++    };
++    struct Choice {
++        int axis = -1, last = 0;
++        uint32_t middle = 0; // refs on the left, 0 without a way to divide them
++        Bounds left, right;
++    };
++
++    Array<Ref> &refs;
++    uint32_t count;
++    Array<Binary> nodes;
++    Array<Cover> covers; // of the nodes with children, by the position of their split
++    const uint32_t serialLimit; // a branch up to this size belongs to one thread
++    Array<Ref> other;
++    float unit = 1;
++
++    Cover &coverOf(const Binary &n) const { return covers[(n.child + 1) / 2]; }
++
++    void branch(uint32_t node, uint32_t depth, const Bounds &extent) {
++        if (nodes[node].count < 2) return;
++        Bounds below[2];
++        const uint32_t child = split(node, depth, extent, below);
++        branch(child, depth + 1, below[0]);
++        branch(child + 1, depth + 1, below[1]);
++        cover(node);
++    }
++
++    void cover(uint32_t node) {
++        const Binary &n = nodes[node];
++        const auto below = [&](uint32_t c, float *cost) {
++            const Binary &x = nodes[c];
++            if (x.child) {
++                std::memcpy(cost, coverOf(x).cost, sizeof(Cover::cost));
++            } else { // Primitives cost the same in every tree.
++                for (int i = 0; i < 8; ++i) cost[i] = 0;
++            }
++        };
++        float left[8], right[8];
++        below(n.child, left);
++        below(n.child + 1, right);
++        Cover &c = coverOf(n);
++        float all = 0;
++        for (int k = 2; k <= 8; ++k) {
++            float best = infinity;
++            for (int l = 1; l < k; ++l)
++                if (const float cost = left[l] + right[k - l]; cost < best) best = cost, c.left[k] = uint8_t(l);
++            (k < 8 ? c.cost[k] : all) = best;
++        }
++        Bounds b;
++        for (int a = 0; a < 3; ++a) b.lo[a] = n.box.lo[a], b.hi[a] = n.box.hi[a];
++        c.cost[0] = infinity;
++        c.cost[1] = all + b.area(unit);
++        c.left[0] = c.left[1] = 0;
++        for (int k = 2; k < 8; ++k)
++            if (c.cost[k] >= c.cost[k - 1]) c.cost[k] = c.cost[k - 1], c.left[k] = 0;
++    }
++
++    void gather(uint32_t node, uint32_t slots, uint32_t *out, uint32_t &n) const {
++        const Binary &x = nodes[node];
++        if (x.child) {
++            const Cover &c = coverOf(x);
++            while (slots > 1 && !c.left[slots]) --slots;
++            if (slots > 1) {
++                gather(x.child, c.left[slots], out, n);
++                gather(x.child + 1, slots - c.left[slots], out, n);
++                return;
+             }
+         }
+-        if (middle == 0 || middle == count) {
+-            // Coincident centres or a very deep branch: split by count.
+-            int axis = 0;
+-            const Box &b = nodes[n].box;
+-            for (int a = 1; a < 3; ++a)
+-                if (double(b.hi[a]) - b.lo[a] > double(b.hi[axis]) - b.lo[axis]) axis = a;
+-            middle = count / 2;
+-            std::nth_element(range, range + middle, range + count,
+-                             [axis](const Ref &x, const Ref &y) {
+-                                 return x.centre(axis) < y.centre(axis);
+-                             });
+-            left = right = Box{};
+-            for (uint32_t i = 0; i < count; ++i)
+-                (i < middle ? left : right).add(range[i].box);
++        out[n++] = node;
++    }
++
++    uint32_t setChildren(Binary &n, uint32_t middle, const Bounds &left, const Bounds &right) {
++        const uint32_t child = 2 * (n.first + middle) - 1;
++        nodes[child] = {left.box(), n.first, middle, 0};
++        nodes[child + 1] = {right.box(), n.first + middle, n.count - middle, 0};
++        n.child = child;
++        return child;
++    }
++
++    // For coincident centres or a very deep branch: split by count.
++    static uint32_t halve(const Binary &n, Ref *range, Bounds &left, Bounds &right, Bounds (&below)[2]) {
++        int axis = 0;
++        for (int a = 1; a < 3; ++a)
++            if (n.box.hi[a] - n.box.lo[a] > n.box.hi[axis] - n.box.lo[axis]) axis = a;
++        const uint32_t middle = n.count / 2;
++        std::nth_element(range, range + middle, range + n.count, [axis](const Ref &x, const Ref &y) {
++            const float a = centre(x)[axis], b = centre(y)[axis];
++            return a != b ? a < b : x.id < y.id;
++        });
++        left = right = below[0] = below[1] = Bounds{};
++        for (uint32_t i = 0; i < n.count; ++i) {
++            (i < middle ? left : right).add(range[i]);
++            below[i >= middle].add(centre(range[i]));
+         }
+-        const uint32_t d = depth[n] + 1;
+-        nodes[n].child = uint32_t(nodes.size());
+-        nodes.push_back({left, first, middle, 0});
+-        nodes.push_back({right, first + middle, count - middle, 0});
+-        depth.push_back(d);
+-        depth.push_back(d);
++        return middle;
++    }
++
++    // Divides the refs of a node and returns its first child. extent and below are the bounds of the
++    // centres in the node and its children; those of a child with at most sweepLimit refs may be missing.
++    uint32_t split(uint32_t node, uint32_t depth, const Bounds &extent, Bounds (&below)[2]) {
++        Binary &n = nodes[node];
++        Ref *range = &refs[n.first];
++        Bounds left, right;
++        uint32_t middle = 0;
++        if (n.count == 2) {
++            left.add(range[0]);
++            right.add(range[1]);
++            middle = 1;
++        } else if (depth < maxSahDepth) {
++            middle = n.count <= sweepLimit ? sweep(range, n.count, left, right) : bin(range, n.count, extent, below, left, right);
++        }
++        if (!middle) middle = halve(n, range, left, right, below);
++        return setChildren(n, middle, left, right);
++    }
++
++    __attribute__((noinline)) uint32_t sweep(Ref *range, uint32_t n, Bounds &left, Bounds &right) const {
++        float best = infinity;
++        uint32_t middle = 0;
++        Ref order[sweepLimit], chosen[sweepLimit];
++        std::memcpy(order, range, n * sizeof(Ref));
++        for (int axis = 0; axis < 3; ++axis) {
++            for (uint32_t i = 1; i < n; ++i) {
++                const Ref r = order[i];
++                const float at = centre(r)[axis];
++                uint32_t k = i;
++                for (; k && centre(order[k - 1])[axis] > at; --k) order[k] = order[k - 1];
++                order[k] = r;
++            }
++            Bounds after[sweepLimit], before;
++            after[n - 1].add(order[n - 1]);
++            for (uint32_t i = n - 1; i-- > 1;) {
++                after[i] = after[i + 1];
++                after[i].add(order[i]);
++            }
++            uint32_t found = 0;
++            for (uint32_t i = 1; i < n; ++i) {
++                before.add(order[i - 1]);
++                const float cost = before.area(unit) * i + after[i].area(unit) * (n - i);
++                if (cost < best) best = cost, found = i, left = before, right = after[i];
++            }
++            if (found) {
++                middle = found;
++                std::memcpy(chosen, order, n * sizeof(Ref));
++            }
++        }
++        if (middle) std::memcpy(range, chosen, n * sizeof(Ref));
++        return middle;
+     }
+-    return nodes;
+-}
++
++    __attribute__((noinline)) Choice choose(const Bins &bins, const Grid &grid, uint32_t n) const {
++        Choice c;
++        float best = infinity;
++        for (int a = 0; a < 3; ++a) {
++            if (grid.scale[a] == 0) continue;
++            float after[binCount] = {};
++            Bounds sum;
++            uint32_t total = 0;
++            for (int b = binCount - 1; b > 0; --b) {
++                if (bins.counts[a][b]) sum.add(bins.bounds[a][b]), total += bins.counts[a][b];
++                after[b] = total ? sum.area(unit) * total : 0;
++            }
++            sum = Bounds{};
++            total = 0;
++            for (int b = 0; b < binCount - 1; ++b) {
++                if (!bins.counts[a][b]) continue; // the same split as before
++                sum.add(bins.bounds[a][b]);
++                total += bins.counts[a][b];
++                if (total == n) break;
++                if (const float cost = sum.area(unit) * total + after[b + 1]; cost < best) best = cost, c.axis = a, c.last = b;
++            }
++        }
++        for (int b = 0; c.axis >= 0 && b < binCount; ++b) {
++            (b <= c.last ? c.left : c.right).add(bins.bounds[c.axis][b]);
++            if (b <= c.last) c.middle += bins.counts[c.axis][b];
++        }
++        return c;
++    }
++
++    __attribute__((noinline)) uint32_t bin(Ref *range, uint32_t n, const Bounds &extent, Bounds (&below)[2],
++                                           Bounds &left, Bounds &right) const {
++        const Grid grid(extent);
++        Bins bins;
++        grid.fill(range, range + n, bins);
++        const Choice c = choose(bins, grid, n);
++        if (!c.middle) return 0;
++        std::partition(range, range + n, [&](const Ref &r) { // looks at each one once
++            const bool goes = grid(r)[c.axis] <= c.last;
++            below[!goes].add(centre(r));
++            return goes;
++        });
++        left = c.left;
++        right = c.right;
++        return c.middle;
++    }
++
++    // Divides large nodes with all threads.
++    void divide(Task *tasks, size_t taskCount) {
++        struct Job {
++            uint32_t task, first, end; // within the node
++            uint32_t left = 0;         // refs of earlier jobs that go left
++            Bounds below[2] = {};
++        };
++        const uint32_t step = std::max(uint32_t(part), count / 64 + 1);
++        std::vector<Job> jobs;
++        std::vector<Grid> grids;
++        std::vector<Choice> choices(taskCount);
++        for (uint32_t t = 0; t < taskCount; ++t) {
++            grids.emplace_back(tasks[t].extent);
++            const uint32_t n = nodes[tasks[t].node].count;
++            for (uint32_t i = 0; i < n; i += step) jobs.push_back({t, i, std::min(n, i + step)});
++        }
++        const Array<Bins> bins(jobs.size());
++        const auto source = [&](const Task &t) { return &(t.moved ? other : refs)[nodes[t.node].first]; };
++        parallel(jobs.size(), 1, [&](size_t i, size_t, size_t) {
++            const Job &j = jobs[i];
++            Bins own;
++            grids[j.task].fill(source(tasks[j.task]) + j.first, source(tasks[j.task]) + j.end, own);
++            bins[i] = own;
++        });
++        for (size_t i = 0; i < jobs.size();) {
++            const uint32_t t = jobs[i].task;
++            const size_t start = i;
++            Bins sum;
++            for (; i < jobs.size() && jobs[i].task == t; ++i)
++                for (int a = 0; a < 3; ++a)
++                    for (int b = 0; b < binCount; ++b) {
++                        sum.bounds[a][b].add(bins[i].bounds[a][b]);
++                        sum.counts[a][b] += bins[i].counts[a][b];
++                    }
++            Choice &c = choices[t];
++            if (tasks[t].depth < maxSahDepth) c = choose(sum, grids[t], nodes[tasks[t].node].count);
++            uint32_t left = 0;
++            for (size_t k = start; c.middle && k < i; ++k) {
++                jobs[k].left = left;
++                for (int b = 0; b <= c.last; ++b) left += bins[k].counts[c.axis][b];
++            }
++        }
++        parallel(jobs.size(), 1, [&](size_t i, size_t, size_t) {
++            Job &j = jobs[i];
++            const Task &t = tasks[j.task];
++            const Choice &c = choices[j.task];
++            if (!c.middle) return;
++            const Ref *from = source(t);
++            Ref *to = &(t.moved ? refs : other)[nodes[t.node].first];
++            const Grid grid = grids[j.task];
++            uint32_t left = j.left, right = c.middle + j.first - left;
++            Bounds below[2];
++            for (uint32_t k = j.first; k < j.end; ++k) {
++                const bool goes = grid(from[k])[c.axis] <= c.last;
++                below[!goes].add(centre(from[k]));
++                to[goes ? left++ : right++] = from[k];
++            }
++            j.below[0] = below[0];
++            j.below[1] = below[1];
++        });
++        for (const Job &j : jobs)
++            for (int c : {0, 1}) tasks[j.task].below[c].add(j.below[c]);
++        for (size_t i = 0; i < taskCount; ++i) {
++            Task &t = tasks[i];
++            Choice &c = choices[i];
++            if (c.middle) t.moved = !t.moved;
++            else c.middle = halve(nodes[t.node], source(t), c.left, c.right, t.below);
++            t.child = setChildren(nodes[t.node], c.middle, c.left, c.right);
++        }
++    }
++};
+ 
+ struct Wide {
+-    Box box;
++    uint32_t binary; // node it comes from
+     uint32_t parent;
+     uint32_t first;  // first child, for internal nodes
+-    uint32_t ref;    // for leaves
+-    uint8_t children;
+-    bool leaf;
++    uint32_t children; // 0 for leaves
+ };
+ 
+-// Collapses to eight-wide, opening the largest child first. Siblings are
+-// consecutive and every child index is greater than its parent's.
+-std::vector<Wide> collapse(const std::vector<Binary> &binary) {
+-    std::vector<Wide> nodes;
+-    std::vector<uint32_t> source;
+-    if (binary.empty()) {
+-        nodes.push_back({Box{}, invalidNode, 0, 0, 0, false});
+-        return nodes;
+-    }
+-    auto append = [&](uint32_t b, uint32_t parent) {
+-        const Binary &n = binary[b];
+-        nodes.push_back({n.box, parent, 0, n.first, 0, n.child == 0});
+-        source.push_back(b);
++// Siblings are consecutive and every child index is greater than its parent's. The nodes of each
++// level follow those of the level above.
++size_t collapse(const Builder &binary, const Array<Wide> &nodes) {
++    struct Children {
++        uint32_t node[8], count;
+     };
+-    append(0, invalidNode);
+-    for (size_t i = 0; i < nodes.size(); ++i) {
+-        if (nodes[i].leaf) continue;
+-        uint32_t c = binary[source[i]].child;
+-        uint32_t children[8] = {c, c + 1};
+-        uint32_t count = 2;
+-        while (count < 8) {
+-            int open = -1;
+-            double largest = -1;
+-            for (uint32_t k = 0; k < count; ++k) {
+-                const Binary &n = binary[children[k]];
+-                if (n.child && n.box.halfArea() > largest) {
+-                    largest = n.box.halfArea();
+-                    open = int(k);
+-                }
++    size_t level = 0, end = 1;
++    nodes[0] = {0, invalidNode, 0, 0};
++    std::vector<uint32_t> starts;
++    while (level < end) {
++        const size_t size = end - level;
++        const Array<Children> found(size);
++        starts.assign((size + part - 1) / part + 1, 0);
++        parallel(size, part, [&](size_t i, size_t last, size_t p) {
++            uint32_t sum = 0;
++            for (; i < last; ++i) {
++                const uint32_t b = nodes[level + i].binary;
++                found[i].count = binary[b].child ? binary.children(b, found[i].node) : 0;
++                sum += found[i].count;
+             }
+-            if (open < 0) break;
+-            uint32_t g = binary[children[open]].child;
+-            children[open] = g;
+-            children[count++] = g + 1;
+-        }
+-        nodes[i].first = uint32_t(nodes.size());
+-        nodes[i].children = uint8_t(count);
+-        for (uint32_t k = 0; k < count; ++k) append(children[k], uint32_t(i));
++            starts[p + 1] = sum;
++        });
++        starts[0] = uint32_t(end);
++        for (size_t p = 1; p < starts.size(); ++p) starts[p] += starts[p - 1];
++        parallel(size, part, [&](size_t i, size_t last, size_t p) {
++            for (uint32_t next = starts[p]; i < last; ++i) {
++                Wide &n = nodes[level + i];
++                n.first = next;
++                n.children = found[i].count;
++                for (uint32_t k = 0; k < n.children; ++k) nodes[next++] = {found[i].node[k], uint32_t(level + i), 0, 0};
++            }
++        });
++        level = end;
++        end = starts.back();
+     }
+-    return nodes;
++    return end;
+ }
+ 
+ // ------------------------------------------------------------------- encoding
+@@ -607,9 +928,11 @@ InternalNode encodeInternal(const Box &bounds, uint32_t first, const Box *childr
+             exponent = std::max(exponent, e + 126 + (m * 256 > 255 ? 1 : 0));
+         }
+         node.exponents[a] = uint8_t(exponent);
++        const uint64_t power = uint64_t(1023 + 134 - exponent) << 52;
++        const double scale = load<double>(&power); // 2^(134 - exponent)
+         for (uint32_t i = 0; i < count; ++i) {
+-            double lo = std::ldexp(subtract(children[i].lo[a], base[a], false), 134 - exponent);
+-            double hi = std::ldexp(subtract(children[i].hi[a], base[a], true), 134 - exponent);
++            double lo = subtract(children[i].lo[a], base[a], false) * scale;
++            double hi = subtract(children[i].hi[a], base[a], true) * scale;
+             node.mantissas[i][0][a] = uint8_t(std::min(255.0, std::max(0.0, std::floor(lo))));
+             node.mantissas[i][1][a] = uint8_t(std::min(255.0, std::ceil(hi)));
+         }
+@@ -631,6 +954,7 @@ LeafData primitiveLeaf(const Geometry &g, const GeometryRecord &record, const Pr
+         leaf.node.shapeData = record.shapeOffset + id * record.shapeStride;
+     }
+     leaf.node.geometryID = geometry;
++    leaf.node.functionTableOffset = record.functionTableOffset;
+     std::memcpy(leaf.node.coords, p.coords, sizeof(p.coords));
+     leaf.node.typeFlags = nodeLeaf | (g.boxes || hasShape(g) ? nodeAABB : 0) |
+                           ((g.flags & geometryOpaque) ? 0 : nodeNonOpaque);
+@@ -718,13 +1042,35 @@ Status checkInstances(const InstanceDescriptor &d, uint32_t &stride) {
+     return Status::Ok;
+ }
+ 
+-Status fetchInstance(const InstanceDescriptor &d, uint32_t stride, uint32_t index,
++// What the instances refer to. The callback is not made for several threads.
++struct Target {
++    PrimitiveReference reference;
++    bool present;
++};
++Status resolveInstances(const InstanceDescriptor &d, uint32_t stride, Array<Target> &targets) {
++    const uint32_t bytes = instanceDescriptorBytes(d.type);
++    const bool wide = d.type == descriptorIndirect || d.type == descriptorIndirectMotion;
++    const uint32_t at = (moving(d) ? 0 : 48) + (wide ? 16 : 12);
++    uint64_t last = 0;
++    for (uint32_t i = 0; i < d.instanceCount; ++i) {
++        const uint64_t offset = uint64_t(i) * stride;
++        if (!d.instances || !d.resolve || !readable(offset, bytes, d.instanceBytes)) return Status::InvalidArgument;
++        const uint8_t *p = static_cast<const uint8_t *>(d.instances) + offset + at;
++        const uint64_t key = wide ? load<uint64_t>(p) : load<uint32_t>(p);
++        if (i && key == last) {
++            targets[i] = targets[i - 1];
++            continue;
++        }
++        targets[i].reference = {};
++        targets[i].present = d.resolve(d.context, last = key, &targets[i].reference);
++    }
++    return Status::Ok;
++}
++
++Status fetchInstance(const InstanceDescriptor &d, uint32_t stride, uint32_t index, const Target &target,
+                      Instance &out) {
+     out = Instance{};
+     const uint64_t offset = uint64_t(index) * stride;
+-    const uint32_t bytes = instanceDescriptorBytes(d.type);
+-    if (!d.instances || !d.resolve || !readable(offset, bytes, d.instanceBytes))
+-        return Status::InvalidArgument;
+     const uint8_t *p = static_cast<const uint8_t *>(d.instances) + offset;
+     float m[3][4];
+     const InstancePlan plan(d);
+@@ -738,13 +1084,10 @@ Status fetchInstance(const InstanceDescriptor &d, uint32_t stride, uint32_t inde
+              table = load<uint32_t>(p + 8), userID = 0;
+     // Metal prefers opaque if an instance asks for both.
+     if (options & instanceAllOpaque) options &= ~instanceAllNonOpaque;
+-    uint64_t key;
+     if (d.type == descriptorIndirect || d.type == descriptorIndirectMotion) {
+         userID = load<uint32_t>(p + 12);
+-        key = load<uint64_t>(p + 16);
+         p += 24;
+     } else {
+-        key = load<uint32_t>(p + 12);
+         if (d.type != descriptorDefault) userID = load<uint32_t>(p + 16);
+         p += 20;
+     }
+@@ -760,10 +1103,9 @@ Status fetchInstance(const InstanceDescriptor &d, uint32_t stride, uint32_t inde
+         r.motionOffset = uint32_t(plan.motion + uint64_t(index) * sizeof(MotionRecord));
+     }
+ 
+-    PrimitiveReference reference;
+-    if (!d.resolve(d.context, key, &reference)) return Status::Ok;
++    if (!target.present) return Status::Ok;
+     Header blas;
+-    if (!loadHeader(reference.data, reference.bytes, blas)) return Status::InvalidArgument;
++    if (!loadHeader(target.reference.data, target.reference.bytes, blas)) return Status::InvalidArgument;
+     const bool nested = blas.type == Type::Instance;
+ 
+     r.bvhPtr = blas.bvhPtr;
+@@ -833,6 +1175,11 @@ struct LeafSummary {
+         ++leaves;
+         boxes += (typeFlags & nodeAABB) != 0;
+     }
++    void add(const LeafSummary &s) {
++        flags &= s.flags;
++        leaves += s.leaves;
++        boxes += s.boxes;
++    }
+     uint32_t value() const {
+         return flags | (leaves && boxes == leaves ? instanceAllAABB : 0);
+     }
+@@ -931,34 +1278,44 @@ bool validDestination(const void *dst, uint64_t address) {
+     return dst && address && address % alignment == 0;
+ }
+ 
+-// Writes the header, parent links and nodes. leafOf returns the leaf for a ref.
+-template <class LeafOf>
+-Status emit(Header header, uint64_t dataEnd, const std::vector<Wide> &nodes,
+-            const LeafOf &leafOf, uint8_t *dst, size_t dstBytes, uint64_t address) {
+-    const uint64_t count = nodes.size();
++// Writes the header, parent links and nodes. Leaves are in the order of the ids of refs.
++Status emit(Header header, uint64_t dataEnd, Array<Ref> &refs, uint32_t refCount, const Array<LeafNode> &leaves,
++            uint8_t *dst, size_t dstBytes, uint64_t address) {
++    Builder binary(refs, refCount);
++    const Array<Wide> nodes(2 * size_t(refCount) + 1);
++    const bool empty = !refCount;
++    nodes[0] = {0, invalidNode, 0, 0};
++    if (!empty) binary.build();
++    const uint64_t count = empty ? 1 : collapse(binary, nodes);
+     const uint64_t bvhOffset = alignUp(dataEnd + 4 * count, nodeBytes);
+     const uint64_t size = bvhOffset + count * nodeBytes;
+     if (size > UINT32_MAX) return Status::TooLarge;
+     if (size > dstBytes) return Status::TooSmall;
+-    std::memset(dst + dataEnd, 0, bvhOffset - dataEnd);
++    std::memset(dst + dataEnd, 0, bvhOffset - 4 * count - dataEnd);
+     const uint16_t internalFlags =
+         header.type == Type::Instance ? uint16_t(nodeTLAS >> 16) : 0;
+-    LeafSummary summary;
+-    for (size_t i = 0; i < count; ++i) {
+-        const Wide &n = nodes[i];
+-        store(dst + bvhOffset - 4 - 4 * i, n.parent);
+-        uint8_t *out = dst + bvhOffset + i * nodeBytes;
+-        if (n.leaf) {
+-            LeafData leaf = leafOf(n.ref);
+-            leaf.node.bvhOffset = uint32_t(bvhOffset);
+-            summary.add(leaf.node.typeFlags);
+-            store(out, leaf.node);
+-        } else {
+-            Box children[8];
+-            for (uint32_t c = 0; c < n.children; ++c) children[c] = nodes[n.first + c].box;
+-            store(out, encodeInternal(n.box, n.first, children, n.children, internalFlags));
++    std::vector<LeafSummary> summaries(count / part + 1);
++    parallel(count, part, [&](size_t i, size_t end, size_t p) {
++        LeafSummary summary;
++        for (; i < end; ++i) {
++            const Wide &n = nodes[i];
++            store(dst + bvhOffset - 4 - 4 * i, n.parent);
++            uint8_t *out = dst + bvhOffset + i * nodeBytes;
++            if (!n.children && !empty) {
++                LeafNode leaf = leaves[refs[binary[n.binary].first].id];
++                leaf.bvhOffset = uint32_t(bvhOffset);
++                summary.add(leaf.typeFlags);
++                store(out, leaf);
++            } else {
++                Box children[8];
++                for (uint32_t c = 0; c < n.children; ++c) children[c] = binary[nodes[n.first + c].binary].box;
++                store(out, encodeInternal(empty ? Box{} : binary[n.binary].box, n.first, children, n.children, internalFlags));
++            }
+         }
+-    }
++        summaries[p] = summary;
++    });
++    LeafSummary summary;
++    for (const LeafSummary &s : summaries) summary.add(s);
+     header.magic = magic;
+     header.version = version;
+     header.bvhOffset = uint32_t(bvhOffset);
+@@ -968,38 +1325,95 @@ Status emit(Header header, uint64_t dataEnd, const std::vector<Wide> &nodes,
+     header.size = header.compactedSize = size;
+     header.selfPtr = address;
+     header.bvhPtr = address + bvhOffset;
+-    setBounds(header, nodes[0].box);
++    setBounds(header, empty ? Box{} : binary[0].box);
+     store(dst, header);
+     return Status::Ok;
+ }
+ 
++// Keeps the refs whose box is usable, in order.
++uint32_t compact(Array<Ref> &refs, size_t count) {
++    uint32_t kept = 0;
++    for (size_t i = 0; i < count; ++i)
++        if (refs[i].id != invalidNode) {
++            if (kept != i) refs[kept] = refs[i];
++            ++kept;
++        }
++    return kept;
++}
++void setRef(Ref &r, const Box &box, uint32_t id) {
++    std::memcpy(r.lo, box.lo, sizeof(r.lo));
++    std::memcpy(r.hi, box.hi, sizeof(r.hi));
++    r.id = id;
++}
++
++// The first failure of any thread.
++struct Outcome {
++    std::atomic<Status> status{Status::Ok};
++    bool set(Status s) {
++        if (s != Status::Ok) status.store(s, std::memory_order_relaxed);
++        return s == Status::Ok;
++    }
++};
++
+ // Recomputes every node of an already copied structure, children first.
+ template <class LeafOf>
+ Status refitNodes(Header &header, const LeafOf &leafOf, uint8_t *dst, uint64_t address) {
+-    std::vector<Box> boxes(header.nodeCount);
++    Array<Box> boxes(header.nodeCount);
+     uint8_t *bvh = dst + header.bvhOffset;
+     const uint16_t internalFlags =
+         header.type == Type::Instance ? uint16_t(nodeTLAS >> 16) : 0;
++    const auto internal = [&](uint32_t i, uint32_t &first, uint32_t &count) {
++        const uint8_t *p = bvh + uint64_t(i) * nodeBytes;
++        if (load<uint32_t>(p + 60) & nodeLeaf) return false;
++        const InternalNode node = load<InternalNode>(p);
++        first = node.id;
++        count = node.childCount;
++        return true;
++    };
++    // The nodes of a level end with the last child of the level above.
++    std::vector<uint32_t> levels{0, 1};
++    for (;;) {
++        uint32_t end = levels.back(), i = end, first = 0, count = 0;
++        while (i > levels[levels.size() - 2] && !(internal(i - 1, first, count) && count)) --i;
++        if (i == levels[levels.size() - 2]) break;
++        if (count > 8 || first < end || first > header.nodeCount - count) return Status::Mismatch;
++        levels.push_back(first + count);
++    }
++    if (levels.back() != header.nodeCount) return Status::Mismatch;
++    std::vector<LeafSummary> summaries(header.nodeCount / part + 1);
+     LeafSummary summary;
+-    for (uint32_t i = header.nodeCount; i-- > 0;) {
+-        uint8_t *p = bvh + uint64_t(i) * nodeBytes;
+-        if (load<uint32_t>(p + 60) & nodeLeaf) {
+-            LeafData updated{};
+-            Status status = leafOf(load<LeafNode>(p), updated);
+-            if (status != Status::Ok) return status;
+-            boxes[i] = updated.box;
+-            updated.node.bvhOffset = header.bvhOffset;
+-            summary.add(updated.node.typeFlags);
+-            store(p, updated.node);
+-        } else {
+-            InternalNode node = load<InternalNode>(p);
+-            const uint32_t first = node.id, count = node.childCount;
+-            if (count > 8 || (count && (first <= i || first > header.nodeCount - count)))
+-                return Status::Mismatch;
+-            for (uint32_t c = 0; c < count; ++c) boxes[i].add(boxes[first + c]);
+-            store(p, encodeInternal(boxes[i], first, boxes.data() + first, count,
+-                                    internalFlags));
+-        }
++    Outcome outcome;
++    for (size_t l = levels.size() - 1; l-- > 0;) {
++        const uint32_t start = levels[l], next = levels[l + 1];
++        const size_t size = next - start;
++        parallel(size, part, [&](size_t k, size_t end, size_t part) {
++            LeafSummary found;
++            for (; k < end; ++k) {
++                const uint32_t i = start + uint32_t(k);
++                uint8_t *p = bvh + uint64_t(i) * nodeBytes;
++                uint32_t first = 0, count = 0;
++                if (!internal(i, first, count)) {
++                    LeafData updated{};
++                    if (!outcome.set(leafOf(load<LeafNode>(p), updated))) return;
++                    boxes[i] = updated.box;
++                    updated.node.bvhOffset = header.bvhOffset;
++                    found.add(updated.node.typeFlags);
++                    store(p, updated.node);
++                } else {
++                    if (count > 8 || (count && (first < next || first > header.nodeCount - count))) {
++                        outcome.set(Status::Mismatch);
++                        return;
++                    }
++                    Box box;
++                    for (uint32_t c = 0; c < count; ++c) box.add(boxes[first + c]);
++                    boxes[i] = box;
++                    store(p, encodeInternal(box, first, &boxes[first], count, internalFlags));
++                }
++            }
++            summaries[part] = found;
++        });
++        if (outcome.status != Status::Ok) return outcome.status;
++        for (size_t k = 0; k * part < size; ++k) summary.add(summaries[k]);
+     }
+     header.instanceFlags = header.type == Type::Primitive ? summary.value() : 0;
+     header.selfPtr = address;
+@@ -1060,25 +1474,27 @@ Status buildPrimitive(const PrimitiveDescriptor &descriptor, void *dst, size_t d
+ 
+         uint8_t *out = static_cast<uint8_t *>(dst);
+         std::memset(out, 0, plan.dataEnd);
+-        std::vector<Ref> refs;
+-        refs.reserve(plan.primitives);
+-        std::vector<LeafData> leaves;
+-        leaves.reserve(plan.primitives);
++        const size_t total = plan.primitives;
++        Array<Ref> refs(total);
++        Array<LeafNode> leaves(total);
++        Outcome outcome;
++        size_t before = 0;
+         for (uint32_t g = 0; g < descriptor.geometryCount; ++g) {
+             const Geometry &geometry = descriptor.geometries[g];
+-            for (uint32_t p = 0; p < geometry.primitiveCount; ++p) {
+-                Primitive primitive;
+-                const GeometryRecord &record = plan.records[g];
+-                Status s = fetch(geometry, p, primitive, out + record.shapeOffset + uint64_t(p) * record.shapeStride);
+-                if (s != Status::Ok) return s;
+-                if (!primitive.active) continue;
+-                refs.push_back({primitive.box, uint32_t(leaves.size()), g});
+-                leaves.push_back(primitiveLeaf(geometry, record, primitive, g, p));
+-            }
++            const GeometryRecord &record = plan.records[g];
++            parallel(geometry.primitiveCount, part, [&](size_t p, size_t end, size_t) {
++                for (; p < end; ++p) {
++                    Primitive primitive;
++                    if (!outcome.set(fetch(geometry, uint32_t(p), primitive, out + record.shapeOffset + uint64_t(p) * record.shapeStride))) return;
++                    const size_t at = before + p;
++                    setRef(refs[at], primitive.box, primitive.active ? uint32_t(at) : invalidNode);
++                    if (primitive.active) leaves[at] = primitiveLeaf(geometry, record, primitive, g, uint32_t(p)).node;
++                }
++            });
++            if (outcome.status != Status::Ok) return outcome.status.load();
++            before += geometry.primitiveCount;
+         }
+-        std::vector<Binary> binary;
+-        if (!refs.empty()) binary = buildBinary(refs);
+-        std::vector<Wide> nodes = collapse(binary);
++        const uint32_t used = compact(refs, total);
+ 
+         if (!plan.records.empty())
+             std::memcpy(out + headerBytes, plan.records.data(),
+@@ -1092,9 +1508,7 @@ Status buildPrimitive(const PrimitiveDescriptor &descriptor, void *dst, size_t d
+         header.geometryCount = descriptor.geometryCount;
+         header.usage = descriptor.usage;
+         header.motion = descriptor.motion;
+-        return emit(header, plan.dataEnd, nodes,
+-                    [&](uint32_t ref) { return leaves[refs[ref].id]; }, out, dstBytes,
+-                    dstAddress);
++        return emit(header, plan.dataEnd, refs, used, leaves, out, dstBytes, dstAddress);
+     });
+ }
+ 
+@@ -1115,32 +1529,31 @@ Status buildInstance(const InstanceDescriptor &descriptor, void *dst, size_t dst
+         status = copyTransforms(descriptor, plan, out);
+         if (status != Status::Ok) return status;
+ 
+-        std::vector<Ref> refs;
+-        std::vector<LeafData> leaves;
+-        refs.reserve(count);
+-        leaves.reserve(count);
+-        for (uint32_t i = 0; i < count; ++i) {
+-            Instance instance;
+-            Status s = fetchInstance(descriptor, stride, i, instance);
+-            if (s != Status::Ok) return s;
+-            store(out + headerBytes + uint64_t(i) * recordBytes, instance.record);
+-            if (plan.motion) store(out + plan.motion + uint64_t(i) * sizeof(MotionRecord), instance.motion);
+-            if (!instance.active) continue;
+-            refs.push_back({instance.leaf.box, uint32_t(leaves.size()), 0});
+-            leaves.push_back(instance.leaf);
+-        }
+-        std::vector<Binary> binary;
+-        if (!refs.empty()) binary = buildBinary(refs);
+-        std::vector<Wide> nodes = collapse(binary);
++        Array<Target> targets(count);
++        status = resolveInstances(descriptor, stride, targets);
++        if (status != Status::Ok) return status;
++        Array<Ref> refs(count);
++        Array<LeafNode> leaves(count);
++        Outcome outcome;
++        parallel(count, instancePart, [&](size_t i, size_t end, size_t) {
++            for (; i < end; ++i) {
++                Instance instance;
++                if (!outcome.set(fetchInstance(descriptor, stride, uint32_t(i), targets[i], instance))) return;
++                store(out + headerBytes + uint64_t(i) * recordBytes, instance.record);
++                if (plan.motion) store(out + plan.motion + uint64_t(i) * sizeof(MotionRecord), instance.motion);
++                setRef(refs[i], instance.leaf.box, instance.active ? uint32_t(i) : invalidNode);
++                if (instance.active) leaves[i] = instance.leaf.node;
++            }
++        });
++        if (outcome.status != Status::Ok) return outcome.status.load();
++        const uint32_t used = compact(refs, count);
+ 
+         Header header{};
+         header.type = Type::Instance;
+         header.instanceOffset = headerBytes;
+         header.instanceCount = count;
+         header.usage = descriptor.usage;
+-        return emit(header, dataEnd, nodes,
+-                    [&](uint32_t ref) { return leaves[refs[ref].id]; }, out, dstBytes,
+-                    dstAddress);
++        return emit(header, dataEnd, refs, used, leaves, out, dstBytes, dstAddress);
+     });
+ }
+ 
+@@ -1228,18 +1641,25 @@ Status refitInstance(const InstanceDescriptor &descriptor, const void *source,
+ 
+         status = copyTransforms(descriptor, plan, out);
+         if (status != Status::Ok) return status;
+-        std::vector<Instance> instances(header.instanceCount);
+-        for (uint32_t i = 0; i < header.instanceCount; ++i) {
+-            Status s = fetchInstance(descriptor, stride, i, instances[i]);
+-            if (s != Status::Ok) return s;
+-            if (!instances[i].active) continue;
+-            store(out + headerBytes + uint64_t(i) * recordBytes, instances[i].record);
+-            if (plan.motion) store(out + plan.motion + uint64_t(i) * sizeof(MotionRecord), instances[i].motion);
+-        }
++        const uint32_t count = header.instanceCount;
++        Array<Target> targets(count);
++        status = resolveInstances(descriptor, stride, targets);
++        if (status != Status::Ok) return status;
++        Array<Instance> instances(count);
++        Outcome outcome;
++        parallel(count, instancePart, [&](size_t i, size_t end, size_t) {
++            for (; i < end; ++i) {
++                if (!outcome.set(fetchInstance(descriptor, stride, uint32_t(i), targets[i], instances[i]))) return;
++                if (!instances[i].active) continue;
++                store(out + headerBytes + uint64_t(i) * recordBytes, instances[i].record);
++                if (plan.motion) store(out + plan.motion + uint64_t(i) * sizeof(MotionRecord), instances[i].motion);
++            }
++        });
++        if (outcome.status != Status::Ok) return outcome.status.load();
+         return refitNodes(
+             header,
+             [&](const LeafNode &old, LeafData &updated) {
+-                if (old.id >= instances.size()) return Status::Mismatch;
++                if (old.id >= count) return Status::Mismatch;
+                 if (instances[old.id].active) {
+                     updated = instances[old.id].leaf;
+                 } else {
+diff --git a/cpp/air-to-nir/src/x1e_raytracing.cpp b/cpp/air-to-nir/src/x1e_raytracing.cpp
+--- a/cpp/air-to-nir/src/x1e_raytracing.cpp
++++ b/cpp/air-to-nir/src/x1e_raytracing.cpp
+@@ -23,8 +23,8 @@ using x1e_accel::MotionRecord;
+ 
+ // Entries kept in registers. Older ones are dropped and found again through
+ // the parent links, so this bounds register use and not the depth of a tree.
+-// Instances need registers for a second ray; more entries made them slower.
+-constexpr unsigned maxEntries = 6, instancedEntries = 4;
++// Instances need registers for a second ray, curves for their test; more entries made them slower.
++constexpr unsigned maxEntries = 6, fewEntries = 4;
+ 
+ // Word 0 of the result of ray_intersection.
+ constexpr uint32_t hitCount = 0xf0, hitTLAS = 1u << 8, hitLeaf = 1u << 9, hitNonOpaque = 1u << 10,
+@@ -50,6 +50,7 @@ struct Tags {
+ struct Query {
+     Tags tags;
+     bool curves = false; // the shader may meet curves
++    bool functions = false; // from a table, called inside the traversal
+     bool shapes() const { return tags.primitiveMotion || curves; }
+     // Fixed by reset.
+     nir_variable *structure, *top, *root, *config, *tmin, *tmax, *near, *worldOrigin, *worldDirection;
+@@ -107,26 +108,39 @@ bool parse_tags(const std::string &name, size_t from, Tags &tags, std::string &e
+ struct Lowering {
+     nir_builder *b;
+     Query &q;
+-    const unsigned stackEntries = q.tags.instancing ? instancedEntries : maxEntries;
++    const unsigned stackEntries = q.tags.instancing || q.curves ? fewEntries : maxEntries;
+ 
+     nir_def *imm(uint32_t v) { return nir_imm_int(b, int(v)); }
+     nir_def *get(nir_variable *v) { return nir_load_var(b, v); }
+     void set(nir_variable *v, nir_def *x) { nir_store_var(b, v, x, nir_component_mask(x->num_components)); }
+     nir_def *any(nir_def *x, uint32_t bits) { return nir_test_mask(b, x, bits); }
+ 
+-    nir_def *load(nir_def *address, nir_def *offset, unsigned words, unsigned align) {
+-        struct _nir_load_global_indices info{};
++    // Reads address + offset + byte. The instruction adds them itself, which saves the shader a
++    // 64-bit addition of six instructions for each load. It extends the offset with zeros, so that
++    // a negative one would read 4 GB further on.
++    nir_def *load(nir_def *address, nir_def *offset, unsigned words, unsigned align, int byte = 0) {
++        assert(byte < 256 && (byte >= 0 || nir_src_is_const(nir_src_for_ssa(offset))));
++        struct _nir_load_global_ir3_indices info{};
+         info.access = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         info.align_mul = align;
++        info.base = byte;
+         address = address->bit_size == 64 ? address : nir_pack_64_2x32(b, address);
+-        return _nir_build_load_global(b, words, 32, nir_iadd(b, address, nir_u2u64(b, offset)), info);
++        return _nir_build_load_global_ir3(b, words, 32, address, offset, info);
+     }
+-    nir_def *node_word(nir_def *nodes, nir_def *node, unsigned byte) {
+-        return load(nodes, nir_iadd_imm(b, nir_imul_imm(b, node, x1e_accel::nodeBytes), byte), 1, 4);
++    nir_def *node_words(nir_def *nodes, nir_def *node, unsigned byte, unsigned words) {
++        return load(nodes, nir_imul_imm(b, node, x1e_accel::nodeBytes), words, 4, byte);
+     }
++    nir_def *node_word(nir_def *nodes, nir_def *node, unsigned byte) { return node_words(nodes, node, byte, 1); }
+     nir_def *record(nir_def *structure, nir_def *instance, unsigned byte, unsigned words) {
+-        auto *at = nir_iadd_imm(b, nir_imul_imm(b, instance, x1e_accel::recordBytes), x1e_accel::headerBytes + byte);
+-        return load(structure, at, words, words == 4 ? 16 : 4);
++        return load(structure, nir_imul_imm(b, instance, x1e_accel::recordBytes), words, words == 4 ? 16 : 4,
++                    x1e_accel::headerBytes + byte);
++    }
++    // address - bytes, without the cases a general 64-bit addition has to consider.
++    nir_def *before(nir_def *address, nir_def *bytes) {
++        if (address->bit_size == 64) address = nir_unpack_64_2x32(b, address);
++        auto *low = nir_channel(b, address, 0);
++        auto *borrow = nir_b2i32(b, nir_ult(b, low, bytes));
++        return nir_pack_64_2x32_split(b, nir_isub(b, low, bytes), nir_isub(b, nir_channel(b, address, 1), borrow));
+     }
+     nir_def *at(nir_variable *array, nir_def *i) {
+         return nir_load_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, array), i));
+@@ -246,7 +260,8 @@ struct Lowering {
+         q.distance = local(f, "rt_distance"); q.hitNode = local(u, "rt_hit_node");
+         q.hitInstance = local(u, "rt_hit_instance"); q.hitState = local(u, "rt_hit_state");
+         q.hitBarycentric = local(f2, "rt_hit_barycentric");
+-        q.foundNode = local(u, "rt_found_node"); q.foundState = local(u, "rt_found_state");
++        q.foundNode = q.previous; // the node visited last
++        q.foundState = local(u, "rt_found_state");
+         q.foundDistance = local(f, "rt_found_distance"); q.foundBarycentric = local(f2, "rt_found_barycentric");
+         // A query that was never reset has nothing to return.
+         set(q.active, nir_imm_false(b));
+@@ -254,12 +269,14 @@ struct Lowering {
+     }
+ 
+     void clear() {
+-        for (auto *v : {q.node, q.previous, q.depth, q.kept, q.instance, q.instanceNode, q.hitNode, q.hitInstance,
+-                        q.hitState, q.foundNode, q.foundState})
+-            set(v, imm(0));
++        for (auto *v : {q.node, q.previous, q.depth, q.kept, q.hitState, q.foundState}) set(v, imm(0));
++        // Nothing reads these before it wrote them: the states and counters above guard them.
++        // Undefined values cost no instructions and end the life of those of an earlier ray.
++        auto *undefined = nir_undef(b, 1, 32);
++        for (auto *v : {q.instance, q.instanceNode, q.hitNode, q.hitInstance}) set(v, undefined);
+         for (unsigned i = 0; i < stackEntries; ++i) {
+-            set(q.base[i], imm(0));
+-            set(q.children[i], imm(0));
++            set(q.base[i], undefined);
++            set(q.children[i], undefined);
+         }
+         if (q.tags.nested()) {
+             set(q.level, imm(0));
+@@ -395,9 +412,7 @@ struct Lowering {
+         auto *lost = nir_push_if(b, nir_ieq_imm(b, get(q.kept), 0));
+         {
+             // Test the parent again and look for the child after the finished one.
+-            auto *up = nir_imul_imm(b, get(q.previous), 4);
+-            auto *address = nir_isub(b, nir_pack_64_2x32(b, get(q.nodes)), nir_u2u64(b, nir_iadd_imm(b, up, 4)));
+-            auto *parent = load(address, imm(0), 1, 4);
++            auto *parent = load(before(get(q.nodes), nir_imul_imm(b, get(q.previous), 4)), imm(0), 1, 4, -4);
+             // Parents precede their children. Anything else is damaged memory and could loop forever.
+             auto *top = nir_push_if(b, nir_uge(b, parent, get(q.previous)));
+             set(q.active, nir_imm_false(b));
+@@ -461,13 +476,17 @@ struct Lowering {
+             set(q.level, nir_iadd_imm(b, level, 1));
+             set(q.inner, structure);
+             auto *offset = record(structure, id, offsetof(InstanceRecord, bvhOffset), 1);
+-            auto *header = nir_isub(b, nir_pack_64_2x32(b, nir_trim_vector(b, head, 2)),
+-                                    nir_u2u64(b, nir_iand_imm(b, offset, ~x1e_accel::instanceNested)));
++            auto *header = before(nir_trim_vector(b, head, 2), nir_iand_imm(b, offset, ~x1e_accel::instanceNested));
+             set(q.current, nir_unpack_64_2x32(b, header));
+             // Only the innermost instance has a say in opacity and facing.
+             options = nir_bcsel(b, any(offset, x1e_accel::instanceNested), imm(0), options);
+         }
+-        auto *origin = get(q.origin), *direction = get(q.direction);
++        // At the top level this is the ray of the world. Reading that one lets the ray of the instance
++        // take the registers of the old one, without copies on every other path of the loop. A shader
++        // small enough for 12 registers gets more copies instead.
++        const bool world = q.functions && !q.tags.nested();
++        auto *origin = get(world ? q.worldOrigin : q.origin);
++        auto *direction = get(world ? q.worldDirection : q.direction);
+         auto transform = [&](nir_def *v, bool point) {
+             nir_def *r[3];
+             for (unsigned i = 0; i < 3; ++i) {
+@@ -564,128 +583,117 @@ struct Lowering {
+         auto mul = [&](nir_def *x, nir_def *y) { return nir_fmul(b, x, y); };
+         auto sub = [&](nir_def *x, nir_def *y) { return nir_fsub(b, x, y); };
+         auto add = [&](nir_def *x, nir_def *y) { return nir_fadd(b, x, y); };
+-        auto *zero = nir_imm_float(b, 0), *one = nir_imm_float(b, 1);
+-        auto point = [&](nir_def *u) { return add(mul(add(mul(add(mul(c[3], u), c[2]), u), c[1]), u), c[0]); };
+-        auto *chord = xyz(add(add(c[1], c[2]), c[3]));
+-        auto tangent = [&](nir_def *u) {
+-            auto *v = xyz(add(mul(add(mul(nir_fmul_imm(b, c[3], 3), u), nir_fmul_imm(b, c[2], 2)), u), c[1]));
+-            // Control points that coincide leave the ends without a direction.
+-            return nir_bcsel(b, nir_flt(b, nir_fmul_imm(b, dot(chord, chord), 1e-8), dot(v, v)), v, chord);
++        auto *zero = nir_imm_float(b, 0);
++        auto *chord = xyz(add(add(c[1], c[2]), c[3])), *least = nir_fmul_imm(b, dot(chord, chord), 1e-8);
++        // The normal of a plane across the curve and its length. Control points that coincide leave
++        // the ends without a direction.
++        auto cut = [&](nir_def *v) {
++            auto *vv = dot(v, v), *fine = nir_flt(b, least, vv);
++            v = nir_bcsel(b, fine, v, chord);
++            vv = nir_fsqrt(b, nir_bcsel(b, fine, vv, dot(chord, chord)));
++            return nir_vec4(b, nir_channel(b, v, 0), nir_channel(b, v, 1), nir_channel(b, v, 2), vv);
+         };
+         // Start near the curve to keep the precision of distant rays.
+         auto *d = get(q.direction), *dd = dot(d, d);
+-        auto *shift = nir_fdiv(b, dot(sub(xyz(point(nir_imm_float(b, .5f))), get(q.origin)), d), dd);
++        auto *shift = nir_fdiv(b, dot(sub(xyz(c[0]), get(q.origin)), d), dd);
+         auto *o = add(get(q.origin), mul(d, shift));
+-        auto *best = nir_local_variable_create(b->impl, glsl_float_type(), "rt_curve_distance");
+-        auto *where = nir_local_variable_create(b->impl, glsl_float_type(), "rt_curve_u");
+-        auto *found = nir_local_variable_create(b->impl, glsl_bool_type(), "rt_curve_hit");
++        // Both roots of a piece go through the same vector instructions, the first where the ray
++        // enters and the second where it leaves. Code size matters: a shader with several calls
++        // soon outgrows the 16 KB instruction cache.
++        auto *f2 = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
++        auto *nearest = nir_local_variable_create(b->impl, f2, "rt_curve_distance");
++        auto *where = nir_local_variable_create(b->impl, f2, "rt_curve_u");
+         auto *entered = nir_local_variable_create(b->impl, glsl_bool_type(), "rt_curve_entered");
+-        auto *exit = nir_local_variable_create(b->impl, glsl_float_type(), "rt_curve_exit");
+-        auto *exitWhere = nir_local_variable_create(b->impl, glsl_float_type(), "rt_curve_exit_u");
+-        set(best, get(q.distance));
+-        set(exit, get(q.distance));
+-        set(where, zero);
+-        set(exitWhere, zero);
+-        set(found, nir_imm_false(b));
++        set(nearest, nir_replicate(b, get(q.distance), 2));
++        set(where, nir_imm_vec2(b, 0, 0));
+         set(entered, nir_imm_false(b));
+-        auto nearer = [&](nir_variable *to, nir_variable *at, nir_def *valid, nir_def *t, nir_def *u) {
+-            valid = nir_iand(b, valid, nir_iand(b, nir_flt(b, get(q.near), t), nir_flt(b, t, get(to))));
+-            set(to, nir_bcsel(b, valid, t, get(to)));
+-            set(at, nir_bcsel(b, valid, u, get(at)));
+-            return valid;
+-        };
+-        auto consider = [&](nir_def *valid, nir_def *t, nir_def *u, bool leaving = false) {
++        auto consider = [&](nir_def *valid, nir_def *t, nir_def *u) {
+             t = add(t, shift);
+-            if (leaving) {
+-                nearer(exit, exitWhere, valid, t, u);
+-                return;
+-            }
+-            set(entered, nir_ior(b, get(entered), valid));
+-            set(found, nir_ior(b, get(found), nearer(best, where, valid, t, u)));
++            set(entered, nir_ior(b, get(entered), nir_channel(b, valid, 0)));
++            valid = nir_iand(b, valid, nir_iand(b, nir_flt(b, get(q.near), t), nir_flt(b, t, get(nearest))));
++            set(nearest, nir_bcsel(b, valid, t, get(nearest)));
++            set(where, nir_bcsel(b, valid, u, get(where)));
+         };
+         auto *flat = any(shape, x1e_accel::shapeFlat);
+         auto *count = nir_umin(b, nir_ushr_imm(b, shape, x1e_accel::shapePieces), imm(x1e_accel::maxCurvePieces));
+         auto *width = nir_frcp(b, nir_u2f32(b, count));
+         auto *i = nir_local_variable_create(b->impl, glsl_uint_type(), "rt_piece");
+         auto *start = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 4), "rt_piece_start");
+-        auto *plane = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "rt_piece_plane");
++        auto *plane = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 4), "rt_piece_plane"); // and its length
+         set(i, imm(0));
+         set(start, c[0]);
+-        set(plane, tangent(zero));
++        set(plane, cut(xyz(c[1])));
+         auto *loop = nir_push_loop(b);
+-        auto *end = nir_push_if(b, nir_uge(b, get(i), count));
+-        nir_jump(b, nir_jump_break);
+-        nir_pop_if(b, end);
+         {
+-            auto *u0 = mul(nir_u2f32(b, get(i)), width), *u1 = mul(nir_u2f32(b, nir_iadd_imm(b, get(i), 1)), width);
+-            auto *p0 = get(start), *n0 = get(plane), *p1 = point(u1), *n1 = tangent(u1);
+-            auto *r0 = nir_channel(b, p0, 3), *k = sub(nir_channel(b, p1, 3), r0);
+-            auto *a = sub(xyz(p1), xyz(p0)), *w = sub(o, xyz(p0));
+-            auto *aa = dot(a, a), *dw = dot(d, w), *ww = dot(w, w), *da = dot(d, a), *wa = dot(w, a);
+-            // Take a point on the ray if it lies between both planes.
+-            auto piece = [&](nir_def *valid, nir_def *t, bool leaving) {
+-                auto *h = add(o, mul(d, t));
+-                auto *x = dot(sub(h, xyz(p0)), n0), *y = dot(sub(xyz(p1), h), n1);
+-                valid = nir_iand(b, valid, nir_iand(b, nir_fge(b, x, zero), nir_fge(b, y, zero)));
+-                auto *part = nir_fdiv(b, mul(x, nir_fsqrt(b, dot(n1, n1))),
+-                                      add(mul(x, nir_fsqrt(b, dot(n1, n1))), mul(y, nir_fsqrt(b, dot(n0, n0)))));
+-                consider(valid, t, add(u0, mul(part, sub(u1, u0))), leaving);
+-            };
+-            auto *ribbon = nir_push_if(b, flat);
++            // The point between two pieces, or one of the ends.
++            auto *p0 = get(start), *n0 = get(plane), *r0 = nir_channel(b, p0, 3), *w = sub(o, xyz(p0));
++            auto *dw = dot(d, w), *ww = dot(w, w);
++            auto *first = nir_ieq_imm(b, get(i), 0), *last = nir_uge(b, get(i), count);
++            auto *bits = nir_bcsel(b, last, imm(x1e_accel::shapeEndCap), imm(x1e_accel::shapeStartCap));
++            auto *cap = nir_iand_imm(b, nir_ushr(b, shape, bits), 3);
++            auto *some = nir_push_if(b, nir_iand(b, nir_ior(b, first, last), nir_ine_imm(b, cap, x1e_accel::capNone)));
+             {
+-                auto *den = nir_frcp(b, sub(mul(dd, aa), mul(da, da)));
+-                auto *along = mul(sub(mul(dd, wa), mul(da, dw)), den), *t = mul(sub(mul(da, wa), mul(aa, dw)), den);
+-                auto *gap = sub(add(w, mul(d, t)), mul(a, along)), *r = add(r0, mul(k, along));
+-                piece(nir_iand(b, nir_fge(b, r, zero), nir_fge(b, mul(r, r), dot(gap, gap))), t, false);
++                auto *rr = mul(r0, r0), *disc = sub(mul(dw, dw), mul(dd, sub(ww, rr)));
++                auto *middle = nir_fdiv(b, nir_fneg(b, dw), dd); // the ribbon ends in a half disk facing the ray
++                auto *side = dot(add(w, mul(d, middle)), xyz(n0));
++                auto *beyond = nir_bcsel(b, last, nir_flt(b, zero, side), nir_flt(b, side, zero));
++                auto *ball = nir_bcsel(b, flat, middle, sub(middle, nir_fdiv(b, nir_fsqrt(b, nir_fmax(b, disc, zero)), dd)));
++                auto *disk = nir_fneg(b, nir_fdiv(b, dot(w, xyz(n0)), dot(d, xyz(n0)))), *h = add(w, mul(d, disk));
++                auto *round = nir_ieq_imm(b, cap, x1e_accel::capSphere);
++                auto *valid = nir_bcsel(b, round, nir_iand(b, nir_fge(b, disc, zero), nir_ior(b, nir_inot(b, flat), beyond)),
++                                        nir_iand(b, nir_inot(b, flat), nir_fge(b, rr, dot(h, h))));
++                consider(nir_vec2(b, valid, nir_imm_false(b)), nir_replicate(b, nir_bcsel(b, round, ball, disk), 2),
++                         nir_replicate(b, nir_b2f32(b, last), 2));
+             }
+-            nir_push_else(b, ribbon);
+-            {
+-                // |w + t d|^2 - y^2 |a|^2 = r^2 with y, the position on the axis, and r linear in t.
+-                auto *y0 = nir_fdiv(b, wa, aa), *y1 = nir_fdiv(b, da, aa);
+-                auto *s0 = add(r0, mul(k, y0)), *s1 = mul(k, y1);
+-                auto *qa = sub(sub(dd, mul(y1, da)), mul(s1, s1)), *qb = sub(sub(dw, mul(y1, wa)), mul(s0, s1));
+-                auto *qc = sub(sub(ww, mul(y0, wa)), mul(s0, s0));
+-                auto *disc = sub(mul(qb, qb), mul(qa, qc)), *root = nir_fsqrt(b, nir_fmax(b, disc, zero));
+-                for (int sign : {-1, 1}) {
+-                    auto *t = nir_fdiv(b, sub(sign < 0 ? nir_fneg(b, root) : root, qb), qa);
+-                    piece(nir_iand(b, nir_fge(b, disc, zero), nir_fge(b, add(s0, mul(s1, t)), zero)), t, sign > 0);
+-                }
++            nir_pop_if(b, some);
++            auto *end = nir_push_if(b, last);
++            nir_jump(b, nir_jump_break);
++            nir_pop_if(b, end);
++
++            auto *next = nir_iadd_imm(b, get(i), 1);
++            auto *u0 = mul(nir_u2f32(b, get(i)), width);
++            auto *u1 = nir_bcsel(b, nir_ieq(b, next, count), nir_imm_float(b, 1), mul(nir_u2f32(b, next), width));
++            // Horner's scheme for the point and its derivative.
++            auto *h1 = add(mul(c[3], u1), c[2]), *h2 = add(mul(h1, u1), c[1]), *p1 = add(mul(h2, u1), c[0]);
++            auto *n1 = cut(add(mul(add(mul(xyz(c[3]), u1), xyz(h1)), u1), xyz(h2)));
++            auto *k = sub(nir_channel(b, p1, 3), r0), *a = sub(xyz(p1), xyz(p0));
++            auto *aa = dot(a, a), *da = dot(d, a), *wa = dot(w, a);
++            // |w + t d|^2 - y^2 |a|^2 = r^2 with y, the position on the axis, and r linear in t. A
++            // ribbon is met where the left side is smallest, if that is less than r^2 there.
++            auto *y0 = nir_fdiv(b, wa, aa), *y1 = nir_fdiv(b, da, aa);
++            auto *s0 = add(r0, mul(k, y0)), *s1 = mul(k, y1);
++            auto *f0 = nir_bcsel(b, flat, zero, s0), *f1 = nir_bcsel(b, flat, zero, s1);
++            auto *qa = sub(sub(dd, mul(y1, da)), mul(f1, f1)), *qb = sub(sub(dw, mul(y1, wa)), mul(f0, f1));
++            auto *qc = sub(sub(ww, mul(y0, wa)), mul(f0, f0));
++            auto *disc = sub(mul(qb, qb), mul(qa, qc));
++            auto *root = nir_fsqrt(b, nir_bcsel(b, flat, zero, nir_fmax(b, disc, zero)));
++            auto *t = nir_fdiv(b, sub(nir_vec2(b, nir_fneg(b, root), root), qb), qa), *radius = add(s0, mul(s1, t));
++            auto *rx = nir_channel(b, radius, 0), *tx = nir_channel(b, t, 0);
++            auto *close = nir_bcsel(b, flat, nir_fge(b, mul(rx, rx), add(mul(qb, tx), qc)), nir_fge(b, disc, zero));
++            auto *valid = nir_iand(b, nir_fge(b, radius, zero), nir_vec2(b, close, nir_iand(b, close, nir_inot(b, flat))));
++            // Take a point on the ray if it lies between both planes.
++            nir_def *x[3], *y[3];
++            for (unsigned axis = 0; axis < 3; ++axis) {
++                auto *h = add(nir_channel(b, o, axis), mul(nir_channel(b, d, axis), t));
++                x[axis] = mul(sub(h, nir_channel(b, p0, axis)), nir_channel(b, n0, axis));
++                y[axis] = mul(sub(nir_channel(b, p1, axis), h), nir_channel(b, n1, axis));
+             }
+-            nir_pop_if(b, ribbon);
++            auto *before = add(x[0], add(x[2], x[1])), *after = add(y[0], add(y[2], y[1]));
++            valid = nir_iand(b, valid, nir_iand(b, nir_fge(b, before, zero), nir_fge(b, after, zero)));
++            before = mul(before, nir_channel(b, n1, 3));
++            auto *part = nir_fdiv(b, before, add(before, mul(after, nir_channel(b, n0, 3))));
++            consider(valid, t, add(u0, mul(part, sub(u1, u0))));
+             set(start, p1);
+             set(plane, n1);
+-            set(i, nir_iadd_imm(b, get(i), 1));
++            set(i, next);
+         }
+         nir_pop_loop(b, loop);
+-        for (unsigned last = 0; last < 2; ++last) {
+-            auto *u = last ? one : zero, *p = point(u), *n = tangent(u), *r = nir_channel(b, p, 3), *w = sub(o, xyz(p));
+-            auto *cap = nir_iand_imm(b, nir_ushr_imm(b, shape, last ? x1e_accel::shapeEndCap : x1e_accel::shapeStartCap), 3);
+-            auto *dw = dot(d, w), *rr = mul(r, r);
+-            auto *round = nir_push_if(b, nir_ieq_imm(b, cap, x1e_accel::capSphere));
+-            {
+-                auto *disc = sub(mul(dw, dw), mul(dd, sub(dot(w, w), rr)));
+-                auto *t = nir_fdiv(b, nir_fneg(b, dw), dd); // the ribbon ends in a half disk facing the ray
+-                auto *side = dot(add(w, mul(d, t)), n);
+-                auto *beyond = last ? nir_flt(b, zero, side) : nir_flt(b, side, zero);
+-                t = nir_bcsel(b, flat, t, sub(t, nir_fdiv(b, nir_fsqrt(b, nir_fmax(b, disc, zero)), dd)));
+-                consider(nir_iand(b, nir_fge(b, disc, zero), nir_ior(b, nir_inot(b, flat), beyond)), t, u);
+-            }
+-            nir_pop_if(b, round);
+-            auto *disk = nir_push_if(b, nir_iand(b, nir_ieq_imm(b, cap, x1e_accel::capDisk), nir_inot(b, flat)));
+-            {
+-                auto *t = nir_fneg(b, nir_fdiv(b, dot(w, n), dot(d, n))), *h = add(w, mul(d, t));
+-                consider(nir_fge(b, rr, dot(h, h)), t, u);
+-            }
+-            nir_pop_if(b, disk);
+-        }
+-        auto *inside = nir_iand(b, get(entered), nir_flt(b, get(exit), get(best)));
+-        set(best, nir_bcsel(b, inside, get(exit), get(best)));
+-        set(where, nir_bcsel(b, inside, get(exitWhere), get(where)));
+-        set(found, nir_ior(b, get(found), inside));
++        auto *enter = nir_channel(b, get(nearest), 0), *leave = nir_channel(b, get(nearest), 1);
++        auto *inside = nir_iand(b, get(entered), nir_flt(b, leave, enter));
+         state = nir_ior_imm(b, nir_iand_imm(b, state, hitNonOpaque), hitLeaf | hitCurve);
+-        distance = get(best);
+-        barycentric = nir_vec2(b, get(where), zero);
+-        return get(found);
++        distance = nir_bcsel(b, inside, leave, enter);
++        barycentric = nir_vec2(b, nir_bcsel(b, inside, nir_channel(b, get(where), 1), nir_channel(b, get(where), 0)), zero);
++        return nir_flt(b, distance, get(q.distance));
+     }
+ 
+     // The hardware found a leaf. If it is a box, look what the box stands for and test that.
+@@ -703,13 +711,13 @@ struct Lowering {
+         {
+             auto *skip = get(q.skip);
+             auto *nodes = get(q.nodes);
+-            auto *info = load(nodes, nir_iadd_imm(b, nir_imul_imm(b, node, x1e_accel::nodeBytes), offsetof(LeafNode, shape)), 3, 4);
++            auto *info = node_words(nodes, node, offsetof(LeafNode, shape), 3);
+             auto *shape = nir_channel(b, info, 0), *kind = nir_iand_imm(b, shape, x1e_accel::shapeMask);
+             set(hit, nir_inot(b, any(skip, skipBoxes)));
+             auto *special = nir_push_if(b, nir_ine_imm(b, kind, 0));
+             {
+                 ShapeData s;
+-                s.header = nir_isub(b, nir_pack_64_2x32(b, nodes), nir_u2u64(b, nir_channel(b, info, 2)));
++                s.header = before(nodes, nir_channel(b, info, 2));
+                 s.offset = nir_channel(b, info, 1);
+                 if (q.tags.primitiveMotion) s.key = key(load(s.header, imm(offsetof(Header, motion)), 4, 4));
+                 auto test = [&](uint32_t which, uint32_t flag, auto body) {
+@@ -741,10 +749,10 @@ struct Lowering {
+ 
+     // Advance to the next candidate the shader has to judge. Without candidates every triangle is
+     // accepted and boxes are never reported, as Metal does without an intersection function table.
+-    nir_def *next(bool candidates) {
++    nir_def *next(bool candidates, bool active = false) {
+         auto *found = nir_local_variable_create(b->impl, glsl_bool_type(), "rt_found");
+         set(found, nir_imm_false(b));
+-        auto *gate = nir_push_if(b, get(q.active));
++        auto *gate = active ? nullptr : nir_push_if(b, get(q.active));
+         auto *loop = nir_push_loop(b);
+         auto *finished = nir_push_if(b, nir_ieq_imm(b, get(q.node), x1e_accel::invalidNode));
+         pop();
+@@ -763,7 +771,9 @@ struct Lowering {
+         auto *r = _nir_build_ray_intersection_ir3(b, 32, get(q.nodes), node, nir_vec(b, lanes, 8), get(q.flags));
+         auto *result = nir_iand_imm(b, nir_channel(b, r, 0), hitCurve - 1), *id = nir_channel(b, r, 1);
+ 
+-        auto *hit = nir_push_if(b, any(result, hitCount));
++        // Children follow their parent. Anything else is damaged memory and could loop forever.
++        auto *sane = nir_ior(b, any(result, hitLeaf), nir_ult(b, node, id));
++        auto *hit = nir_push_if(b, nir_iand(b, any(result, hitCount), sane));
+         auto *leaf = nir_push_if(b, any(result, hitLeaf));
+         {
+             nir_def *state = result; // a shape has its own, valid only in this branch
+@@ -782,7 +792,6 @@ struct Lowering {
+             if (candidates) {
+                 auto *ask = nir_push_if(b, any(state, hitNonOpaque | hitBox));
+                 auto *box = any(state, hitBox);
+-                set(q.foundNode, node);
+                 set(q.foundState, state);
+                 set(q.foundDistance, nir_bcsel(b, box, nir_imm_float(b, 0), distance));
+                 if (barycentrics()) set(q.foundBarycentric, nir_bcsel(b, box, nir_imm_vec2(b, 0, 0), barycentric));
+@@ -800,7 +809,6 @@ struct Lowering {
+         nir_push_else(b, leaf);
+         {
+             auto *children = nir_channel(b, r, 3);
+-            auto *sane = nir_push_if(b, nir_ult(b, node, id)); // children follow their parent
+             auto *down = nir_push_if(b, nir_ieq_imm(b, previous, x1e_accel::invalidNode));
+             {
+                 // Children come sorted by distance. The shift uses the low five bits only.
+@@ -816,7 +824,8 @@ struct Lowering {
+                 // Delight 6.1, find first 0-byte) and continue with the one below it. A child
+                 // that is no longer listed was cut off by a closer hit, and so are the rest.
+                 const uint32_t ones = 0x249249u << 8;
+-                auto *same = nir_ixor(b, nir_imul_imm(b, nir_isub(b, previous, id), ones), children);
++                auto *copies = nir_ishl_imm(b, nir_umul24(b, nir_isub(b, previous, id), imm(ones >> 8)), 8);
++                auto *same = nir_ixor(b, copies, children);
+                 auto *zero = nir_iand_imm(b, nir_iand(b, nir_iadd_imm(b, same, -int64_t(ones)), nir_inot(b, same)), ones << 2);
+                 auto *at = nir_find_lsb(b, zero);
+                 auto *offset = nir_iand_imm(b, nir_ushr(b, children, nir_iand_imm(b, nir_iadd_imm(b, at, -5), 31)), 7);
+@@ -825,12 +834,11 @@ struct Lowering {
+                 set(q.node, nir_bcsel(b, end, imm(x1e_accel::invalidNode), nir_iadd(b, id, offset)));
+             }
+             nir_pop_if(b, down);
+-            nir_pop_if(b, sane);
+         }
+         nir_pop_if(b, leaf);
+         nir_pop_if(b, hit);
+         nir_pop_loop(b, loop);
+-        nir_pop_if(b, gate);
++        if (gate) nir_pop_if(b, gate);
+         return get(found);
+     }
+ 
+@@ -893,9 +901,9 @@ struct Lowering {
+         nir_pop_if(b, end);
+         auto *id = at(h.ids, get(i)), *s = get(structure);
+         body(get(i), s, id);
+-        auto *nodes = nir_pack_64_2x32(b, record(s, id, 0, 2));
++        auto *nodes = record(s, id, 0, 2);
+         auto *offset = nir_iand_imm(b, record(s, id, offsetof(InstanceRecord, bvhOffset), 1), ~x1e_accel::instanceNested);
+-        set(structure, nir_unpack_64_2x32(b, nir_isub(b, nodes, nir_u2u64(b, offset))));
++        set(structure, nir_unpack_64_2x32(b, before(nodes, offset)));
+         set(i, nir_iadd_imm(b, get(i), 1));
+         nir_pop_loop(b, loop);
+     }
+@@ -925,16 +933,14 @@ struct Lowering {
+     nir_def *hit_header(const Hit &h) {
+         if (!q.tags.instancing) return nir_pack_64_2x32(b, get(q.structure));
+         auto *offset = hit_record(h, offsetof(InstanceRecord, bvhOffset), 1);
+-        return nir_isub(b, nir_pack_64_2x32(b, hit_nodes(h)), nir_u2u64(b, offset));
++        return before(hit_nodes(h), offset);
+     }
+-    nir_def *geometry_record(const Hit &h, nir_def *header) { // its offset from the header
+-        auto *records = load(header, imm(offsetof(Header, geometryOffset)), 1, 4);
+-        return nir_iadd(b, records, nir_imul_imm(b, node_word(hit_nodes(h), get(h.node), offsetof(LeafNode, geometryID)),
+-                                                 sizeof(GeometryRecord)));
++    nir_def *geometry_record(const Hit &h) { // its offset from the header
++        return nir_iadd_imm(b, nir_imul_imm(b, node_word(hit_nodes(h), get(h.node), offsetof(LeafNode, geometryID)),
++                                            sizeof(GeometryRecord)), x1e_accel::headerBytes);
+     }
+     nir_def *geometry_table_offset(const Hit &h) {
+-        auto *header = hit_header(h);
+-        return load(header, nir_iadd_imm(b, geometry_record(h, header), offsetof(GeometryRecord, functionTableOffset)), 1, 4);
++        return node_word(hit_nodes(h), get(h.node), offsetof(LeafNode, functionTableOffset));
+     }
+     nir_def *instance_table_offset(const Hit &h) {
+         return hit_record(h, offsetof(InstanceRecord, functionTableOffset), 1);
+@@ -942,7 +948,7 @@ struct Lowering {
+     nir_def *primitive_data(const Hit &h) {
+         return if_hit(h, [&]() -> nir_def * {
+             auto *header = hit_header(h);
+-            auto *data = load(header, nir_iadd_imm(b, geometry_record(h, header), offsetof(GeometryRecord, primitiveDataOffset)), 2, 4);
++            auto *data = load(header, geometry_record(h), 2, 4, offsetof(GeometryRecord, primitiveDataOffset));
+             auto *start = nir_channel(b, data, 0);
+             auto *id = node_word(hit_nodes(h), get(h.node), offsetof(LeafNode, id));
+             auto *bytes = nir_iadd(b, start, nir_imul(b, id, nir_channel(b, data, 1)));
+@@ -1281,6 +1287,7 @@ bool lower(nir_builder &builder, State &state, const std::string &name, const st
+         if (!decode_ray(b, name, args, 0, tags, true, ray, call, error)) return false;
+         Query *query = new_query(state, tags);
+         query->curves = call.curves;
++        query->functions = call.table != 0;
+         Lowering l{b, *query};
+         l.allocate();
+         l.reset(ray, call.table && call.boxes);
+diff --git a/objc/NativeAdrenoMetalV2/X1ERayTracing.hpp b/objc/NativeAdrenoMetalV2/X1ERayTracing.hpp
+--- a/objc/NativeAdrenoMetalV2/X1ERayTracing.hpp
++++ b/objc/NativeAdrenoMetalV2/X1ERayTracing.hpp
+@@ -349,23 +349,34 @@ static BOOL mapSource(NMV2DeviceState *st, const Source &s, const void **pointer
+     return YES;
+ }
+ 
++// Structures in the order they were met, each one once.
++struct References {
++    NSMutableArray<NMV2AccelerationStructure *> *found = [NSMutableArray array];
++    std::unordered_set<const void *> seen;
++};
++
+ struct Resolve {
+     NMV2DeviceState *st;
+     const Input *input;
+-    NSMutableArray<NMV2AccelerationStructure *> *found;
++    References references;
+     NSString *error = nil;
++    std::unordered_map<uint64_t, x1e_accel::PrimitiveReference> known; // by key
+ };
+ 
+ // Structures are reachable through nested ones as well.
+-static void addReference(NSMutableArray *all, NMV2AccelerationStructure *as) {
+-    if ([all indexOfObjectIdenticalTo:as] != NSNotFound) return;
+-    [all addObject:as];
++static void addReference(References &r, NMV2AccelerationStructure *as) {
++    if (!r.seen.insert((__bridge const void *)as).second) return;
++    [r.found addObject:as];
+     for (NMV2AccelerationStructure *inner in [as _references])
+-        if ([all indexOfObjectIdenticalTo:inner] == NSNotFound) [all addObject:inner];
++        if (r.seen.insert((__bridge const void *)inner).second) [r.found addObject:inner];
+ }
+ 
+ static bool resolve(void *context, uint64_t key, x1e_accel::PrimitiveReference *out) {
+     Resolve &r = *static_cast<Resolve *>(context);
++    if (const auto k = r.known.find(key); k != r.known.end()) {
++        *out = k->second;
++        return true;
++    }
+     NMV2AccelerationStructure *as = nil;
+     if (r.input->indirect) {
+         if (!key) return false; // a null reference leaves the instance inactive
+@@ -390,8 +401,8 @@ static bool resolve(void *context, uint64_t key, x1e_accel::PrimitiveReference *
+         *out = {};
+         return true;
+     }
+-    addReference(r.found, as);
+-    *out = {data, bytes};
++    addReference(r.references, as);
++    *out = r.known[key] = {data, bytes};
+     return true;
+ }
+ 
+@@ -511,7 +522,7 @@ static NSString *run(NMV2DeviceState *st, Input &in, NMV2AccelerationStructure *
+             return @"the motion transforms are not accessible";
+         if (!mapSource(st, in.instanceData, &d.instances, &d.instanceBytes) || (d.instanceCount && !d.instances))
+             return @"the instance descriptor buffer is missing";
+-        Resolve context{st, &in, [NSMutableArray array]};
++        Resolve context{st, &in};
+         d.resolve = resolve;
+         d.context = &context;
+         // The builder checks the pointer even when there is nothing to read.
+@@ -521,7 +532,7 @@ static NSString *run(NMV2DeviceState *st, Input &in, NMV2AccelerationStructure *
+                         : x1e_accel::buildInstance(d, dst.cpu_ptr, dstBytes, dst.gpu_va);
+         if (context.error) return context.error;
+         @synchronized(destination) {
+-            NSMutableArray *all = [context.found mutableCopy];
++            NSMutableArray *all = [context.references.found mutableCopy];
+             [all removeObjectIdenticalTo:destination];
+             if (in.indirect) destination->_references = all;
+         }
+@@ -766,12 +777,12 @@ static NMV2IntersectionFunctionTable *nm_rt_as_table(id object) {
+         if (as) [self _retain:as->_storage];
+     }
+     if (input->instance && !input->indirect) {
+-        NSMutableArray *references = [NSMutableArray array];
++        nm_rt::References references;
+         for (id object in input->structures) {
+             NMV2AccelerationStructure *as = nm_rt::asStructure(object);
+             if (as && as != destination) nm_rt::addReference(references, as);
+         }
+-        nm_rt::setReferences(destination, references);
++        nm_rt::setReferences(destination, references.found);
+     } else {
+         // Indirect builds find their references when they run; other structures have none.
+         nm_rt::setReferences(destination, source ? [source _references] : nil);
