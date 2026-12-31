@@ -127,7 +127,7 @@ fi
 
 # Later geometry changes touch earlier hunks. Find the last fully applied
 # layer before advancing a previous build, and let git check each new patch.
-geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics mip-stores pull-interpolation layer-strides amplification msaa-arrays layered-fetch sample-positions no-targets volume icb copy-order gpu-icb gradients compute-strides functions dynamic-libraries archives raster-order indexed-icb icb-bindings icb-pipelines compute-grids compute-bindings icb-patches mutable-arguments matrix-groups cube-faces sampler-limits texel-bounds texel-pairs mesh tile imageblock fragment-block tile-memory stage-archives short-loops compute-ops gl-compat upstream-1230 metal3 format-views rate-map memoryless vertex-icb raytracing function-identity depth-views tile-shading packed-store rt-speed)
+geometry=(patch-draw stage-input patch-domains control-points indirect-patches barycentrics mip-stores pull-interpolation layer-strides amplification msaa-arrays layered-fetch sample-positions no-targets volume icb copy-order gpu-icb gradients compute-strides functions dynamic-libraries archives raster-order indexed-icb icb-bindings icb-pipelines compute-grids compute-bindings icb-patches mutable-arguments matrix-groups cube-faces sampler-limits texel-bounds texel-pairs mesh tile imageblock fragment-block tile-memory stage-archives short-loops compute-ops gl-compat upstream-1230 metal3 format-views rate-map memoryless vertex-icb raytracing function-identity depth-views tile-shading packed-store rt-speed depth16-stencil)
 applied=0
 for ((i=${#geometry[@]}; i > 0; i--)); do
   patch="$WORK/patches/NativeMetal-x1e-${geometry[i-1]}.patch"

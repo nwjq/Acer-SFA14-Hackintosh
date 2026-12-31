@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Tile work inside render passes that carry more than color: visibility queries, separate depth and stencil
 // attachments, load actions, and several tile functions in a row;
-// and which threads share a quad. The expected values are computed here.
+// which threads share a quad; and a pass with layers after one without. The expected values are computed here.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <array>
@@ -15,6 +15,10 @@ struct Image { half4 c [[color(0)]]; };
 struct Args { float depth; uint value; };
 vertex float4 vs(uint i [[vertex_id]], constant Args &a [[buffer(0)]]) {
     return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, a.depth, 1);
+}
+struct Layer { float4 p [[position]]; uint layer [[render_target_array_index]]; };
+vertex Layer vs_layer(uint i [[vertex_id]], uint layer [[instance_id]], constant Args &a [[buffer(0)]]) {
+    return {float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, a.depth, 1), layer + 1};
 }
 fragment half4 fs(constant Args &a [[buffer(0)]]) { return half4(a.value / 255.h, 0, 0, 1); }
 // Every tile function adds a step to green and keeps the rest.
@@ -308,6 +312,52 @@ static bool order(bool fragment, int kind) {
     });
 }
 
+// A plain pass and then one with layers on the same texture, which starts at the same address. Each layer keeps its draw.
+static bool layersAfterPlain(bool clear) {
+    auto p = [MTLRenderPipelineDescriptor new];
+    p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    p.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+    p.fragmentFunction = [library newFunctionWithName:@"fs"];
+    id<MTLRenderPipelineState> pipe[2];
+    for (int i = 0; i < 2; ++i) {
+        p.vertexFunction = [library newFunctionWithName:i ? @"vs_layer" : @"vs"];
+        pipe[i] = [device newRenderPipelineStateWithDescriptor:p error:nil];
+    }
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    d.textureType = MTLTextureType2DArray;
+    d.arrayLength = 3;
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> color = [device newTextureWithDescriptor:d];
+    id<MTLBuffer> out = [device newBufferWithLength:256 * H * 3 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (int i = 0; i < 3; ++i) { // clear all layers, draw into the first, draw into the others
+        auto rp = pass(color, i == 0 || (i == 1 && clear) ? MTLLoadActionClear : MTLLoadActionLoad);
+        if (i != 1) rp.renderTargetArrayLength = 3;
+        auto e = [cb renderCommandEncoderWithDescriptor:rp];
+        if (i) {
+            [e setRenderPipelineState:pipe[i == 2]];
+            const Args a = {0, uint32_t(i == 1 ? 50 : 100)};
+            [e setVertexBytes:&a length:sizeof a atIndex:0];
+            [e setFragmentBytes:&a length:sizeof a atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:i == 2 ? 2 : 1];
+        }
+        [e endEncoding];
+    }
+    auto b = [cb blitCommandEncoder];
+    for (int i = 0; i < 3; ++i)
+        [b copyFromTexture:color sourceSlice:i sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
+                  toBuffer:out destinationOffset:256 * H * i destinationBytesPerRow:256 destinationBytesPerImage:256 * H];
+    [b endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    int wrong = cb.status != MTLCommandBufferStatusCompleted;
+    for (int i = 0; i < 3; ++i)
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) wrong += ((uint8_t *)out.contents)[256 * (H * i + y) + 4 * x] != (i ? 100 : 50);
+    return !wrong;
+}
+
 static bool resources(bool fragment, bool incremental) {
     NSError *error = nil;
     auto t = [MTLTileRenderPipelineDescriptor new];
@@ -411,6 +461,7 @@ int main() {
             check("quads", n[0], n[1], quads(n[0], n[1], n[0], n[1]));
             for (int w = 4; w < 32; w *= 2) check("quads", n[0], w, quads(n[0], n[1], w, MIN(w, n[1])));
         }
+        for (int clear = 0; clear < 2; ++clear) check("layers after a plain pass", clear, 0, layersAfterPlain(clear));
         for (int f = 0; f < 6; ++f) {
             samples = 1 << (f / 2);
             for (int a = 0; a < 2; ++a) check("visibility", f, a, visibility(f & 1, a));

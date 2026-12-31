@@ -2,6 +2,7 @@
 // clang++ -std=c++20 -fobjc-arc -framework Metal -framework Foundation depth_copies.mm -o depth_copies
 // Blits between depth and stencil textures with several levels and layers: whole textures, single subresources,
 // regions, and through buffers. Every destination is compared with a copy of the same operation made by the CPU.
+// Also Depth16Unorm next to Stencil8, which the driver has to emulate, and copies at the start of a command buffer whose next pass draws with a depth buffer: both use the render caches.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <functional>
 #include <vector>
+#include <unistd.h>
 
 static NSString *const kSource = @R"(
 #include <metal_stdlib>
@@ -24,6 +26,11 @@ kernel void read_stencil(texture2d_array<uint> t [[texture(0)]], constant uint2 
 struct Vertex { float4 position [[position]]; };
 vertex Vertex cover(uint i [[vertex_id]], constant float &depth [[buffer(0)]]) {
     return {float4(float2((i << 1) & 2, i & 2) * 2 - 1, depth, 1)};
+}
+fragment float4 white() { return 1; }
+struct LayerVertex { float4 position [[position]]; uint layer [[render_target_array_index]]; };
+vertex LayerVertex cover_layer(uint i [[vertex_id]], uint layer [[instance_id]], constant float &depth [[buffer(0)]]) {
+    return {float4(float2((i << 1) & 2, i & 2) * 2 - 1, depth, 1), layer};
 }
 )";
 
@@ -284,6 +291,280 @@ static void run(const char *name, MTLPixelFormat format, unsigned width, unsigne
     printf("%s %s %ux%u, %u levels\n", failures == before ? "PASS" : "FAIL", name, width, height, levels);
 }
 
+// The copied pixels are still in the color cache when the pass fills the depth cache.
+static void copyThenDepthPass(const char *name, MTLPixelFormat format, id<MTLLibrary> library) {
+    const int before = failures;
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = [library newFunctionWithName:@"cover"];
+    p.fragmentFunction = [library newFunctionWithName:@"white"];
+    p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    p.depthAttachmentPixelFormat = format;
+    if (stencilled(format)) p.stencilAttachmentPixelFormat = format;
+    id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:p error:nil];
+    MTLDepthStencilDescriptor *s = [MTLDepthStencilDescriptor new];
+    s.depthWriteEnabled = YES;
+    s.depthCompareFunction = MTLCompareFunctionLess;
+    id<MTLDepthStencilState> state = [device newDepthStencilStateWithDescriptor:s];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:1024 height:640
+                                                                            mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> depth = [device newTextureWithDescriptor:d];
+    d.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.height = 200;
+    d.storageMode = MTLStorageModeShared;  // a linear color target keeps the pass out of tile memory
+    id<MTLTexture> target = [device newTextureWithDescriptor:d];
+    auto pass = [&](id<MTLCommandBuffer> commands, MTLLoadAction load, float z) {
+        MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor];
+        r.colorAttachments[0].texture = target;
+        r.colorAttachments[0].loadAction = load;
+        r.colorAttachments[0].storeAction = MTLStoreActionStore;
+        r.renderTargetWidth = target.width;
+        r.renderTargetHeight = target.height;
+        r.depthAttachment.texture = depth;
+        r.depthAttachment.loadAction = load;
+        r.depthAttachment.storeAction = MTLStoreActionStore;
+        if (stencilled(format)) {
+            r.stencilAttachment.texture = depth;
+            r.stencilAttachment.loadAction = load;
+            r.stencilAttachment.storeAction = MTLStoreActionStore;
+        }
+        id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:r];
+        [e setRenderPipelineState:pipeline];
+        [e setDepthStencilState:state];
+        [e setVertexBytes:&z length:sizeof z atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+    };
+    const unsigned sizes[][2] = {{100, 48}, {256, 256}, {640, 360}};
+    for (const auto &size : sizes)
+        for (MTLStorageMode mode : {MTLStorageModePrivate, MTLStorageModeShared}) {
+            const unsigned w = size[0], h = size[1], row = (w * 4 + 255) & ~255u;
+            MTLTextureDescriptor *c = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                        width:w height:h mipmapped:NO];
+            c.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            c.storageMode = mode;
+            id<MTLTexture> color = [device newTextureWithDescriptor:c];
+            id<MTLBuffer> from = [device newBufferWithLength:row * h options:MTLResourceStorageModeShared];
+            id<MTLBuffer> back = [device newBufferWithLength:row * h options:MTLResourceStorageModeShared];
+            auto pixel = [&](unsigned x, unsigned y) { return 0xff000001u + x * 3 + y * 1031; };
+            for (unsigned y = 0; y < h; ++y)
+                for (unsigned x = 0; x < w; ++x) ((uint32_t *)from.contents)[y * row / 4 + x] = pixel(x, y);
+            id<MTLCommandBuffer> first = [queue commandBuffer];
+            pass(first, MTLLoadActionClear, 0.75f);
+            if (!finish(first, "first pass")) continue;
+            usleep(3000);  // the GPU loses its registers when it goes idle
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> e = [commands blitCommandEncoder];
+            [e copyFromBuffer:from sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row * h
+                   sourceSize:MTLSizeMake(w, h, 1) toTexture:color destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [e endEncoding];
+            pass(commands, MTLLoadActionLoad, 0.5f);
+            e = [commands blitCommandEncoder];
+            [e copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(w, h, 1) toBuffer:back destinationOffset:0 destinationBytesPerRow:row
+      destinationBytesPerImage:row * h];
+            [e endEncoding];
+            if (!finish(commands, "copy and pass")) continue;
+            unsigned wrong = 0;
+            for (unsigned y = 0; y < h; ++y)
+                for (unsigned x = 0; x < w; ++x) wrong += ((uint32_t *)back.contents)[y * row / 4 + x] != pixel(x, y);
+            ++checks;
+            if (wrong) {
+                ++failures;
+                printf("  %s: %u pixels of a %s %ux%u copy are wrong after a depth pass\n", name, wrong,
+                       mode == MTLStorageModePrivate ? "private" : "shared", w, h);
+            }
+        }
+    printf("%s %s, copy before a depth pass\n", failures == before ? "PASS" : "FAIL", name);
+}
+
+// Two passes on a level of a D16 and an S8 texture. The first writes depth .5 and stencil 1 on the left half, the second
+// keeps both, adds 1 where the stencil is 1 and the depth passes, and moves the depth of the lower part.
+static void depth16WithStencil(id<MTLLibrary> library, unsigned samples, unsigned level, unsigned layers, bool memoryless) {
+    const int before = failures;
+    const unsigned w = 36, h = 64, slice = layers > 1 ? 0 : 2;
+    auto texture = [&](MTLPixelFormat format, bool multi) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+        d.textureType = multi ? layers > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample : MTLTextureType2DArray;
+        d.pixelFormat = format;
+        d.width = multi ? w : w << level;
+        d.height = multi ? h : h << level;
+        d.mipmapLevelCount = multi ? 1 : level + 2;
+        d.arrayLength = multi ? layers : 3;
+        d.sampleCount = multi ? samples : 1;
+        d.usage = MTLTextureUsageRenderTarget;
+        d.storageMode = memoryless && format == MTLPixelFormatDepth16Unorm ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+        return [device newTextureWithDescriptor:d];
+    };
+    const bool multi = samples > 1;
+    id<MTLTexture> depth = texture(MTLPixelFormatDepth16Unorm, multi), stencil = texture(MTLPixelFormatStencil8, multi);
+    id<MTLTexture> depthOut = multi ? texture(MTLPixelFormatDepth16Unorm, false) : depth;
+    id<MTLTexture> stencilOut = multi ? texture(MTLPixelFormatStencil8, false) : stencil;
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = [library newFunctionWithName:@"cover_layer"];
+    p.depthAttachmentPixelFormat = MTLPixelFormatDepth16Unorm;
+    p.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+    p.rasterSampleCount = samples;
+    p.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+    id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:p error:nil];
+    auto state = [&](MTLCompareFunction compare) {
+        MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+        d.depthCompareFunction = MTLCompareFunctionLess;
+        d.depthWriteEnabled = YES;
+        d.frontFaceStencil.stencilCompareFunction = compare;
+        d.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationIncrementWrap;
+        d.backFaceStencil = d.frontFaceStencil;
+        return [device newDepthStencilStateWithDescriptor:d];
+    };
+    auto draw = [&](id<MTLRenderCommandEncoder> e, float z, unsigned x, unsigned y, unsigned dw, unsigned dh) {
+        [e setVertexBytes:&z length:sizeof z atIndex:0];
+        [e setScissorRect:MTLScissorRect{x, y, dw, dh}];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:layers];
+    };
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> e = nil;
+    for (int second = 0; second < 2; ++second) {
+        if (!e || !memoryless) {
+            MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor];
+            const bool last = second || memoryless;
+            for (MTLRenderPassAttachmentDescriptor *a : {(MTLRenderPassAttachmentDescriptor *)r.depthAttachment,
+                                                         (MTLRenderPassAttachmentDescriptor *)r.stencilAttachment}) {
+                const bool z = a == r.depthAttachment;
+                a.texture = z ? depth : stencil;
+                a.level = multi ? 0 : level;
+                a.slice = multi ? 0 : slice;
+                a.loadAction = second ? MTLLoadActionLoad : MTLLoadActionClear;
+                a.storeAction = z && memoryless ? MTLStoreActionDontCare : MTLStoreActionStore;
+                if (multi && last && !(z && memoryless)) {
+                    a.storeAction = MTLStoreActionMultisampleResolve;
+                    a.resolveTexture = z ? depthOut : stencilOut;
+                    a.resolveLevel = level;
+                    a.resolveSlice = slice;
+                }
+            }
+            r.depthAttachment.clearDepth = 1;
+            r.stencilAttachment.clearStencil = 0;
+            if (layers > 1) r.renderTargetArrayLength = layers;
+            e = [commands renderCommandEncoderWithDescriptor:r];
+            [e setRenderPipelineState:pipeline];
+        }
+        [e setDepthStencilState:state(second ? MTLCompareFunctionEqual : MTLCompareFunctionAlways)];
+        [e setStencilReferenceValue:1];
+        if (!second) draw(e, .5f, 0, 0, w / 2, h);
+        else draw(e, .75f, 0, 0, w, h / 4), draw(e, .25f, 0, h / 2, w, h / 2); // the first is behind
+        if (second || !memoryless) [e endEncoding];
+    }
+    const unsigned count = layers > 1 ? layers : 1, zrow = 256, srow = 256;
+    id<MTLBuffer> z = [device newBufferWithLength:zrow * h * count options:MTLResourceStorageModeShared];
+    id<MTLBuffer> s = [device newBufferWithLength:srow * h * count options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+    for (unsigned i = 0; i < count; ++i) {
+        if (!memoryless)
+            [b copyFromTexture:depthOut sourceSlice:slice + i sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(w, h, 1) toBuffer:z destinationOffset:zrow * h * i destinationBytesPerRow:zrow
+      destinationBytesPerImage:zrow * h];
+        [b copyFromTexture:stencilOut sourceSlice:slice + i sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(w, h, 1) toBuffer:s destinationOffset:srow * h * i destinationBytesPerRow:srow
+  destinationBytesPerImage:srow * h];
+    }
+    [b endEncoding];
+    if (!finish(commands, "D16 with S8")) return;
+    unsigned badDepth = 0, badStencil = 0;
+    for (unsigned i = 0; i < count; ++i)
+        for (unsigned y = 0; y < h; ++y)
+            for (unsigned x = 0; x < w; ++x) {
+                const bool left = x < w / 2, low = y >= h / 2;
+                const float want = !left ? 1 : low ? .25f : .5f;
+                const uint16_t gotZ = ((uint16_t *)z.contents)[(i * h + y) * zrow / 2 + x];
+                badDepth += !memoryless && fabsf(gotZ / 65535.f - want) > 1.5f / 65535;
+                badStencil += ((uint8_t *)s.contents)[(i * h + y) * srow + x] != (left ? low ? 2 : 1 : 0);
+            }
+    ++checks;
+    if (badDepth || badStencil) ++failures;
+    printf("%s D16 with S8, %u samples, level %u, %u layers%s: %u depth, %u stencil values wrong\n",
+           failures == before ? "PASS" : "FAIL", samples, level, layers, memoryless ? ", memoryless" : "", badDepth, badStencil);
+}
+
+// A multisample texture is copied as a whole. Half of it has other values than the rest.
+static void multisampleCopy(const char *name, MTLPixelFormat format, id<MTLLibrary> library, unsigned samples) {
+    const unsigned w = 100, h = 60;
+    const bool hasDepth = format != MTLPixelFormatStencil8, hasStencil = stencilled(format) || !hasDepth;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    d.textureType = MTLTextureType2DMultisample;
+    d.sampleCount = samples;
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> from = [device newTextureWithDescriptor:d], to = [device newTextureWithDescriptor:d];
+    d.textureType = MTLTextureType2D;
+    d.sampleCount = 1;
+    id<MTLTexture> out = [device newTextureWithDescriptor:d];
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = [library newFunctionWithName:@"cover"];
+    if (hasDepth) p.depthAttachmentPixelFormat = format;
+    if (hasStencil) p.stencilAttachmentPixelFormat = format;
+    p.rasterSampleCount = samples;
+    MTLDepthStencilDescriptor *s = [MTLDepthStencilDescriptor new];
+    s.depthWriteEnabled = hasDepth;
+    s.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+    s.backFaceStencil = s.frontFaceStencil;
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    for (int resolve = 0; resolve < 2; ++resolve) {
+        MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor];
+        for (int plane = 0; plane < 2; ++plane) {
+            if (!(plane ? hasStencil : hasDepth)) continue;
+            MTLRenderPassAttachmentDescriptor *a = plane ? (MTLRenderPassAttachmentDescriptor *)r.stencilAttachment : r.depthAttachment;
+            a.texture = resolve ? to : from;
+            a.loadAction = resolve ? MTLLoadActionLoad : MTLLoadActionClear;
+            a.storeAction = resolve ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
+            if (resolve) a.resolveTexture = out;
+        }
+        r.depthAttachment.clearDepth = 0.75;
+        r.stencilAttachment.clearStencil = 9;
+        id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:r];
+        if (!resolve) {
+            const float z = 0.25f;
+            [e setRenderPipelineState:[device newRenderPipelineStateWithDescriptor:p error:nil]];
+            [e setDepthStencilState:[device newDepthStencilStateWithDescriptor:s]];
+            [e setStencilReferenceValue:200];
+            [e setVertexBytes:&z length:sizeof z atIndex:0];
+            [e setScissorRect:MTLScissorRect{0, 0, w / 2, h}];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [e endEncoding];
+        if (resolve) break;
+        id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+        [b copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                 toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+    }
+    const unsigned row = 512, bytes = format == MTLPixelFormatDepth16Unorm ? 2 : 4;
+    id<MTLBuffer> z = [device newBufferWithLength:row * h options:MTLResourceStorageModeShared];
+    id<MTLBuffer> st = [device newBufferWithLength:row * h options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+    for (int plane = 0; plane < 2; ++plane)
+        if (plane ? hasStencil : hasDepth)
+            [b copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                      toBuffer:plane ? st : z destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h
+                       options:!stencilled(format) ? MTLBlitOptionNone
+                               : plane ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil];
+    [b endEncoding];
+    if (!finish(commands, name)) return;
+    unsigned wrong = 0;
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x) {
+            const bool left = x < w / 2;
+            const uint8_t *at = (const uint8_t *)z.contents + y * row + x * bytes;
+            const float got = bytes == 2 ? *(const uint16_t *)at / 65535.f : *(const float *)at;
+            if (hasDepth) wrong += fabsf(got - (left ? .25f : .75f)) > 1.f / 65535;
+            if (hasStencil) wrong += ((uint8_t *)st.contents)[y * row + x] != (left ? 200 : 9);
+        }
+    ++checks;
+    if (wrong) ++failures;
+    printf("%s %s, copy of %u samples: %u values wrong\n", wrong ? "FAIL" : "PASS", name, samples, wrong);
+}
+
 int main() {
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
@@ -303,7 +584,16 @@ int main() {
             @autoreleasepool { run(f.name, f.format, 64, 64, 1); }
             @autoreleasepool { run(f.name, f.format, 64, 64, 4); }
             @autoreleasepool { run(f.name, f.format, 129, 97, 4); }
+            @autoreleasepool { multisampleCopy(f.name, f.format, library, 2); }
+            @autoreleasepool { multisampleCopy(f.name, f.format, library, 4); }
+            @autoreleasepool { copyThenDepthPass(f.name, f.format, library); }
         }
+        @autoreleasepool { multisampleCopy("S8", MTLPixelFormatStencil8, library, 4); }
+        for (unsigned samples : {1u, 4u})
+            for (unsigned level : {0u, 1u})
+                for (unsigned layers : {1u, 3u})
+                    for (bool memoryless : {false, true})
+                        @autoreleasepool { depth16WithStencil(library, samples, level, layers, memoryless); }
         printf("checks=%d failures=%d\n", checks, failures);
         return failures ? 1 : 0;
     }

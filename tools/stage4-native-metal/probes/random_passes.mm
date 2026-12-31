@@ -6,6 +6,7 @@
 // few textures that later passes sample, which exercises the cache tracking between them.
 // Features: d depth, e depth + stencil, b blit, c compute, s shared textures, k discard, p partial load, m several
 // command buffers, a sample other textures, u CPU upload. Lower the operation limit to narrow a failing seed down.
+// LOG=1 lists the operations, SKIP=mask leaves operations out, SKIP_DRAWS=mask leaves draws of the last one out.
 #include <initializer_list>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,9 @@ static id<MTLDepthStencilState> ds[4][2];
 static id<MTLComputePipelineState> cp;
 static MTLPixelFormat gDF = MTLPixelFormatDepth32Float;
 static bool gS = false;
+static uint32_t bits(const char *name) { return getenv(name) ? (uint32_t)strtoul(getenv(name), 0, 0) : 0; }
+static const bool gLog = getenv("LOG");
+static const uint32_t gSkip = bits("SKIP"), gSkipDraws = bits("SKIP_DRAWS");
 static const MTLPixelFormat fmts[3] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm, MTLPixelFormatR8Unorm};
 static const char *src = R"(#include <metal_stdlib>
 using namespace metal;
@@ -159,9 +163,11 @@ static int run(uint64_t seed, const char *feat, int limit) {
     auto col = [&](const Tex &t, uint32_t c) { return t.bpp == 1 ? (c & 0xff) | 0xff000000u : c; };
     for (int o = 0; o < ops; o++) {
         Rng R = sub(seed, o, 0);
+        if (o < 32 && (gSkip >> o & 1)) continue;
         int kind = R.r(0, 99);
         const int ti = R.r(0, nt - 1);
         Tex &t = T[ti];
+        if (gLog) printf("op %d kind %d T%d %dx%d bpp %d shared %d\n", o, kind, ti, t.w, t.h, t.bpp, t.shared);
         if (kind < 60) {
             const bool full = R.p(35);
             const uint32_t cc = rgba(R.r(0, 255), R.r(0, 255), R.r(0, 255), 255);
@@ -203,12 +209,16 @@ static int run(uint64_t seed, const char *feat, int limit) {
                 for (int y = 0; y < z->h; y++)
                     for (int x = 0; x < z->w; x++)
                         if (x >= t.w || y >= t.h) z->m[y * z->w + x] = -9; // outside the pass: do not rely on it
+            if (gLog)
+                printf("  pass color %s depth Z%d %s %.1f stencil %d\n", clr ? "clear" : "load", zi, zc ? "clear" : "load", zcv,
+                       (int)r.stencilAttachment.loadAction);
             id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:r];
             const int nd = R.r(1, 9);
             int pi = t.bpp == 1 ? 2 : t.bgra;
 
             for (int j = 0; j < nd; j++) {
                 Rng R = sub(seed, o, j + 1);
+                if (o == limit - 1 && j < 32 && (gSkipDraws >> j & 1)) continue;
                 Box b = rnd(R, t.w, t.h);
                 const int fn = R.r(0, 3);
                 const bool zw = R.p(70);
@@ -241,6 +251,9 @@ static int run(uint64_t seed, const char *feat, int limit) {
                                 break;
                             }
                 if (!ok) continue;
+                if (gLog)
+                    printf("  draw %d,%d..%d,%d scissor %d,%d..%d,%d fn %d zw %d z %d/16 kill %d src T%d\n", b.x0, b.y0, b.x1,
+                           b.y1, s.x0, s.y0, s.x1, s.y1, fn, zw, zz, kl, si);
                 [e setRenderPipelineState:ps[pi][z != 0]];
                 if (z) [e setDepthStencilState:ds[fn][zw]];
                 [e setScissorRect:MTLScissorRect{(NSUInteger)s.x0, (NSUInteger)s.y0, (NSUInteger)(s.x1 - s.x0),

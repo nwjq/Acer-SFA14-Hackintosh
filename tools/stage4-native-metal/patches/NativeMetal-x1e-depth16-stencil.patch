@@ -1,0 +1,70 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -336,9 +336,9 @@ private:
+         return post_barrier_reserve();
+     }
+     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
+-    static constexpr uint32_t kIb1PreambleDwordsA740 = 362;
++    static constexpr uint32_t kIb1PreambleDwordsA740 = 364;
+     static constexpr uint32_t kIb1PreambleDwordsA750 = 410;
+-    static constexpr uint32_t kStateRestoreReserveDwordsA740 = 434;
++    static constexpr uint32_t kStateRestoreReserveDwordsA740 = 436;
+     static constexpr uint32_t kStateRestoreReserveDwordsA750 = 482;
+     [[nodiscard]] static uint64_t ib2_padded_dwords(uint64_t count) {
+         return count == 0ULL ? 0ULL : ((count + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL));
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5140,6 +5140,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if (!nrp.has_depth_stencil && nrp.color_count == 1u && nrp.sample_count <= 1u &&
+                                     nrp.render_width == cur_sysmem_active_rp.render_width &&
+                                     nrp.render_height == cur_sysmem_active_rp.render_height &&
++                                    // A pass with layers needs GRAS_CL_ARRAY_SIZE and the pitch of the array.
++                                    std::max<uint32_t>(nrp.reserved, 1u) ==
++                                        std::max<uint32_t>(cur_sysmem_active_rp.reserved, 1u) &&
++                                    na.array_pitch_bytes == ca.array_pitch_bytes &&
+                                     na.va == ca.va && na.pixel_format == ca.pixel_format &&
+                                     na.layout == ca.layout && na.stride_bytes == ca.stride_bytes &&
+                                     na.load_action != NM_LOAD_ACTION_CLEAR &&
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1402,21 +1402,23 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+     st = emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    // On Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true), initialize Sysmem CCU + VPC
+-    // attribute buffer registers on CP_SET_THREAD_BOTH before switching to BR-only
+-    // (Mesa 85fda3b36405 tu_cmd_buffer.cc:2501-2502).
++    // A segment can start with an A2D copy, which writes through the color CCU like a draw. This register reads 0
++    // once the GPU has been idle for 2 ms, and 0 puts the color lines on top of the depth lines in GMEM: the next pass
++    // with a depth buffer then overwrote copied pixels that were still in the cache. Mesa also sets it
++    // before the first copy of a command buffer (tu_emit_cache_flush_ccu).
++    st = emit_reg32(RB_CCU_CACHE_CNTL(
++        A7XX,
++        .depth_offset_hi = 0,
++        .color_offset_hi = 0,
++        .depth_cache_size = CCU_CACHE_SIZE_FULL,
++        .depth_offset = 0,
++        .color_cache_size = CCU_CACHE_SIZE_FULL,
++        .color_offset = 0x180000u,
++    ));
++    if (st != NM_EMIT_OK) return st;
++    // On Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true), initialize the VPC attribute buffer registers on
++    // CP_SET_THREAD_BOTH before switching to BR-only (Mesa 85fda3b36405 tu_cmd_buffer.cc:2501-2502).
+     if (a750) {
+-        const auto ccu_sys = RB_CCU_CACHE_CNTL(
+-            A7XX,
+-            .depth_offset_hi = 0,
+-            .color_offset_hi = 0,
+-            .depth_cache_size = CCU_CACHE_SIZE_FULL,
+-            .depth_offset = 0,
+-            .color_cache_size = CCU_CACHE_SIZE_FULL,
+-            .color_offset = 0x180000u,
+-        );
+-        st = emit_reg32(ccu_sys);
+-        if (st != NM_EMIT_OK) return st;
+         st = emit_a750_vpc_attr_buf(false, true);
+         if (st != NM_EMIT_OK) return st;
+     }

@@ -1,0 +1,285 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10697,6 +10697,7 @@ - (void)_deliverPresentsAndFinishCompletion:(NSArray<NMV2PendingPresent *> *)pre
+                                 deviceState:(NMV2DeviceState *)capturedState;
+ - (BOOL)_copySwappedFrom:(NMV2Texture *)src to:(NMV2Texture *)dst swapped:(NMV2Texture *)swapped
+                    width:(NSUInteger)width height:(NSUInteger)height;
++- (BOOL)_copyDepth:(NMV2Texture *)from to:(NMV2Texture *)to layers:(NSUInteger)layers;
+ @end
+ 
+ static BOOL nm_v2_cb_data_arena_slice_fast(
+@@ -10852,6 +10853,9 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     __unsafe_unretained NMV2Texture *_depthAttachment;
+     __unsafe_unretained NMV2Texture *_stencilAttachment;
+     NMV2SingleSampleResolveCopy _singleSampleResolveCopies[kNMV2PassCopies];
++    // A pass that draws into a Depth32Float copy of its Depth16Unorm attachment, see _renderWithWideDepth.
++    // [0] is the attachment, [1] its resolve texture.
++    struct { NMV2Texture *from, *to; BOOL active; } _wideDepth[2];
+     uint32_t _singleSampleResolveCount;
+     NMV2RenderSlotTable *_slots;
+     NMV2ComputeCommandEncoder *_meshEncoder, *_objectEncoder, *_tileEncoder;
+@@ -10966,6 +10970,7 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+ }
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_flushPendingIndexedDraws;
++- (void)_storeWideDepth:(MTLStoreAction)action;
+ - (void)_flushViewportsAndScissors;
+ - (void)_resetSubEncoderState;
+ @end
+@@ -25246,6 +25251,153 @@ - (BOOL)_copySwappedFrom:(NMV2Texture *)src to:(NMV2Texture *)dst swapped:(NMV2T
+     (void)programInfoBuffer; (void)capacity;
+     return [self parallelRenderCommandEncoderWithDescriptor:descriptor];
+ }
++// The hardware has no 16-bit depth buffer with a stencil plane: it ignores stencil tests and writes, and with some draws
++// it hangs. Mesa does not offer the combination either. Such a pass draws into a Depth32Float texture, which starts
++// with the contents of the attachment if they are loaded, and is copied back if they are stored.
++- (id<MTLRenderCommandEncoder>)_renderWithWideDepth:(MTLRenderPassDescriptor *)original {
++    const NSUInteger layers = std::max<NSUInteger>(1, original.renderTargetArrayLength);
++    MTLRenderPassDescriptor *desc = [original copy];
++    auto attachment = desc.depthAttachment;
++    // One level of the attachment as it is, and a texture for the pass.
++    auto widen = [&](id<MTLTexture> texture, NSUInteger level, NSUInteger slice, NMV2Texture **narrow) -> NMV2Texture * {
++        const bool ms = texture.sampleCount > 1;
++        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
++        d.textureType = ms ? (layers > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample)
++                           : (layers > 1 ? MTLTextureType2DArray : MTLTextureType2D);
++        d.pixelFormat = MTLPixelFormatDepth32Float;
++        d.width = std::max<NSUInteger>(1, texture.width >> level);
++        d.height = std::max<NSUInteger>(1, texture.height >> level);
++        d.arrayLength = layers;
++        d.sampleCount = texture.sampleCount;
++        d.storageMode = MTLStorageModePrivate;
++        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++        id view = [texture newTextureViewWithPixelFormat:MTLPixelFormatDepth16Unorm textureType:d.textureType
++                                                  levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, layers)];
++        id wide = [_device newTextureWithDescriptor:d];
++        if (![view isKindOfClass:[NMV2Texture class]] || ![wide isKindOfClass:[NMV2Texture class]]) return nil;
++        nm_v2_cb_retain_fast(self, view);
++        nm_v2_cb_retain_fast(self, wide);
++        *narrow = view;
++        return wide;
++    };
++    NMV2Texture *narrow = nil, *narrowResolve = nil, *wideResolve = nil;
++    NMV2Texture *wide = widen(attachment.texture, attachment.level, attachment.slice, &narrow);
++    bool ok = wide != nil;
++    if (ok && attachment.resolveTexture) {
++        wideResolve = widen(attachment.resolveTexture, attachment.resolveLevel, attachment.resolveSlice, &narrowResolve);
++        ok = wideResolve != nil;
++    }
++    const bool transient = attachment.texture.storageMode == MTLStorageModeMemoryless;
++    if (ok && attachment.loadAction == MTLLoadActionLoad && !transient) ok = [self _copyDepth:narrow to:wide layers:layers];
++    if (!ok) {
++        NMV2_LOCK(self) {
++            if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"cannot replace a Depth16Unorm attachment used with stencil");
++        }
++        return nil;
++    }
++    const MTLStoreAction store = attachment.storeAction;
++    attachment.texture = wide;
++    attachment.level = attachment.slice = 0;
++    if (wideResolve) {
++        attachment.resolveTexture = wideResolve;
++        attachment.resolveLevel = attachment.resolveSlice = 0;
++    }
++    auto encoder = (NMV2RenderCommandEncoder *)[self renderCommandEncoderWithDescriptor:desc];
++    if (![encoder isKindOfClass:[NMV2RenderCommandEncoder class]]) return encoder;
++    encoder->_wideDepth[0].from = wide;
++    encoder->_wideDepth[0].to = transient ? nil : narrow;
++    encoder->_wideDepth[1].from = wideResolve;
++    encoder->_wideDepth[1].to = narrowResolve;
++    [encoder _storeWideDepth:store];
++    return encoder;
++}
++// Every sample of every layer, converted to the format of `to`.
++- (BOOL)_copyDepth:(NMV2Texture *)from to:(NMV2Texture *)to layers:(NSUInteger)layers {
++    NMV2DeviceState *st = nm_v2_state(_device);
++    const NSUInteger samples = to.sampleCount;
++    const bool layered = layers > 1;
++    NSString *key = [NSString stringWithFormat:@"nm-depth-copy-%lu-%lu-%d", (unsigned long)to.pixelFormat, (unsigned long)samples, layered];
++    id<MTLRenderPipelineState> pipe = nil;
++    id<MTLDepthStencilState> state = nil;
++    NMV2_LOCK(st) {
++        pipe = st->_pipelineCache[key];
++        state = st->_pipelineCache[@"nm-depth-copy-state"];
++    }
++    if (!pipe || !state) {
++        NSString *source = [NSString stringWithFormat:@"#define MS %d\n#define ARRAY %d\n", samples > 1, layered];
++        source = [source stringByAppendingString:@R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++#if MS && ARRAY
++#define SOURCE depth2d_ms_array<float, access::read>
++#define READ t.read(uint2(v.position.xy), v.layer, sample)
++#elif MS
++#define SOURCE depth2d_ms<float, access::read>
++#define READ t.read(uint2(v.position.xy), sample)
++#elif ARRAY
++#define SOURCE depth2d_array<float, access::read>
++#define READ t.read(uint2(v.position.xy), v.layer)
++#else
++#define SOURCE depth2d<float, access::read>
++#define READ t.read(uint2(v.position.xy))
++#endif
++struct Vertex {
++    float4 position [[position]];
++#if ARRAY
++    uint layer [[render_target_array_index]];
++#endif
++};
++vertex Vertex nmDepthVertex(uint i [[vertex_id]], uint layer [[instance_id]]) {
++    Vertex v;
++    v.position = float4(float((i << 1) & 2) * 2 - 1, 1 - float(i & 2) * 2, 0, 1);
++#if ARRAY
++    v.layer = layer;
++#endif
++    return v;
++}
++struct Out { float z [[depth(any)]]; };
++fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
++#if MS
++                             , uint sample [[sample_id]]
++#endif
++                             ) { return {READ}; }
++)MSL"];
++        NSError *error = nil;
++        id<MTLLibrary> library = [_device newLibraryWithSource:source options:nil error:&error];
++        auto d = [MTLRenderPipelineDescriptor new];
++        d.vertexFunction = [library newFunctionWithName:@"nmDepthVertex"];
++        d.fragmentFunction = [library newFunctionWithName:@"nmDepthFragment"];
++        d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
++        d.depthAttachmentPixelFormat = to.pixelFormat;
++        d.rasterSampleCount = samples;
++        if (d.vertexFunction && d.fragmentFunction) pipe = [_device newRenderPipelineStateWithDescriptor:d error:&error];
++        auto s = [MTLDepthStencilDescriptor new];
++        s.depthCompareFunction = MTLCompareFunctionAlways;
++        s.depthWriteEnabled = YES;
++        state = [_device newDepthStencilStateWithDescriptor:s];
++        if (!pipe || !state) {
++            nm_v2_diag_logf("depth copy pipeline failed: %s", error.localizedDescription.UTF8String ?: "unknown");
++            return NO;
++        }
++        NMV2_LOCK(st) {
++            st->_pipelineCache[key] = pipe;
++            st->_pipelineCache[@"nm-depth-copy-state"] = state;
++        }
++    }
++    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
++    if (layered) pass.renderTargetArrayLength = layers;
++    pass.depthAttachment.texture = to;
++    pass.depthAttachment.loadAction = MTLLoadActionDontCare;
++    pass.depthAttachment.storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> encoder = [self renderCommandEncoderWithDescriptor:pass];
++    if (!encoder) return NO;
++    [encoder setRenderPipelineState:pipe];
++    [encoder setDepthStencilState:state];
++    [encoder setFragmentTexture:from atIndex:0];
++    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:layers];
++    [encoder endEncoding];
++    return YES;
++}
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+@@ -25253,6 +25405,8 @@ - (BOOL)_copySwappedFrom:(NMV2Texture *)src to:(NMV2Texture *)dst swapped:(NMV2T
+         }
+         return nil;
+     }
++    if (desc.stencilAttachment.texture && desc.depthAttachment.texture.pixelFormat == MTLPixelFormatDepth16Unorm)
++        return [self _renderWithWideDepth:desc];
+ 
+     NmV2RenderPassDesc rp{};
+     // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
+@@ -27128,6 +27282,44 @@ - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t
+     }
+     return tex;
+ }
++// One plane of a multisampled Depth32Float_Stencil8 texture. Such textures are only copied as a whole and have the same
++// layout for the same size, so the memory can be copied. False for anything else.
++- (BOOL)_copyMultisamplePlane:(MTLBlitOption)options from:(id<MTLTexture>)from slice:(NSUInteger)fromSlice
++                           to:(id<MTLTexture>)to slice:(NSUInteger)toSlice size:(MTLSize)size {
++    if (!_cmdBuf || !_cmdBuf->_batch || ![from isKindOfClass:[NMV2Texture class]] || ![to isKindOfClass:[NMV2Texture class]])
++        return NO;
++    NMV2Texture *s = (NMV2Texture *)from, *d = (NMV2Texture *)to;
++    const uint32_t samples = nm_v2_tex_hw_sample_count(s);
++    if (samples < 2u || samples != nm_v2_tex_hw_sample_count(d) || d->_gpuReadOnly || d->_isImmutableGpuRo ||
++        s->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8 || d->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
++        s->_layout != NM_LAYOUT_TILED_6_3 || d->_layout != NM_LAYOUT_TILED_6_3 || s->_bytesPerRow != d->_bytesPerRow ||
++        s.width != d.width || s.height != d.height || size.width != s.width || size.height != s.height || size.depth != 1)
++        return NO;
++    const bool stencil = options == MTLBlitOptionStencilFromDepthStencil;
++    if (!stencil && options != MTLBlitOptionDepthFromDepthStencil) return NO;
++    uint64_t plane = 0;
++    NmA740Tiled63Layout s8{};
++    if (nm_a740_compute_d32s8_stencil_plane((uint32_t)s.width, (uint32_t)s.height, (uint32_t)s->_bytesPerRow, samples,
++                                            &plane, &s8) != NM_EMIT_OK) return NO;
++    const uint64_t layer = plane + s8.layer_size, bytes = stencil ? s8.layer_size : plane;
++    const uint64_t at = stencil ? plane : 0, a = fromSlice * layer + at, b = toSlice * layer + at;
++    if (a + bytes > s->_res.size_bytes || b + bytes > d->_res.size_bytes) return NO;
++    std::vector<NMV2CmdPhysAccess> acc;
++    nm_v2_append_texture_accesses(acc, s, NO);
++    nm_v2_append_texture_accesses(acc, d, YES);
++    if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return YES;
++    [_cmdBuf->_retainedObjects addObject:s];
++    [_cmdBuf->_retainedObjects addObject:d];
++    const int32_t rc = nm_v2_batch_blit_copy_buffer(
++        _cmdBuf->_batch, s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags, a,
++        d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags, b, bytes);
++    if (rc == NM_V2_OK) {
++        _cmdBuf->_hasGpuCommands = YES;
++    } else {
++        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(rc, @"copy of a multisampled depth and stencil texture failed"); }
++    }
++    return YES;
++}
+ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+             sourceSlice:(NSUInteger)sourceSlice
+             sourceLevel:(NSUInteger)sourceLevel
+@@ -27155,6 +27347,9 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     }
+     id<MTLTexture> effSrc = sourceTexture;
+     id<MTLTexture> effDst = destinationTexture;
++    if (options != MTLBlitOptionNone && [self _copyMultisamplePlane:options from:sourceTexture slice:sourceSlice
++                                                          to:destinationTexture slice:destinationSlice size:sourceSize])
++        return;
+     if (options != MTLBlitOptionNone) {
+         BOOL badS = NO, badD = NO;
+         effSrc = nm_v2_resolve_blit_plane_texture(sourceTexture, options, &badS);
+@@ -32139,9 +32334,14 @@ - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colo
+ - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex {
+     (void)storeActionOptions; (void)colorAttachmentIndex;
+ }
++- (void)_storeWideDepth:(MTLStoreAction)action {
++    _wideDepth[0].active = action == MTLStoreActionStore || action == MTLStoreActionStoreAndMultisampleResolve;
++    _wideDepth[1].active = action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve;
++}
+ - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !_depthAttachment) return;
+     if (storeAction == MTLStoreActionUnknown) return;
++    [self _storeWideDepth:storeAction];
+     uint32_t mapped = 0u;
+     if (!nm_v2_map_depth_store_action(storeAction, &mapped)) {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred depth MTLStoreAction"];
+@@ -33190,7 +33390,8 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+             dbFlags |= NM_V2_DEPTH_BIAS_VP_XFORM_DISABLE;
+         }
+         bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_BIAS;
+-        bnd.depth_bias = _depthBias;
++        // In units of a Depth16Unorm step. One of Depth32Float is 256 times smaller for depths from 0.5 to 1.
++        bnd.depth_bias = _wideDepth[0].from ? _depthBias * 256 : _depthBias;
+         bnd.depth_slope_scale = _depthSlopeScale;
+         bnd.depth_bias_clamp = _depthBiasClamp;
+         bnd.depth_clip_clamp = _depthClipClamp;
+@@ -34956,6 +35157,12 @@ - (void)endEncoding {
+             }
+         }
+     }
++    for (auto &w : _wideDepth) {
++        if (w.active && w.to && _cmdBuf && _cmdBuf->_batch &&
++            ![_cmdBuf _copyDepth:w.from to:w.to layers:std::max(1u, _renderLayers)])
++            [self _recordError:NM_V2_ERR_BACKEND message:@"cannot store a Depth16Unorm attachment used with stencil"];
++        w = {};
++    }
+ }
+ 
+ - (void)_resetSubEncoderState {
