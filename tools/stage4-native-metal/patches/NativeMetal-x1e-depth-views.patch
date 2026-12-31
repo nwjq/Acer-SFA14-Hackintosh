@@ -1,0 +1,25 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -9397,6 +9397,9 @@ private:
+                 l = nir_bcsel(&b_, nir_flt(&b_, nir_imm_float(&b_, 1e9f), ax), nir_fadd(&b_, nir_flog2(&b_, ax), one), l);
+                 r = nir_fmul_imm(&b_, l, ln2);
+                 if (asinh) r = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_float(&b_, 0.0f)), nir_fneg(&b_, r), r);
++                // Below the domain the product under the root is positive again, and large numbers take the
++                // logarithm of their magnitude. (sqlsec/Snapdragon-Hackintosh#239)
++                else r = nir_bcsel(&b_, nir_flt(&b_, x, one), nir_imm_float(&b_, NAN), r);
+             }
+             if (!acosh) {
+                 // The logarithm of a number close to one loses the digits of a small x.
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -21,7 +21,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v92-x1e-barrier-limit+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v93-x1e-acosh+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {

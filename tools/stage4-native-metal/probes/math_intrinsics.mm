@@ -90,6 +90,27 @@ template <class T> static void reals(const char *name, NSString *type, NSString 
     bad += !(worst <= limit);
 }
 
+// Arguments outside the domain give NaN. Fast math of float promises nothing there, also not on Apple GPUs. The values are spread over every magnitude below `edge`.
+template <class T> static void undefined(const char *name, NSString *type, NSString *body, double edge) {
+    const double values[] = {edge - 0.001, 0.5, 0, -1, -100, -1e4, -6e4, -1e9, -2e9, -1e20, -2e20, -1e30};
+    auto *in = inputs<T>([&](int, size_t i) {
+        const T value = T(values[i % (sizeof values / sizeof *values)]);
+        return std::isfinite(double(value)) ? value : T(-6e4);
+    });
+    id<MTLBuffer> out = run(name, type, body, in, sizeof(T));
+    if (!out) return;
+    int wrong = 0;
+    double at = 0, got = 0;
+    for (size_t i = 0; i < kCount; ++i) {
+        const double y = static_cast<const T *>(out.contents)[i];
+        if (!std::isnan(y) && !wrong++) at = static_cast<const T *>(in[0].contents)[i], got = y;
+    }
+    printf("%s %-22s wrong=%d", wrong ? "FAIL" : "ok  ", name, wrong);
+    if (wrong) printf(", first %g at %g", got, at);
+    printf("\n");
+    bad += wrong != 0;
+}
+
 template <class T> static void family(NSString *type) {
     using W = __int128;
     const W lo = std::numeric_limits<T>::min(), hi = std::numeric_limits<T>::max();
@@ -137,6 +158,8 @@ int main() {
             test("acosh", @"r = acosh(a)", 1, 50, 1e-5, [](double x) { return acosh(x); });
             test("atanh", @"r = atanh(a)", -0.95, 0.95, 1e-5, [](double x) { return atanh(x); });
         }
+        undefined<float>("acosh precise", @"float", @"r = precise::acosh(a)", 1);
+        undefined<__fp16>("acosh below one half", @"half", @"r = acosh(a)", 1);
         reals<float>("asinh float3", @"float", @"r = precise::asinh(float3(b, a, c)).y", -50, 50, 1e-5, [](double x) { return asinh(x); });
         reals<float>("asinh, large", @"float", @"r = precise::asinh(a)", 1, 1e30, 1e-5, [](double x) { return asinh(x); });
         reals<float>("asinh, tiny", @"float", @"r = precise::asinh(a * 1e-4f) * 1e4f", -1, 1, 1e-6, [](double x) { return asinh(x * double(1e-4f)) * double(1e4f); });
