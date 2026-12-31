@@ -4,7 +4,6 @@
 // the others compile it on 16 threads through the sync and async creation methods, in random order and with
 // every item requested several times at once. It then compares every cache file (MSL -> metallib and
 // AIR -> IR3 + reflection) byte for byte, and the results seen by the callers.
-// NM_IR3_OPT_IMUL_HOIST=0 is set in the children: that Mesa pass orders operands by pointer value.
 // Run: nm.py run compile_parallel [rounds]
 // Add --file corpus.txt (MSL sources separated by lines "//==") to compile more sources, and
 // --file cand.base to use a second driver build as the serial reference.
@@ -59,9 +58,7 @@ static std::string describe(NSArray<id<MTLBinding>> *bindings) {
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
 
-// `names`: compare the reflection bindings. The driver shares a cached pipeline, and with it its reflection,
-// between functions whose code is identical, so only shaders that differ from all others are asked for them.
-static std::string computeResult(id<MTLFunction> fn, bool run, bool async, bool names) {
+static std::string computeResult(id<MTLFunction> fn, bool run, bool async) {
     MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
     d.computeFunction = fn;
     __block id<MTLComputePipelineState> pso = nil;
@@ -89,7 +86,7 @@ static std::string computeResult(id<MTLFunction> fn, bool run, bool async, bool 
     if (!pso)
         return describe(error);
     std::string s = "pso " + std::to_string(pso.maxTotalThreadsPerThreadgroup) + " " +
-                    std::to_string(pso.staticThreadgroupMemoryLength) + " " + (names ? describe(refl.bindings) : "");
+                    std::to_string(pso.staticThreadgroupMemoryLength) + " " + describe(refl.bindings);
     if (run) {
         id<MTLBuffer> out = [dev newBufferWithLength:256 * 16 options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -106,7 +103,7 @@ static std::string computeResult(id<MTLFunction> fn, bool run, bool async, bool 
     return s;
 }
 
-static std::string renderResult(id<MTLFunction> vs, id<MTLFunction> fs, bool async, bool names) {
+static std::string renderResult(id<MTLFunction> vs, id<MTLFunction> fs, bool async) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = vs;
     d.fragmentFunction = fs;
@@ -138,7 +135,7 @@ static std::string renderResult(id<MTLFunction> vs, id<MTLFunction> fs, bool asy
     }
     if (!pso)
         return describe(error);
-    return names ? "pso " + describe(refl.vertexBindings) + " | " + describe(refl.fragmentBindings) : "pso";
+    return "pso " + describe(refl.vertexBindings) + " | " + describe(refl.fragmentBindings);
 }
 
 static id<MTLLibrary> library(NSString *source, bool async, std::string &out) {
@@ -169,9 +166,9 @@ static std::string functionResult(id<MTLLibrary> lib, NSString *name, bool async
     if (!fn)
         return "no function";
     if (fn.functionType == MTLFunctionTypeKernel)
-        return computeResult(fn, false, async, false);
+        return computeResult(fn, false, async);
     if (fn.functionType == MTLFunctionTypeVertex)
-        return renderResult(fn, nil, async, false);
+        return renderResult(fn, nil, async);
     return "function " + std::to_string((int)fn.functionType);
 }
 
@@ -224,13 +221,13 @@ static std::vector<Item> corpus() {
         items.push_back({"kernel" + std::to_string(n), [n](bool async) {
                              std::string out;
                              id<MTLLibrary> lib = library(kernelSource(n), async, out);
-                             return lib ? computeResult([lib newFunctionWithName:@"k"], true, async, true) : out;
+                             return lib ? computeResult([lib newFunctionWithName:@"k"], true, async) : out;
                          }});
     for (int n = 0; n < 24; n++)
         items.push_back({"render" + std::to_string(n), [n](bool async) {
                              std::string out;
                              id<MTLLibrary> lib = library(renderSource(n), async, out);
-                             return lib ? renderResult([lib newFunctionWithName:@"v"], [lib newFunctionWithName:@"f"], async, true)
+                             return lib ? renderResult([lib newFunctionWithName:@"v"], [lib newFunctionWithName:@"f"], async)
                                         : out;
                          }});
     for (int n = 0; n < 12; n++)
@@ -244,7 +241,7 @@ static std::vector<Item> corpus() {
                              [values setConstantValue:&scale type:MTLDataTypeUInt atIndex:0];
                              NSError *e = nil;
                              id<MTLFunction> fn = [lib newFunctionWithName:@"k" constantValues:values error:&e];
-                             return fn ? computeResult(fn, true, async, true) : describe(e);
+                             return fn ? computeResult(fn, true, async) : describe(e);
                          }});
     if (NSString *text = [NSString stringWithContentsOfFile:@"corpus.txt" encoding:NSUTF8StringEncoding error:nil]) {
         int n = 0;
@@ -471,11 +468,10 @@ int main(int argc, char **argv) {
     }
     @autoreleasepool {
         const int rounds = argc > 1 ? atoi(argv[1]) : 1;
+        unsetenv("NATIVE_METAL_DISABLE_DISK_CACHE"); // the cache files are what is compared
         const std::string root = "/tmp/nm-parallel." + std::to_string(getpid());
         const std::string temp = NSTemporaryDirectory().fileSystemRepresentation;
         mkdir(root.c_str(), 0700);
-        setenv("NM_IR3_OPT_IMUL_HOIST", "0", 1);
-        unsetenv("NATIVE_METAL_DISABLE_DISK_CACHE"); // each child gets its own cache directory below
         const std::string candidate = getenv("NM_CANDIDATE") ?: "";
         std::map<std::string, std::string> reference;
         int failed = spawn(argv[0], {"nested"}) != 0;

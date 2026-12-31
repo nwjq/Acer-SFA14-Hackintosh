@@ -1,0 +1,114 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -21,7 +21,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v91-x1e-raytracing+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v92-x1e-barrier-limit+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -3961,6 +3961,53 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
+     return any_changed;
+ }
+ 
++// Waves that can reach a control barrier together: A7xx allocates them in pairs.
++static uint32_t barrier_waves(const struct ir3_compiler *compiler, uint32_t waves) {
++    return waves - waves % compiler->info->wave_granularity;
++}
++
++// Mesa 85fda3b3 calls exit(1) when a fixed workgroup with a control barrier cannot be resident at once
++// (ir3_get_reg_independent_max_waves). It does not check a variable workgroup, so such a shader is compiled as
++// one and the result is checked afterwards. From NativeMetal pull request 122, which does this for every group
++// above the guaranteed size. Here the branch stack depth is measured first, so that the others keep fixed sizes.
++static void avoid_fatal_barrier_check(struct ir3_compiler *compiler, nir_shader *nir,
++                                      const struct ir3_shader_options &options) {
++    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.uses_control_barrier ||
++        nir->info.workgroup_size_variable)
++        return;
++    const auto *info = compiler->info;
++    const uint64_t threads = static_cast<uint64_t>(nir->info.workgroup_size[0]) * nir->info.workgroup_size[1] *
++                             nir->info.workgroup_size[2];
++    const bool shared_fits = nir->info.shared_size <= info->cs_shared_mem_size;
++    const uint32_t guaranteed = barrier_waves(compiler, std::min<uint32_t>(
++        info->max_waves, compiler->branchstack_size / compiler->max_branchstack)) * info->threadsize_base;
++    if (shared_fits && threads <= guaranteed)
++        return;
++    if (shared_fits) {
++        nir_shader *probe = nir_shader_clone(nullptr, nir);
++        probe->info.workgroup_size_variable = true;
++        std::memset(probe->info.workgroup_size, 0, sizeof(probe->info.workgroup_size));
++        struct ir3_shader *shader = ir3_shader_from_nir(compiler, probe, &options);
++        if (!shader) {
++            ralloc_free(probe);
++        } else {
++            struct ir3_shader_key key{};
++            const struct ir3_shader_variant *v =
++                ir3_shader_get_variant(shader, &key, false, false, nullptr, nullptr);
++            uint32_t waves = info->max_waves;
++            if (v && ir3_shader_branchstack_hw(v))
++                waves = std::min<uint32_t>(waves, compiler->branchstack_size / ir3_shader_branchstack_hw(v));
++            // At the single wave size, which the retries below may choose.
++            const bool fits = v && threads <= barrier_waves(compiler, waves) * info->threadsize_base;
++            ir3_shader_destroy(shader);
++            if (fits)
++                return;
++        }
++    }
++    nir->info.workgroup_size_variable = true;
++    std::memset(nir->info.workgroup_size, 0, sizeof(nir->info.workgroup_size));
++}
++
+ } // namespace
+ #endif
+ 
+@@ -4150,6 +4197,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         s_single_on_spill &&
+         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
+         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
++    avoid_fatal_barrier_check(compiler, nir, sh_opts);
+     nir_shader *spill_retry_nir =
+         eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
+ 
+@@ -4222,6 +4270,27 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         }
+     }
+ 
++    // The largest group the chosen variant can run. Groups sized at dispatch are checked against it there.
++    uint32_t max_waves = v->info.max_waves;
++    if (entry.stage != AirStage::Vertex && entry.stage != AirStage::Fragment && v->has_barrier) {
++        max_waves = barrier_waves(compiler, max_waves);
++        const uint64_t threads = static_cast<uint64_t>(res.meta.local_size[0]) * res.meta.local_size[1] *
++                                 res.meta.local_size[2];
++        if (!max_waves || threads > static_cast<uint64_t>(max_waves) * v->info.subgroup_size ||
++            v->shared_size > compiler->info->cs_shared_mem_size) {
++            char detail[200];
++            std::snprintf(detail, sizeof(detail),
++                          "threadgroup of %llu threads with %u bytes of threadgroup memory cannot wait at a barrier: "
++                          "this shader can keep at most %u threads resident",
++                          static_cast<unsigned long long>(threads), v->shared_size,
++                          max_waves * v->info.subgroup_size);
++            ir3_shader_destroy(shader);
++            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
++            res.error_detail = detail;
++            return res;
++        }
++    }
++
+     res.ir3_bytes.resize(v->info.size);
+     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
+ 
+@@ -4250,7 +4319,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     refl.shared_size_bytes = v->shared_size;
+     refl.pvtmem_size_bytes = v->pvtmem_size;
+     refl.subgroup_size = v->info.subgroup_size;
+-    refl.max_waves = v->info.max_waves;
++    refl.max_waves = max_waves;
+     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
+     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
+     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];

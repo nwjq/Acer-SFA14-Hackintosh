@@ -16,7 +16,7 @@ all_probes=(geometry stage_input strides tessellation mesh tile counters icb cop
             metal3 linear_subrect list_restart srgb_resolve compute_texture_sync mip_chain_blur sampler_bias
             rate_map format_views transient_attachments backdrop_vibrancy surface_memory webkit_icb
             raytracing_core raytracing_trace raytracing_functions raytracing_shapes raytracing_mps raytracing_scene
-            raytracing_objects compile_parallel)
+            raytracing_objects compile_parallel compile_determinism reflection_identity barrier_limit)
 core_probes=(geometry copybuf group_sizes argument_buffers srgb video420 avatars)
 usage() {
     if [ "$#" -gt 0 ]; then echo "$1" >&2; fi
@@ -333,7 +333,8 @@ if [ "$1" = check ] && selected gather; then
 fi
 for probe in mps_reduce compiler_cases library_loading argument_table large_surface_reuse two_plane_formats memoryless \
              framebuffer_fetch_order transient_sizes rate_map format_views transient_attachments backdrop_vibrancy \
-             surface_memory raytracing_core raytracing_trace raytracing_functions raytracing_shapes raytracing_mps; do
+             surface_memory raytracing_core raytracing_trace raytracing_functions raytracing_shapes raytracing_mps \
+             reflection_identity barrier_limit; do
     run_status "$probe"
 done
 if [ "$1" = check ]; then
@@ -343,6 +344,7 @@ if [ "$1" = check ]; then
     run_status gl_compat
     run_status short_loops
     run_status compile_parallel
+    run_status compile_determinism
     run_status raytracing_objects
     # Reflections, shadows, curves and cut-outs against the Apple image.
     run_status raytracing_scene compare raytracing_scene.bin

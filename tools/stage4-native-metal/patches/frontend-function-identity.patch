@@ -1,0 +1,123 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9559,6 +9559,10 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     BOOL _hasBindingReflection;
+     uint8_t _bitCodeHash[32];
+     uint8_t _fcHash[32];
++    // Hash of the AIR function from its metallib. Compiling replaces _bitCodeHash with a hash of the
++    // machine code, which functions with different argument names or indices can share.
++    uint8_t _sourceHash[32];
++    BOOL _hasSourceHash;
+ #if NM_V2_HAS_AIR_COMPILER
+     NmAirCompiledShader _airCompiled;
+     BOOL _hasAirCompiled;
+@@ -19289,6 +19293,8 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
+     fn->_usesDescSet1 = src->_usesDescSet1;
+     fn->_hasBindingReflection = src->_hasBindingReflection;
+     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
++    memcpy(fn->_sourceHash, src->_sourceHash, 32);
++    fn->_hasSourceHash = src->_hasSourceHash;
+     memcpy(fn->_fcHash, src->_fcHash, 32);
+     fn->_idivUboCount = src->_idivUboCount;
+     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
+@@ -19426,6 +19432,8 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
+     fn->_isStitched = proto->_isStitched;
+     fn->_stitchData = proto->_stitchData;
+     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
++    memcpy(fn->_sourceHash, proto->_sourceHash, 32);
++    fn->_hasSourceHash = proto->_hasSourceHash;
+     [fn _copyFunctionConstantMetadataFrom:proto];
+     return fn;
+ #else
+@@ -19465,6 +19473,8 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
+     fn->_stitchData = proto->_stitchData;
+     fn->_constantValuesSnapshot = constantValues ? [constantValues copy] : nil;
+     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
++    memcpy(fn->_sourceHash, proto->_sourceHash, 32);
++    fn->_hasSourceHash = proto->_hasSourceHash;
+     [fn _copyFunctionConstantMetadataFrom:proto];
+ 
+     // Stage B Run #8 (#385.1): Visible, intersection, and stitched functions are NOT standalone
+@@ -30381,6 +30391,22 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             targetPipe = variant;
+         }
+     }
++    // Threads beyond what the pipeline keeps resident would wait at a barrier for waves that never start.
++    // Specialization can change the limit, so check the pipeline that runs. From NativeMetal pull request 122.
++    if (!_icbGrid && targetPipe->_hasBarrier && targetPipe->_maxWaves > 0u) {
++        const NSUInteger limit = targetPipe.maxTotalThreadsPerThreadgroup;
++        const uint64_t threads = (uint64_t)threadsPerThreadgroup.width * threadsPerThreadgroup.height *
++                                 threadsPerThreadgroup.depth;
++        if (threads > limit) {
++            NMV2_LOCK(_cmdBuf) {
++                if (!_cmdBuf->_error)
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, [NSString stringWithFormat:
++                        @"threadgroup of %llu threads exceeds the %lu this pipeline can keep resident at a barrier",
++                        threads, (unsigned long)limit]);
++            }
++            return;
++        }
++    }
+     if (_lastEmittedComputePso != targetPipe) {
+         _computePipelineDirty = YES;
+         _hasLastDpWords = NO;
+@@ -39414,6 +39440,11 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+             default:                    fn->_functionType = MTLFunctionTypeVisible; break;
+         }
+         memcpy(fn->_bitCodeHash, entry.sha256, 32);
++        static const uint8_t kNoHash[32] = {};
++        if (memcmp(entry.sha256, kNoHash, 32) != 0) {
++            memcpy(fn->_sourceHash, entry.sha256, 32);
++            fn->_hasSourceHash = YES;
++        }
+         lib->_functions[fnName] = fn;
+     }
+     return lib;
+@@ -41267,6 +41298,20 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     });
+ }
+ 
++// A cached pipeline reports the reflection of the function it was built from, so its key has to tell
++// functions apart even when their code is the same.
++static void nm_v2_hash_function_identity(CC_SHA256_CTX *ctx, NMV2Function *fn) {
++    const char *name = fn.name.UTF8String ?: "";
++    CC_SHA256_Update(ctx, name, (CC_LONG)strlen(name) + 1u);
++    if (fn->_hasSourceHash) {
++        CC_SHA256_Update(ctx, fn->_sourceHash, 32);
++    } else if (fn->_metallibData.length > 0) {
++        uint8_t hash[32];
++        CC_SHA256(fn->_metallibData.bytes, (CC_LONG)fn->_metallibData.length, hash);
++        CC_SHA256_Update(ctx, hash, 32);
++    }
++}
++
+ static const char *nm_v2_compiler_rev_str(void) {
+ #if NM_V2_HAS_AIR_COMPILER
+     const char *rev = nm_air_compiler_revision();
+@@ -41308,6 +41353,8 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     }
+     [fn _copyFunctionConstantMetadataFrom:src];
+     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
++    memcpy(fn->_sourceHash, src->_sourceHash, 32);
++    fn->_hasSourceHash = src->_hasSourceHash;
+     memcpy(fn->_fcHash, src->_fcHash, 32);
+     fn->_idivUboCount = src->_idivUboCount;
+     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
+@@ -41490,6 +41537,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+             fn->_inlineSamplerCount, globalAddrBufferMask, uboSpecCount,
+         };
+         CC_SHA256_Update(&lctx, layoutWords, (CC_LONG)sizeof(layoutWords));
++        nm_v2_hash_function_identity(&lctx, fn);
+         if (auto *layout = x1e_stage::current())
+             CC_SHA256_Update(&lctx, layout, (CC_LONG)sizeof(*layout));
+         if (auto *request = x1e_tg::current())
+@@ -42637,6 +42685,8 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescripto
+     {
+         CC_SHA256_CTX ctx;
+         CC_SHA256_Init(&ctx);
++        nm_v2_hash_function_identity(&ctx, vsFn);
++        nm_v2_hash_function_identity(&ctx, fsFn);
+         CC_SHA256_Update(&ctx, &bindingCount, sizeof(bindingCount));
+         CC_SHA256_Update(&ctx, bindingSlotMap, sizeof(bindingSlotMap));
+         CC_SHA256_Update(&ctx, bindingStrides, sizeof(bindingStrides));
