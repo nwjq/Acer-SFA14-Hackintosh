@@ -10,7 +10,11 @@ set -euo pipefail
 # Every probe the suite knows. The other lists only select from this one.
 all_probes=(geometry stage_input strides tessellation mesh tile counters icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes bf16_buffers simd_matrix mps_matrix visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores cubes bounds pairs mip_writes_threadgroup
             argument_buffers mutable_arguments large_arguments shader_results command_buffers
-            bulk_copy astc_textures srgb packed video420 video422 bc3d edges lod query gather avatars)
+            bulk_copy astc_textures srgb packed video420 video422 bc3d edges lod query gather avatars
+            mps_reduce math_intrinsics compiler_cases library_loading argument_table short_loops large_surface_reuse
+            two_plane_formats memoryless framebuffer_fetch_order transient_sizes gl_compat
+            metal3 linear_subrect list_restart srgb_resolve compute_texture_sync mip_chain_blur sampler_bias
+            rate_map format_views transient_attachments backdrop_vibrancy surface_memory)
 core_probes=(geometry copybuf group_sizes argument_buffers srgb video420 avatars)
 usage() {
     if [ "$#" -gt 0 ]; then echo "$1" >&2; fi
@@ -74,13 +78,10 @@ for probe in "${probes[@]}"; do
         astc_textures) references+=(astc.bin hdr.bin etc.bin) ;;
     esac
     flags=(-framework Foundation -framework Metal -framework IOSurface)
-    if [ "$probe" = video420 ]; then
-        flags+=(-framework CoreVideo)
-    elif [ "$probe" = mps_matrix ]; then
-        flags+=(-framework MetalPerformanceShaders)
-    elif [ "$probe" = avatars ]; then
-        flags+=(-framework AppKit -framework SceneKit -Wno-deprecated-declarations)
-    fi
+    for framework in CoreVideo MetalPerformanceShaders AppKit SceneKit CoreGraphics QuartzCore; do
+        if grep -q "<$framework/" "$sources/$probe.mm"; then flags+=(-framework "$framework"); fi
+    done
+    flags+=(-Wno-deprecated-declarations)
     xcrun clang++ -arch arm64 -std=c++20 -O2 -fobjc-arc "${flags[@]}" \
         "$sources/$probe.mm" -o "$probe" &
     compiles+=("$!")
@@ -100,6 +101,15 @@ fi
 cat > run <<'SCRIPT'
 set -euo pipefail
 total=0
+# Hold the shared lock during each program only. A test that needs the GPU for
+# itself waits at the turnstile and gets in between two programs.
+gpu_lock() {
+    [ -n "${X1E_GPU_LOCK:-}" ] || return 0
+    exec 8>>"$HOME/$X1E_GPU_LOCK.turn" 9>>"$HOME/$X1E_GPU_LOCK"
+    /usr/bin/perl -e 'alarm 1800; open T, ">&=8"; open L, ">&=9"; flock T, 2; flock L, 1 or exit 1'
+    exec 8>&-
+}
+gpu_unlock() { [ -z "${X1E_GPU_LOCK:-}" ] || exec 9>&-; }
 # Arguments are write or check, then the selected probes. run and run_cases
 # skip the others, so the list of checks below needs no conditions for them.
 programs=" ${*:2} "
@@ -118,10 +128,12 @@ run() {
     local probe=$1 minimum=$2 count
     shift 2
     selected "$probe" || return 0
+    gpu_lock
     if ! "./$probe" "$@" >"$probe.log" 2>&1; then
         cat "$probe.log" >&2
         return 1
     fi
+    gpu_unlock
     printf '%s  ' "$probe"
     if [ "$probe" = geometry ]; then
         grep '^GPU ' geometry.log
@@ -144,12 +156,29 @@ run() {
     fi
     total=$((total+count))
 }
+# Programs that print a list of findings and tell the result by exit status
+# count as one case.
+run_status() {
+    local probe=$1
+    shift
+    selected "$probe" || return 0
+    gpu_lock
+    if ! "./$probe" "$@" >"$probe.log" 2>&1; then
+        grep -vE '^(\[NM-V2 |objc\[)' "$probe.log" | tail -30 >&2
+        echo "$probe failed" >&2
+        return 1
+    fi
+    gpu_unlock
+    printf '%s  passed\n' "$probe"
+    total=$((total+1))
+}
 # Select only the resource cases by name. Avoid coupling to case numbers
 # or running unrelated stress tests when new cases are inserted.
 run_cases() {
     local probe=$1 name index
     shift
     selected "$probe" || return 0
+    gpu_lock
     "./$probe" --list >"$probe.cases"
     for name in "$@"; do
         index=$(awk -v name="$name" 'NF==2 && $2==name {print $1}' "$probe.cases")
@@ -162,6 +191,7 @@ run_cases() {
         fi
         total=$((total+1))
     done
+    gpu_unlock
     printf '%s  %d resource cases passed\n' "$probe" "$#"
 }
 geometry_count=9
@@ -299,19 +329,40 @@ run gather 64 "$1" gather.bin
 if [ "$1" = check ] && selected gather; then
     grep '^Cube corners 10944 components checked by CPU' gather.log
 fi
+for probe in mps_reduce compiler_cases library_loading argument_table large_surface_reuse two_plane_formats memoryless \
+             framebuffer_fetch_order transient_sizes rate_map format_views transient_attachments backdrop_vibrancy \
+             surface_memory; do
+    run_status "$probe"
+done
+if [ "$1" = check ]; then
+    # Apple misses the precision limits in four cases of math_intrinsics and
+    # inverts partial OpenGL sample coverage differently.
+    run_status math_intrinsics
+    run_status gl_compat
+    run_status short_loops
+fi
+if [ "$1" = check ]; then run metal3 57; else run metal3 49; fi
+run linear_subrect 54
+run list_restart 20
+run srgb_resolve 24
+run compute_texture_sync 560
+run mip_chain_blur 9
+if [ "$1" = check ]; then
+    # Apple GPUs before Apple10 ignore the sampler's LOD bias.
+    run sampler_bias 27
+fi
 run avatars 28 "$1" avatars.bin
 if [ "$1" = check ] && selected avatars; then
     grep '^PASS _neutral ' avatars.log
 fi
 printf 'Passed %d cases (%s)\n' "$total" "$1"
 SCRIPT
-bash run write "${probes[@]}"
+X1E_GPU_LOCK= bash run write "${probes[@]}"
 COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run "${references[@]}" ${extra[@]+"${extra[@]}"} | gzip -1 |
     "$@" 'set -euo pipefail
         work=$(mktemp -d "${TMPDIR:-/tmp}/metal-check.XXXXXXXX")
         trap '\''rm -rf -- "$work"'\'' EXIT
         cd "$work"
         gzip -dc | tar -xf -
-        lock='"${X1E_GPU_LOCK:-}"'
-        if [ -n "$lock" ]; then exec 9>"$HOME/$lock"; /usr/bin/lockf -t 1800 9; fi
+        export X1E_GPU_LOCK='"${X1E_GPU_LOCK:-}"'
         bash run check '"${probes[*]}"

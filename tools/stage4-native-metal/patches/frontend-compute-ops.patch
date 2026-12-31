@@ -1,0 +1,14 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -38427,6 +38427,10 @@ static void nm_v2_set_loader_path(id<MTLLibrary> lib, NSString *path) {
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+         return nil;
+     }
++    // Espresso builds these with +[NSURL URLWithString:] from a plain path, which NSData refuses (upstream #204).
++    if (url.scheme.length == 0 && url.path.length > 0) {
++        return [self newLibraryWithFile:url.path error:error];
++    }
+     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+     if (!data && url.isFileURL && url.path.length > 0) {
+         data = nm_v2_mmap_read_file(url.path.UTF8String);

@@ -1,0 +1,66 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -926,6 +926,21 @@ static inline bool nm_v2_is_raw_two_plane(uint64_t mtlFmt, uint16_t nmFmt) {
+            (mtlFmt == 543u && nmFmt == NM_FMT_YCBCR_P010);
+ }
+ 
++// Apple's OpenGL passes GL_SAMPLE_COVERAGE and GL_SAMPLE_MASK as descriptor SPI (upstream #180). Returns the samples
++// that survive both, or kNMV2AllSamples when none is dropped.
++static constexpr uint32_t kNMV2AllSamples = UINT32_MAX;
++static uint32_t nm_v2_sample_mask(MTLRenderPipelineDescriptor *descriptor) {
++    const NSUInteger samples = descriptor.sampleCount;
++    if (samples <= 1 || samples > 16 || ![descriptor respondsToSelector:sel_registerName("sampleMask")])
++        return kNMV2AllSamples;
++    const uint32_t all = (1u << samples) - 1u;
++    const float coverage = [[(id)descriptor valueForKey:@"sampleCoverage"] floatValue];
++    uint32_t covered = (1u << (uint32_t)lroundf(fminf(fmaxf(coverage, 0.0f), 1.0f) * samples)) - 1u;
++    if ([[(id)descriptor valueForKey:@"sampleCoverageInvert"] boolValue]) covered = ~covered;
++    const uint32_t mask = [[(id)descriptor valueForKey:@"sampleMask"] unsignedIntValue] & covered & all;
++    return mask == all ? kNMV2AllSamples : mask;
++}
++
+ static inline NSUInteger nm_v2_total_slices_for_desc(MTLTextureDescriptor *desc) {
+     if (!desc) return 1;
+     const NSUInteger arr = desc.arrayLength ? desc.arrayLength : 1;
+@@ -12567,7 +12582,11 @@ - (NSUInteger)tailSizeInBytes { return 0; }
+ - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
+ - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
+ - (NSUInteger)colorSpaceConversionMatrix { return 0; }
+-- (uint32_t)swizzleKey { return 0; }
++- (uint32_t)swizzleKey {
++    // As Apple's textures do: the swizzle packed with red in the low byte (upstream #180).
++    const MTLTextureSwizzleChannels c = self.swizzle;
++    return uint32_t(c.red) | uint32_t(c.green) << 8 | uint32_t(c.blue) << 16 | uint32_t(c.alpha) << 24;
++}
+ - (NSInteger)writeAccessPattern { return 0; }
+ - (IOSurfaceRef)_effectiveIoSurface {
+     if (_iosurface) return _iosurface;
+@@ -41466,6 +41485,7 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescripto
+         }
+         CC_SHA256_Final(layoutHash, &ctx);
+     }
++    const uint32_t sampleMask = nm_v2_sample_mask(descriptor);
+     uint8_t specHash[32]{};
+     {
+         CC_SHA256_CTX ctx;
+@@ -41483,6 +41503,8 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescripto
+             vsFn->_vsDriverParamOffsetVec4, vsFn->_vsDriverParamDwords,
+         };
+         CC_SHA256_Update(&ctx, extraWords, sizeof(extraWords));
++        // Only hashed when set, like the layout hash, so other pipeline keys are unchanged.
++        if (sampleMask != kNMV2AllSamples) CC_SHA256_Update(&ctx, &sampleMask, sizeof(sampleMask));
+         CC_SHA256_Update(&ctx, &mrtExt, sizeof(mrtExt));
+         // Stage B Run #9: include non-bytecode shader state (inline samplers, FS hardware prefetch,
+         // immediate constant pools, VPC linkage/sysvals, and binding reflection masks) so two PSOs
+@@ -41729,6 +41751,10 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescripto
+     if (descriptor.isAlphaToCoverageEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_COVERAGE;
+     if (descriptor.isAlphaToOneEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_ONE;
+     if (!descriptor.isRasterizationEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_RASTER_DISCARD;
++    if (sampleMask != kNMV2AllSamples) {
++        ext2.ext2_flags |= NM_V2_RP_EXT2_SAMPLE_MASK;
++        ext2.reserved0 = sampleMask;
++    }
+ 
+     // A-P0.2 / B2-P0.3: Ensure VS & FS device-level PVT_MEM scratch BOs when shaders spill.
+     NMV2TransientBO *vsPvtBO = nil;

@@ -1,0 +1,1020 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EMesh.hpp b/cpp/air-to-nir/include/air_to_nir/X1EMesh.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EMesh.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EMesh.hpp
+@@ -8,10 +8,14 @@
+ namespace x1e_mesh {
+ // All offsets are 32-bit words. One group owns a count, the vertex and
+ // primitive fields, and finally one index per corner (no subword races).
++// The low half of the count word is the primitive count.
+ struct Field {
+     std::string role, type, name, tag;
+     uint32_t ordinal = 0, offset = 0, width = 1;
+     bool primitive = false;
++    // A function constant may leave out a system value. The kernel, which knows the constant,
++    // reports the ones in use in the count word, from bit 15 + optional on.
++    uint32_t optional = 0, predicate = UINT32_MAX;
+ };
+ struct Layout {
+     uint32_t vertices = 0, primitives = 0, arity = 0, slot = 0, maxThreads = 0;
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/X1EStageInput.hpp
+@@ -58,10 +58,13 @@ struct Attribute {
+ };
+ inline constexpr const char *anchor = "generated(__nm.bary.first)";
+ inline constexpr const char *screen = "generated(__nm.bary.screen)";
++// The primitive ID written by a mesh stage. The one counted by the GPU numbers the slots
++// reserved for all groups of a draw instead.
++inline constexpr const char *meshPrimitiveId = "user(nm_primitive_id)";
+ struct Layout {
+     Attribute attr[31];
+     uint32_t mask, indexSlot;
+-    uint32_t patchPoints, pointIndexBits, barycentrics, amplification, icbBindings, tile;
++    uint32_t patchPoints, pointIndexBits, barycentrics, amplification, icbBindings, tile, meshPrimitive;
+ };
+ inline const Layout *&current() {
+     static thread_local const Layout *layout = nullptr;
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -643,6 +643,7 @@ static bool parse_mesh_output(AirModule &mod, AirEntryPointMeta &ep, const AirMe
+         arg.address_space = 1;
+         arg.access = 2;
+         bool position = false;
++        uint32_t optional = 0;
+         for (unsigned block = 0; block < 2; ++block) {
+             auto *fields = get_md(mod, info->operands[block + 1]);
+             if (!fields || fields->kind != MdKind::Node || fields->operands.size() > 64)
+@@ -651,7 +652,13 @@ static bool parse_mesh_output(AirModule &mod, AirEntryPointMeta &ep, const AirMe
+             for (auto id : fields->operands) {
+                 auto *md = get_md(mod, id);
+                 x1e_mesh::Field f;
+-                if (!md || md->operands.empty() || !md_is_string(mod, md->operands[0], key) ||
++                uint32_t clips = 0;
++                size_t at = 0;
++                if (md && md->operands.size() > 2 && md_is_string(mod, md->operands[0], key) && key == "air.function_constant") {
++                    if (!md_is_fc_pred_global(mod, md->operands[1], f.predicate)) return false;
++                    at = 2;
++                }
++                if (!md || md->operands.size() <= at || !md_is_string(mod, md->operands[at], key) ||
+                     key.compare(0, 4, "air.") != 0)
+                     return false;
+                 f.role = key.substr(4);
+@@ -659,17 +666,24 @@ static bool parse_mesh_output(AirModule &mod, AirEntryPointMeta &ep, const AirMe
+                 f.offset = stride;
+                 if (f.role == (block ? "mesh_primitive_data" : "mesh_vertex_data")) {
+                     uint64_t n = 0;
+-                    if (md->operands.size() < 3 || !md_is_uint(mod, md->operands[1], n) || n >= 64 ||
+-                        !md_is_string(mod, md->operands[2], f.tag))
++                    if (md->operands.size() < at + 3 || !md_is_uint(mod, md->operands[at + 1], n) || n >= 64 ||
++                        !md_is_string(mod, md->operands[at + 2], f.tag))
+                         return false;
+                     f.ordinal = n;
+                 } else if (block) {
+                     if (f.role != "primitive_culled" && f.role != "render_target_array_index" &&
+-                        f.role != "viewport_array_index")
++                        f.role != "viewport_array_index" && f.role != "primitive_id")
+                         return false;
+                 } else if (f.role == "position")
+                     position = true;
+-                else if (f.role != "point_size")
++                else if (f.role == "clip_distance") {
++                    uint64_t n = 1;
++                    std::string tag;
++                    if (md->operands.size() > at + 2 && md_is_string(mod, md->operands[at + 1], tag) &&
++                        tag == "air.clip_distance_array_size" && (!md_is_uint(mod, md->operands[at + 2], n) || !n || n > 8))
++                        return false;
++                    clips = uint32_t(n);
++                } else if (f.role != "point_size")
+                     return false;
+                 auto field = parse_output_node(mod, *md, 0);
+                 f.type = field.type_name;
+@@ -684,8 +698,10 @@ static bool parse_mesh_output(AirModule &mod, AirEntryPointMeta &ep, const AirMe
+                     scalar.pop_back();
+                 }
+                 if (scalar != "float" && scalar != "half" && scalar != "int" && scalar != "uint" &&
+-                    scalar != "short" && scalar != "ushort" && scalar != "bool")
++                    scalar != "short" && scalar != "ushort" && scalar != "bool" && scalar != "char" && scalar != "uchar")
+                     return false;
++                if (f.predicate != UINT32_MAX && f.role.compare(0, 5, "mesh_") != 0) f.optional = ++optional;
++                if (clips) f.width = clips;
+                 stride += f.width;
+                 layout.fields.push_back(std::move(f));
+             }
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2898,6 +2898,11 @@ private:
+                     idx.range = 1;
+                     idx.dest_type = nir_type_uint32;
+                     idx.io_semantics.location = VARYING_SLOT_PRIMITIVE_ID;
++                    if (auto *layout = x1e_stage::current(); layout && layout->meshPrimitive) {
++                        idx.io_semantics.location = VARYING_SLOT_VAR0 + pbase;
++                        meta_.input_name_by_slot[idx.io_semantics.location] = x1e_stage::meshPrimitiveId;
++                        meta_.input_interp_by_slot[idx.io_semantics.location] = 1u;
++                    }
+                     idx.io_semantics.num_slots = 1;
+                     av.ssa = cast_sysval_to_type(_nir_build_load_input(&b_, 1, 32, nir_imm_int(&b_, 0), idx), tid);
+                 } else {
+@@ -5499,7 +5504,8 @@ private:
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                             name + " selected texture/sampler missing dynamic condition");
+             }
+-            const bool is_void_op = starts_with(name, "air.write_texture_") || starts_with(name, "air.block_read_");
++            const bool is_void_op = starts_with(name, "air.write_texture_") || starts_with(name, "air.block_read_") ||
++                                    starts_with(name, "air.atomic_store_explicit_texture_");
+             const bool is_sparse = (!is_void_op && inst.type_id < cur_mod_->types.size() &&
+                                     cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
+                                     cur_mod_->types[inst.type_id].fields.size() >= 2);
+@@ -5563,7 +5569,8 @@ private:
+         if (args[0].ptr.null_tex_cond) {
+             nir_def *ncond = args[0].ptr.null_tex_cond;
+             bool const_null = false;
+-            const bool is_void_op = starts_with(name, "air.write_texture_") || starts_with(name, "air.block_read_");
++            const bool is_void_op = starts_with(name, "air.write_texture_") || starts_with(name, "air.block_read_") ||
++                                    starts_with(name, "air.atomic_store_explicit_texture_");
+             const bool is_sparse = (!is_void_op && inst.type_id < cur_mod_->types.size() &&
+                                     cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
+                                     cur_mod_->types[inst.type_id].fields.size() >= 2);
+@@ -5837,6 +5844,25 @@ private:
+             return true;
+         }
+ 
++        // Adreno has no atomic image load or store. A load adds zero and a store is an exchange,
++        // so both are ordered with the other atomics on the texel.
++        // AIR passes the color of a store before the coordinates, and the order and scope last.
++        if (starts_with(name, "air.atomic_load_explicit_texture_") || starts_with(name, "air.atomic_store_explicit_texture_")) {
++            const bool store = starts_with(name, "air.atomic_store_");
++            std::vector<AirVal> next = args;
++            if (next.size() < (store ? 5u : 4u) || (store && !next[1].ssa))
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed texture atomic args");
++            if (store) {
++                std::rotate(next.begin() + 1, next.begin() + 2, next.end() - 2);
++            } else {
++                next.insert(next.end() - 2, make_zero_val(inst.type_id));
++            }
++            const std::string kind = name.substr(name.find("_explicit_texture_"));
++            if (!lower_texture_call((store ? "air.atomic_exchange" : "air.atomic_fetch_add") + kind, inst, next, out)) return false;
++            if (store) out.ssa = nullptr;
++            return true;
++        }
++
+         // 1b. Texture atomics: air.atomic_fetch_<op>_explicit_texture_* / air.atomic_exchange_explicit_texture_*
+         if (starts_with(name, "air.atomic_fetch_") || starts_with(name, "air.atomic_exchange_explicit_texture_") ||
+             starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_")) {
+@@ -5867,11 +5893,13 @@ private:
+             // AIR 2.x texture atomics (e.g. air.atomic_fetch_max_explicit_texture_2d.i16.u.v4i32)
+             // pass an optional spatial texel-offset vector (matching coord's spatial component count,
+             // often 16-bit) before the <4 x i32>/<4 x i64> data vector.
+-            if (data_idx + 1u < args.size() && args[data_idx].ssa && args[data_idx + 1u].ssa &&
++            const auto is_texel = [&](size_t i) {
++                return i < args.size() && ((is_cmpxchg && args[i].is_ptr) ||
++                                           (args[i].ssa && args[i].ssa->num_components == 4 && args[i].ssa->bit_size >= 32));
++            };
++            if (data_idx + 1u < args.size() && args[data_idx].ssa &&
+                 !is_fp_type(args[data_idx].type_id) &&
+-                args[data_idx].ssa->num_components == spatial_c &&
+-                args[data_idx + 1u].ssa->num_components == 4 &&
+-                args[data_idx + 1u].ssa->bit_size >= 32) {
++                args[data_idx].ssa->num_components == spatial_c && is_texel(data_idx + 1u)) {
+                 nir_def *off_i32 = as_i32_sext(args[data_idx].ssa);
+                 const uint32_t ncomp = std::min<uint32_t>(coord->num_components, 4u);
+                 nir_def *lanes[4]{};
+@@ -5923,10 +5951,14 @@ private:
+             };
+             nir_def *old_scalar = nullptr;
+             if (is_cmpxchg) {
+-                if (data_idx + 1u >= args.size() || !args[data_idx].ssa || !args[data_idx + 1u].ssa) {
++                // The expected color is a thread variable. It receives the previous one.
++                AirVal expected;
++                const uint32_t texel_tid = data_idx + 1u < args.size() ? args[data_idx + 1u].type_id : 0u;
++                if (data_idx + 1u >= args.size() || !args[data_idx].is_ptr || !args[data_idx + 1u].ssa ||
++                    !lower_load(args[data_idx].ptr, texel_tid, 4, expected) || !expected.ssa) {
+                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing cmpxchg operands");
+                 }
+-                nir_def *cmp_s = nir_channel(&b_, args[data_idx].ssa, 0);
++                nir_def *cmp_s = nir_channel(&b_, expected.ssa, 0);
+                 nir_def *val_s = nir_channel(&b_, args[data_idx + 1u].ssa, 0);
+                 const enum pipe_format afmt = atomic_pipe_format(cmp_s->bit_size);
+                 if (afmt == PIPE_FORMAT_NONE || cmp_s->bit_size != val_s->bit_size) {
+@@ -5947,6 +5979,15 @@ private:
+                     aidx.atomic_op = nir_atomic_op_cmpxchg;
+                     old_scalar = _nir_build_image_atomic_swap(&b_, cmp_s->bit_size, h, coord, sample0, cmp_s, val_s, aidx);
+                 }
++                nir_def *zero = nir_imm_intN_t(&b_, 0, old_scalar->bit_size);
++                nir_def *lanes[4] = {old_scalar, zero, zero, zero};
++                AirVal previous;
++                previous.type_id = texel_tid;
++                previous.ssa = nir_vec(&b_, lanes, expected.ssa->num_components);
++                if (!lower_store(args[data_idx].ptr, previous, 4)) return false;
++                out.type_id = inst.type_id;
++                out.ssa = nir_ieq(&b_, old_scalar, cmp_s);
++                return true;
+             } else {
+                 if (data_idx >= args.size() || !args[data_idx].ssa) {
+                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing data operand");
+@@ -6529,8 +6570,15 @@ private:
+         if (op == "primitive_count") {
+             offset = nir_imm_int(&b_, 0);
+             value = nir_umin(&b_, args[1].ssa, nir_imm_int(&b_, m.primitives));
++            uint32_t used = 0;
++            for (auto &f : m.fields) {
++                uint32_t on = 1;
++                if (f.optional && (!eval_static_global_u32(f.predicate, on) || on)) used |= 1u << (15 + f.optional);
++            }
++            value = nir_ior_imm(&b_, value, used);
+         } else {
+-            bool data = op == "vertex_data" || op == "primitive_data";
++            const bool clip = op == "clip_distance";
++            bool data = clip || op == "vertex_data" || op == "primitive_data";
+             if (args.size() != (data ? 4 : 3))
+                 return invalid();
+             nir_def *index = args[data ? 2 : 1].ssa;
+@@ -6546,17 +6594,18 @@ private:
+                 uint64_t ordinal = 0;
+                 if (data && !eval_const_u64(args[1].ssa, ordinal))
+                     return invalid();
+-                const std::string role = data ? "mesh_" + op : op;
++                const std::string role = data && !clip ? "mesh_" + op : op;
+                 const x1e_mesh::Field *field = nullptr;
+                 for (auto &f : m.fields)
+-                    if (f.role == role && f.ordinal == ordinal)
++                    if (f.role == role && (clip || f.ordinal == ordinal))
+                         field = &f;
+-                if (!field || field->width != value->num_components)
++                if (!field || (clip ? ordinal >= field->width || value->num_components != 1
++                                    : field->width != value->num_components))
+                     return invalid();
+                 bool p = field->primitive;
+                 valid = nir_ult_imm(&b_, index, p ? m.primitives : m.vertices);
+                 offset = nir_iadd_imm(&b_, nir_imul_imm(&b_, index, p ? m.primitiveStride : m.vertexStride),
+-                                      (p ? m.primitiveBase() : 1u) + field->offset);
++                                      (p ? m.primitiveBase() : 1u) + field->offset + (clip ? uint32_t(ordinal) : 0u));
+                 if (field->type.compare(0, 4, "half") == 0)
+                     value = nir_f2f32(&b_, value);
+                 if (field->type.compare(0, 5, "short") == 0)
+@@ -7392,6 +7441,8 @@ private:
+             starts_with(name, "air.atomic_fetch_") ||
+             starts_with(name, "air.atomic_exchange_explicit_texture_") ||
+             starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_") ||
++            starts_with(name, "air.atomic_load_explicit_texture_") ||
++            starts_with(name, "air.atomic_store_explicit_texture_") ||
+             starts_with(name, "air.gather_") ||
+             starts_with(name, "air.get_width_texture_") || starts_with(name, "air.get_width_depth_") ||
+             starts_with(name, "air.get_height_texture_") || starts_with(name, "air.get_height_depth_") ||
+@@ -8501,6 +8552,81 @@ private:
+                 inst.type_id);
+             return true;
+         }
++        // Quad scans, votes and the shuffles that fill in from a second vector. A quad is four
++        // consecutive lanes, some of which may not run at the end of a threadgroup.
++        auto quad_mask = [&](nir_def *predicate) -> nir_def * {
++            auto *word = tile_mask(predicate);
++            return nir_iand_imm(&b_, nir_ushr(&b_, word, nir_iand_imm(&b_, subgroup_lane(), 28)), 15);
++        };
++        auto quad_first = [&]() -> nir_def * {
++            return nir_ior(&b_, nir_iand_imm(&b_, subgroup_lane(), ~3), nir_find_lsb(&b_, quad_mask(nir_imm_true(&b_))));
++        };
++        auto as_condition = [&](nir_def *v) { return v->bit_size == 1 ? v : nir_ine_imm(&b_, v, 0); };
++        if (starts_with(op, "air.quad_prefix_") && a0()) {
++            meta_.uses_subgroups = true;
++            const bool inclusive = contains(op, "_inclusive_"), product = contains(op, "_product.");
++            const bool fp = contains(op, "f32") || contains(op, "f16");
++            const nir_op rop = product ? (fp ? nir_op_fmul : nir_op_imul) : (fp ? nir_op_fadd : nir_op_iadd);
++            auto *lane = nir_iand_imm(&b_, subgroup_lane(), 3);
++            auto *running = quad_mask(nir_imm_true(&b_));
++            out.ssa = apply_per_comp(a0(), [&](nir_def *c) -> nir_def * {
++                auto id = nir_alu_binop_identity(rop, c->bit_size);
++                auto *identity = nir_build_imm(&b_, 1, c->bit_size, &id);
++                auto *result = identity;
++                for (unsigned i = 0; i < (inclusive ? 4u : 3u); ++i) {
++                    auto *before = inclusive ? nir_uge_imm(&b_, lane, i) : nir_ugt_imm(&b_, lane, i);
++                    auto *use = nir_iand(&b_, before, nir_ine_imm(&b_, nir_iand_imm(&b_, running, 1u << i), 0));
++                    auto *value = _nir_build_quad_broadcast(&b_, c, nir_imm_int(&b_, i));
++                    result = nir_build_alu2(&b_, rop, result, nir_bcsel(&b_, use, value, identity));
++                }
++                return result;
++            });
++            return true;
++        }
++        if (starts_with(op, "air.quad_broadcast_first.") && a0()) {
++            meta_.uses_subgroups = true;
++            auto *lane = quad_first();
++            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
++            return true;
++        }
++        if ((op == "air.quad_any" || op == "air.quad_all") && a0()) {
++            meta_.uses_subgroups = true;
++            auto *cond = as_condition(a0());
++            out.ssa = op == "air.quad_any" ? nir_ine_imm(&b_, quad_mask(cond), 0)
++                                           : nir_ieq_imm(&b_, quad_mask(nir_inot(&b_, cond)), 0);
++            return true;
++        }
++        if (op == "air.quad_is_first") {
++            meta_.uses_subgroups = true;
++            out.ssa = nir_ieq(&b_, subgroup_lane(), quad_first());
++            return true;
++        }
++        if ((starts_with(op, "air.quad_ballot") && a0()) || starts_with(op, "air.quad_active_threads_mask")) {
++            meta_.uses_subgroups = true;
++            uint32_t dnc = 1, dbs = 16; bool dfp = false;
++            get_vec_info(inst.type_id, dnc, dbs, dfp);
++            out.ssa = nir_u2uN(&b_, quad_mask(starts_with(op, "air.quad_ballot") ? as_condition(a0()) : nir_imm_true(&b_)), dbs);
++            return true;
++        }
++        if ((starts_with(op, "air.simd_shuffle_and_fill_") || starts_with(op, "air.quad_shuffle_and_fill_")) &&
++            args.size() == 4 && args[0].ssa && args[1].ssa && args[2].ssa && args[3].ssa) {
++            // Lanes form blocks of `modulo`, a power of two. Lanes shifted in come from the filling vector.
++            meta_.uses_subgroups = true;
++            auto *hw = subgroup_lane();
++            auto *mask = nir_iadd_imm(&b_, as_u32(args[3].ssa), -1);
++            auto *lane = nir_iand(&b_, hw, mask), *delta = as_u32(args[2].ssa);
++            const bool down = contains(op, "_fill_down.");
++            auto *moved = down ? nir_iadd(&b_, lane, delta) : nir_isub(&b_, lane, delta);
++            auto *inside = down ? nir_uge(&b_, mask, moved) : nir_uge(&b_, lane, delta);
++            auto *source = nir_ior(&b_, nir_iand(&b_, hw, nir_inot(&b_, mask)), nir_iand(&b_, moved, mask));
++            nir_def *lanes[16];
++            const unsigned n = std::min<unsigned>(args[0].ssa->num_components, 16u);
++            for (unsigned i = 0; i < n; ++i)
++                lanes[i] = nir_bcsel(&b_, inside, _nir_build_shuffle(&b_, nir_channel(&b_, args[0].ssa, i), source),
++                                     _nir_build_shuffle(&b_, nir_channel(&b_, args[1].ssa, i), source));
++            out.ssa = n == 1 ? lanes[0] : nir_vec(&b_, lanes, n);
++            return true;
++        }
+         // 5. Quad broadcast & shuffles (WebGPU quadSwap* / Dawn-Metal)
+         if (starts_with(op, "air.quad_broadcast.") && a0() && a1()) {
+             meta_.uses_subgroups = true;
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -948,6 +948,12 @@ typedef struct NmV2ComputeBundle {
+ int32_t nm_v2_batch_patch_mark(NmV2CommandBatch *batch, uint64_t factors, uint64_t args, size_t *mark);
+ int32_t nm_v2_batch_finish_patch(NmV2CommandBatch *batch, size_t mark);
+ int32_t nm_v2_batch_finish_tile(NmV2CommandBatch *batch, size_t mark);
++// Object and mesh stages run before the render pass. If one depends on a draw of the same pass, the
++// pass is split there and *split is set to 1. planes: 1 depth, 2 stencil, as attached by the application.
++int32_t nm_v2_batch_finish_mesh(NmV2Device *dev, NmV2CommandBatch *batch, size_t mark, uint32_t planes,
++                                uint32_t declared, uint32_t *split);
++int32_t nm_v2_batch_use_prepass_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
++                                         uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
+ 
+ int32_t nm_v2_batch_commit_compute_bundle(
+     NmV2CommandBatch *batch,
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -530,6 +530,82 @@ enum PlannedOp {
+     },
+ }
+ 
++/// Barriers of a pass that a draw access came before. `NEVER` means there was no such access.
++const NEVER: u32 = u32::MAX;
++
++#[derive(Debug, Clone, Copy)]
++struct DrawnResource {
++    va: u64,
++    end: u64,
++    first_read: u32,
++    first_write: u32,
++}
++
++/// Collected incrementally, so a pass with many mesh draws does not scan its commands again each time.
++#[derive(Debug, Default)]
++struct DrawnAccesses {
++    pass_id: u32,
++    /// Commands after `BeginPass` that are covered. Work moved before the pass does not change it.
++    scanned: usize,
++    /// Bound since the last draw.
++    pending: Vec<(NmResourceToken, u32)>,
++    resources: crate::FxHashMap<(u64, u32), DrawnResource>,
++    barriers: u32,
++    first_draw: Option<u32>,
++    /// Commands after `BeginPass` up to and including the last draw.
++    drawn_to: usize,
++}
++
++/// A visibility result buffer whose pass was split. Later parts add to the first one.
++#[derive(Debug)]
++struct SplitQueries {
++    reset: bool,
++    offsets: BTreeSet<u64>,
++}
++
++/// Attachment planes that the application attached, for `finish_mesh_dispatch`. A plane that only
++/// exists because the texture has a combined format must keep its contents.
++pub const KEEP_DEPTH: u32 = 1;
++pub const KEEP_STENCIL: u32 = 2;
++
++fn ranges_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
++    a.0 != 0 && b.0 != 0 && a.0 < b.1 && b.0 < a.1
++}
++
++fn address_range(desc: Option<NmResourceDescriptor>) -> (u64, u64) {
++    desc.map_or((0, 0), |d| (d.gpu_addr.va, d.gpu_addr.va.saturating_add(d.gpu_addr.size_bytes)))
++}
++
++/// The graphics state in effect after `ops`, as the shortest list of commands in their order.
++fn lasting_state(ops: &[PlannedOp]) -> Vec<PlannedOp> {
++    use PlannedOp::*;
++    let mut seen = std::collections::HashSet::new();
++    let mut state: Vec<PlannedOp> = ops
++        .iter()
++        .rev()
++        .copied()
++        .filter(|op| {
++            let key = match *op {
++                BindRenderPipeline { .. } => (0, 0, 0, 0),
++                SetViewportScissor { viewport_index, .. } => (1, viewport_index, 0, 0),
++                SetViewportsScissors { .. } => (2, 0, 0, 0),
++                SetVertexBuffers { .. } => (3, 0, 0, 0),
++                SetDepthStencilState { .. } => (4, 0, 0, 0),
++                SetDepthBias { flags, .. } => (5, flags, 0, 0),
++                SetBlendColor { .. } => (6, 0, 0, 0),
++                SetGraphicsConstants { stage, dst_off_vec4s, bytes } => (7, stage, dst_off_vec4s, bytes.len),
++                SetGraphicsBindless { slot, .. } => (8, slot, 0, 0),
++                SetShaderUbo { stage, ubo_idx, .. } => (9, stage, ubo_idx, 0),
++                SetFsPrefetch { .. } => (10, 0, 0, 0),
++                _ => return false,
++            };
++            seen.insert(key)
++        })
++        .collect();
++    state.reverse();
++    state
++}
++
+ /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
+ #[derive(Debug)]
+ pub struct CommandPlan {
+@@ -555,6 +631,12 @@ pub struct CommandPlan {
+     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
+     pass_layer_pitches: Vec<(u32, [u32; 18])>,
+     pass_sample_positions: Vec<(u32, u32)>,
++    /// Resources declared for the object and mesh stages of a pass. Those stages run before it.
++    pass_prepass_resources: Vec<(u32, NmResourceToken, u32)>,
++    /// What the draws of the open pass accessed so far, for `finish_mesh_dispatch`.
++    drawn: DrawnAccesses,
++    /// Set while the open pass continues one that was split with a visibility result buffer.
++    split_queries: Option<SplitQueries>,
+     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+     oq_scratch: Option<(NmResourceToken, u64, u32)>,
+     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
+@@ -584,6 +666,9 @@ impl CommandPlan {
+             pass_separate_stencil: Vec::new(),
+             pass_layer_pitches: Vec::new(),
+             pass_sample_positions: Vec::new(),
++            pass_prepass_resources: Vec::new(),
++            drawn: DrawnAccesses::default(),
++            split_queries: None,
+             oq_scratch: None,
+             max_ib_dwords: 16384,
+             max_ib_bo_refs: 256,
+@@ -622,6 +707,9 @@ impl CommandPlan {
+         self.pass_separate_stencil.clear();
+         self.pass_layer_pitches.clear();
+         self.pass_sample_positions.clear();
++        self.pass_prepass_resources.clear();
++        self.drawn = DrawnAccesses::default();
++        self.split_queries = None;
+         self.oq_scratch = None;
+         self.committed = false;
+     }
+@@ -689,6 +777,14 @@ impl CommandPlan {
+         }
+     }
+ 
++    /// `use_resource` for the object and mesh stages of the open pass only.
++    pub fn use_prepass_resource(&mut self, token: NmResourceToken, access_mask: u32) {
++        self.explicit_leases.add(token, access_mask);
++        if self.active_pass_id != 0 {
++            self.pass_prepass_resources.push((self.active_pass_id, token, access_mask));
++        }
++    }
++
+     pub fn begin_render_pass(&mut self, unsplittable: bool) -> Result<u32, PlanError> {
+         if self.active_pass_id != 0 {
+             return Err(PlanError::PassAlreadyOpen(self.active_pass_id));
+@@ -1577,7 +1673,6 @@ impl CommandPlan {
+     /// the physical pass, dispatch once outside GMEM replay, then continue
+     /// the same Metal encoder with its persistent graphics state intact.
+     pub fn finish_tile_dispatch(&mut self, mark: usize) -> bool {
+-        use native_metal_schema::attachment_flags as af;
+         use PlannedOp::*;
+         let pid = self.active_pass_id;
+         let Some(idx) = self.active_pass_desc.map(|i| i as usize) else { return false };
+@@ -1591,7 +1686,7 @@ impl CommandPlan {
+             matches!(op, BeginPass { pass_id, .. } if *pass_id == pid)) else {
+             return false;
+         };
+-        let BeginPass { array_len, unsplittable, .. } = self.ops[begin] else { return false };
++        let BeginPass { array_len, .. } = self.ops[begin] else { return false };
+         let added = &self.ops[mark..];
+         let desc = &self.arenas.pass_descs[idx];
+         if array_len > 1 || desc.sample_count > 1
+@@ -1605,38 +1700,229 @@ impl CommandPlan {
+         {
+             return false;
+         }
++        self.split_active_pass(begin, mark, KEEP_DEPTH | KEEP_STENCIL).is_ok()
++    }
++
++    /// End the open pass before `mark`, run the commands recorded since, and continue the same
++    /// encoder in a new pass that loads what the first one stored.
++    fn split_active_pass(&mut self, begin: usize, mark: usize, planes: u32) -> Result<(), EmitStatus> {
++        use native_metal_schema::attachment_flags as af;
++        use PlannedOp::*;
++        let pid = self.active_pass_id;
++        let idx = self.active_pass_desc.ok_or(EmitStatus::InvalidArgument)? as usize;
++        let BeginPass { array_len, unsplittable, .. } = self.ops[begin] else {
++            return Err(EmitStatus::InvalidArgument);
++        };
+         // No draws, queries, events or resource updates may execute twice.
+-        let state: Vec<_> = self.ops[begin+1..mark].iter().copied().filter(|op| matches!(op,
+-            BindRenderPipeline { .. } | SetViewportScissor { .. } | SetViewportsScissors { .. }
+-            | SetVertexBuffers { .. } | SetDepthStencilState { .. } | SetDepthBias { .. }
+-            | SetBlendColor { .. } | SetGraphicsConstants { .. } | SetGraphicsBindless { .. }
+-            | SetShaderUbo { .. } | SetFsPrefetch { .. })).collect();
+-        let mut next = desc.clone();
++        let state = lasting_state(&self.ops[begin + 1..mark]);
++        let query = self.ops[begin + 1..mark].iter().rev().copied().find(|op| matches!(op, SetVisibilityResult { .. }));
+         let first = &mut self.arenas.pass_descs[idx];
+-        for a in first.color_attachments.iter_mut().chain(&mut first.depth_stencil_attachment) {
+-            if a.texture.id != 0 { a.store_action = StoreAction::Store; }
++        let mut next = first.clone();
++        for a in &mut first.color_attachments {
++            // Only the last part resolves.
++            if a.texture.id != 0 {
++                a.store_action = StoreAction::Store;
++                a.resolve_texture = None;
++            }
+         }
+-        for a in next.color_attachments.iter_mut().chain(&mut next.depth_stencil_attachment) {
++        for a in &mut next.color_attachments {
+             if a.texture.id != 0 { a.load_action = LoadAction::Load; }
+         }
+-        if first.stencil_flags & af::HAS_STENCIL_ACTIONS != 0 {
++        if planes & KEEP_DEPTH != 0 {
++            if let Some(a) = &mut first.depth_stencil_attachment { a.store_action = StoreAction::Store; }
++            if let Some(a) = &mut next.depth_stencil_attachment { a.load_action = LoadAction::Load; }
++        }
++        if planes & KEEP_STENCIL != 0 && first.stencil_flags & af::HAS_STENCIL_ACTIONS != 0 {
+             first.stencil_flags = (first.stencil_flags & !(af::STENCIL_STORE_MASK << af::STENCIL_STORE_SHIFT))
+                 | ((StoreAction::Store as u32) << af::STENCIL_STORE_SHIFT);
+             next.stencil_flags = (next.stencil_flags & !(af::STENCIL_LOAD_MASK << af::STENCIL_LOAD_SHIFT))
+                 | ((LoadAction::Load as u32) << af::STENCIL_LOAD_SHIFT);
+         }
+         let commands = self.ops.split_off(mark);
+-        if self.end_render_pass().is_err() { return false; }
++        self.active_pass_id = 0;
++        self.ops.push(EndPass { pass_id: pid });
+         self.explicit_barrier(true, true);
+         self.ops.extend(commands);
+         self.explicit_barrier(true, true);
+-        let Ok(new_pid) = self.begin_render_pass_with_desc_array_len(next, unsplittable, array_len)
+-            else { return false };
++        let new_pid = self
++            .begin_render_pass_with_desc_array_len(next, unsplittable, array_len)
++            .map_err(|_| EmitStatus::InvalidArgument)?;
++        // Everything else that belongs to a pass is kept by its ID.
+         if let Some(resources) = self.pass_use_resources.get(&pid).cloned() {
+             self.pass_use_resources.insert(new_pid, resources);
+         }
++        for i in 0..self.pass_prepass_resources.len() {
++            let (id, token, access) = self.pass_prepass_resources[i];
++            if id == pid { self.pass_prepass_resources[i] = (new_pid, token, access); }
++        }
++        if let Some(&(_, pitches)) = self.pass_layer_pitches.iter().find(|p| p.0 == pid) {
++            self.pass_layer_pitches.push((new_pid, pitches));
++        }
++        if let Some(&(_, positions)) = self.pass_sample_positions.iter().find(|p| p.0 == pid) {
++            self.pass_sample_positions.push((new_pid, positions));
++        }
++        if let Some(i) = self.pass_separate_stencil.iter().position(|p| p.0 == pid) {
++            let mut stencil = self.pass_separate_stencil[i].1;
++            if planes & KEEP_STENCIL != 0 {
++                self.pass_separate_stencil[i].1.store_action = StoreAction::Store;
++                stencil.load_action = LoadAction::Load;
++            }
++            self.pass_separate_stencil.push((new_pid, stencil));
++        }
++        if let Some((buffer, result_type)) = pass_visibility_for(&self.pass_visibility, pid) {
++            let queries = self.split_queries.get_or_insert_with(|| SplitQueries {
++                reset: result_type == VisibilityResultType::Reset,
++                offsets: BTreeSet::new(),
++            });
++            queries.offsets.extend(self.ops[begin + 1..].iter().filter_map(|op| match *op {
++                SetVisibilityResult { mode, offset } if mode != VisibilityResultMode::Disabled => Some(offset),
++                _ => None,
++            }));
++            self.explicit_leases.add(buffer, ACCESS_READ | ACCESS_WRITE);
++            self.pass_visibility.push((new_pid, buffer, VisibilityResultType::Accumulate));
++        }
+         self.ops.extend(state);
+-        true
++        self.ops.extend(query);
++        Ok(())
++    }
++
++    /// Brings `drawn` up to `mark` in the open pass, which starts at `begin`.
++    fn scan_draws(&mut self, begin: usize, mark: usize, describe: &dyn Fn(NmResourceToken) -> Option<NmResourceDescriptor>) {
++        use PlannedOp::*;
++        let pid = self.active_pass_id;
++        if self.drawn.pass_id != pid {
++            self.drawn = DrawnAccesses { pass_id: pid, ..DrawnAccesses::default() };
++        }
++        let drawn = &mut self.drawn;
++        let from = (begin + 1 + drawn.scanned).min(mark);
++        for (i, op) in self.ops[from..mark].iter().enumerate() {
++            match *op {
++                SetGraphicsBindless { referenced_resources, .. } =>
++                    drawn.pending.extend_from_slice(referenced_resources.of(&self.arenas.resource_refs)),
++                SetVertexBuffers { bindings, .. } =>
++                    drawn.pending.extend(bindings.of(&self.arenas.vb_bindings).iter().map(|b| (b.buffer, ACCESS_READ))),
++                SetShaderUbo { stage, buffer, .. } if stage != 5 => drawn.pending.push((buffer, ACCESS_READ)),
++                ExplicitBarrier { fb_fetch_only: false, compute_only: false, .. } | FenceSync { is_signal: false } =>
++                    drawn.barriers += 1,
++                _ => {}
++            }
++            if !is_draw_op(op) { continue; }
++            match *op {
++                DrawIndexedPrimitives { index_buffer, .. } => drawn.pending.push((index_buffer, ACCESS_READ)),
++                DrawPrimitivesIndirect { indirect_buffer, .. } => drawn.pending.push((indirect_buffer, ACCESS_READ)),
++                DrawIndexedPrimitivesIndirect { index_buffer, indirect_buffer, .. } =>
++                    drawn.pending.extend([(index_buffer, ACCESS_READ), (indirect_buffer, ACCESS_READ)]),
++                _ => {}
++            }
++            drawn.first_draw.get_or_insert(drawn.barriers);
++            drawn.drawn_to = from + i - begin;
++            let now = drawn.barriers;
++            for (token, access) in drawn.pending.drain(..) {
++                let entry = drawn.resources.entry((token.id, token.generation)).or_insert_with(|| {
++                    let (va, end) = address_range(describe(token));
++                    DrawnResource { va, end, first_read: NEVER, first_write: NEVER }
++                });
++                if access & !ACCESS_WRITE != 0 { entry.first_read = entry.first_read.min(now); }
++                if access & ACCESS_WRITE != 0 { entry.first_write = entry.first_write.min(now); }
++            }
++        }
++        drawn.scanned = mark - begin - 1;
++    }
++
++    /// True if the commands from `mark` on have to run after a draw recorded before them.
++    fn follows_draws(&self, mark: usize, declared: bool, describe: &dyn Fn(NmResourceToken) -> Option<NmResourceDescriptor>) -> bool {
++        use PlannedOp::*;
++        let drawn = &self.drawn;
++        let Some(first_draw) = drawn.first_draw else { return false };
++        let empty = Vec::new();
++        let drawn_declared = self.pass_use_resources.get(&self.active_pass_id).unwrap_or(&empty);
++        // Metal orders nothing within a pass without a barrier. Writes to a resource that is bound
++        // to both sides are ordered anyway. Anything less certain needs the barrier, or every mesh
++        // draw of an application that declares its resources as writable would split the pass.
++        let settled = |access: u32| access < drawn.barriers;
++        let conflict = |token: NmResourceToken, access: u32, bound: bool| {
++            let range = address_range(describe(token));
++            let write = access & ACCESS_WRITE != 0;
++            drawn.resources.iter().any(|(&(id, generation), r)| {
++                ((id == token.id && generation == token.generation) || ranges_overlap(range, (r.va, r.end)))
++                    && ((r.first_write != NEVER && (bound || settled(r.first_write)))
++                        || (write && r.first_read != NEVER && settled(r.first_read)))
++            }) || (settled(first_draw) && drawn_declared.iter().any(|&(other, other_access)| {
++                (write || other_access & ACCESS_WRITE != 0)
++                    && (other == token || ranges_overlap(range, address_range(describe(other))))
++            }))
++        };
++        self.ops[mark..].iter().any(|op| match *op {
++            SetComputeBindless { referenced_resources, .. } =>
++                referenced_resources.of(&self.arenas.resource_refs).iter().any(|&(t, a)| conflict(t, a, true)),
++            SetShaderUbo { buffer, .. } => conflict(buffer, ACCESS_READ, true),
++            BlitCopyBuffer { src, .. } => conflict(src, ACCESS_READ, true),
++            DispatchCompute { bound_resources, .. } =>
++                bound_resources.of(&self.arenas.resource_refs).iter().any(|&(t, a)| conflict(t, a, true)),
++            DispatchComputeIndirect { indirect_buffer, bound_resources, .. } =>
++                conflict(indirect_buffer, ACCESS_READ, true)
++                    || bound_resources.of(&self.arenas.resource_refs).iter().any(|&(t, a)| conflict(t, a, true)),
++            _ => false,
++        }) || (declared && self.pass_prepass_resources.iter()
++            .any(|&(pid, t, a)| pid == self.active_pass_id && conflict(t, a, false)))
++    }
++
++    /// Place a dispatch of an object or mesh stage, recorded at `mark`. It runs before the pass,
++    /// or between two parts of it if it depends on a draw of the same pass. `declared` tells that
++    /// the shader is the application's and may use the resources it declared. Returns true after a split.
++    pub fn finish_mesh_dispatch(
++        &mut self,
++        mark: usize,
++        planes: u32,
++        declared: bool,
++        describe: &dyn Fn(NmResourceToken) -> Option<NmResourceDescriptor>,
++    ) -> Result<bool, EmitStatus> {
++        use PlannedOp::*;
++        let pid = self.active_pass_id;
++        if pid == 0 || mark == 0 || mark >= self.ops.len() {
++            return Err(EmitStatus::InvalidArgument);
++        }
++        let begin = self.ops[..mark].iter().rposition(|op| matches!(op, BeginPass { pass_id, .. } if *pass_id == pid))
++            .ok_or(EmitStatus::InvalidArgument)?;
++        let added = &self.ops[mark..];
++        if !matches!(added.first(), Some(BindComputePipeline { .. }))
++            || !matches!(added.last(), Some(DispatchCompute { .. } | DispatchComputeIndirect { .. }))
++            || !added[1..added.len() - 1].iter().all(|op| matches!(op,
++                SetComputeBindless { .. } | SetGraphicsConstants { stage: 5, .. }
++                | SetShaderUbo { stage: 5, .. } | BlitCopyBuffer { .. }))
++        {
++            return Err(EmitStatus::InvalidArgument);
++        }
++        self.scan_draws(begin, mark, describe);
++        if !self.follows_draws(mark, declared, describe) {
++            self.hoist_commands(begin, mark);
++            return Ok(false);
++        }
++        let desc = &self.arenas.pass_descs[self.active_pass_desc.ok_or(EmitStatus::InvalidArgument)? as usize];
++        let stencil = pass_separate_stencil_for(&self.pass_separate_stencil, pid);
++        for a in desc.depth_stencil_attachment.iter().chain(&stencil) {
++            // Depth and stencil cannot be stored to or loaded from linear memory.
++            let Some(d) = describe(a.texture) else { return Err(EmitStatus::InvalidArgument) };
++            let combined = d.pixel_format == PixelFormat::Stencil8 as u16
++                || d.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
++            if d.layout == ImageLayout::Linear as u16 || (combined && d.layout != ImageLayout::Tiled6_3 as u16) {
++                return Err(EmitStatus::UnsupportedFeature);
++            }
++        }
++        // The end of the pass replaces the application's barriers after its last draw. One inside
++        // the pass would only keep it from using tile memory.
++        let keep = begin + 1 + self.drawn.drawn_to;
++        let mut at = 0;
++        let mut dropped = 0;
++        self.ops.retain(|op| {
++            let drop = (keep..mark).contains(&at)
++                && matches!(op, ExplicitBarrier { fb_fetch_only: false, compute_only: false, .. });
++            at += 1;
++            dropped += usize::from(drop);
++            !drop
++        });
++        self.split_active_pass(begin, mark - dropped, planes)?;
++        Ok(true)
+     }
+ 
+     /// Move the internal pipeline, binding alignment copies, constants and dispatch.
+@@ -1676,6 +1962,12 @@ impl CommandPlan {
+         {
+             return false;
+         }
++        self.hoist_commands(begin, mark);
++        true
++    }
++
++    /// Run the commands from `mark` on before the pass that starts at `begin`.
++    fn hoist_commands(&mut self, begin: usize, mark: usize) {
+         // Resolve prior producer writes and make the resulting argument
+         // buffer visible to both the command processor and the vertex shader.
+         if begin > 0 && !matches!(self.ops[begin-1], PlannedOp::ExplicitBarrier {
+@@ -1687,7 +1979,6 @@ impl CommandPlan {
+         self.explicit_barrier(true, true);
+         let n = self.ops.len() - mark;
+         self.ops[begin..].rotate_right(n);
+-        true
+     }
+ 
+     /// Returns true if any previously recorded op in this plan has declared a GPU write lease
+@@ -1771,6 +2062,17 @@ impl CommandPlan {
+         if mode != VisibilityResultMode::Disabled && (offset & 7) != 0 {
+             return Err(EmitStatus::InvalidArgument.into());
+         }
++        if let Some(queries) = &mut self.split_queries {
++            // A query that starts in a later part of a split pass still starts from zero.
++            let new = mode != VisibilityResultMode::Disabled && queries.offsets.insert(offset);
++            if new && queries.reset {
++                let pid = self.active_pass_id;
++                let begin = self.ops.iter().rposition(|op| matches!(op, PlannedOp::BeginPass { pass_id, .. } if *pass_id == pid));
++                if let (Some(begin), Some((dst, _))) = (begin, pass_visibility_for(&self.pass_visibility, pid)) {
++                    self.ops.insert(begin, PlannedOp::BlitFillBuffer { dst, dst_offset: offset, size_bytes: 8, fill_dword: 0 });
++                }
++            }
++        }
+         self.ops
+             .push(PlannedOp::SetVisibilityResult { mode, offset });
+         Ok(())
+@@ -1998,6 +2300,7 @@ impl CommandPlan {
+         }
+         let pid = self.active_pass_id;
+         self.active_pass_id = 0;
++        self.split_queries = None;
+         self.ops.push(PlannedOp::EndPass { pass_id: pid });
+         Ok(())
+     }
+@@ -8324,6 +8627,156 @@ mod patch_prepass_tests {
+         assert!(matches!(plan.ops.last(), Some(PlannedOp::DispatchComputeIndirect { .. })));
+     }
+ 
++    fn token(id: u64) -> NmResourceToken {
++        NmResourceToken { id, generation: 1, kind: 0, flags: 0 }
++    }
++
++    fn mesh_pass(plan: &mut CommandPlan) {
++        let mut desc = RenderPassDescriptor::sysmem_single_color(token(1), 64, 64, LoadAction::Clear, [0; 4]);
++        desc.sample_count = 4;
++        desc.color_attachments[0].store_action = StoreAction::MultisampleResolve;
++        desc.color_attachments[0].resolve_texture = Some(token(2));
++        plan.begin_render_pass_with_desc_array_len(desc, false, 3).unwrap();
++        plan.set_active_layer_pitches([4096; 18]).unwrap();
++        plan.set_active_sample_positions(7).unwrap();
++    }
++
++    fn draw(plan: &mut CommandPlan, access: u32) {
++        plan.set_graphics_bindless_with_refs(0, token(90), vec![(token(9), access)]).unwrap();
++        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++    }
++
++    fn mesh(plan: &mut CommandPlan, access: u32) -> Result<bool, EmitStatus> {
++        let mark = plan.ops.len();
++        plan.ops.push(PlannedOp::BindComputePipeline { pipeline: 0 });
++        plan.dispatch_compute_slice([1; 3], [1; 3], None, &[(token(9), access)], &[]);
++        plan.finish_mesh_dispatch(mark, KEEP_DEPTH | KEEP_STENCIL, true, &|_| None)
++    }
++
++    fn passes(plan: &CommandPlan) -> usize {
++        plan.ops.iter().filter(|op| matches!(op, PlannedOp::BeginPass { .. })).count()
++    }
++
++    #[test]
++    fn mesh_dispatch_splits_only_after_a_dependency() {
++        // Accesses of the draw and of the mesh stage, with a barrier between them or not.
++        for (first, second, barrier, split) in [
++            (ACCESS_READ, ACCESS_READ, true, false),
++            (ACCESS_WRITE, ACCESS_READ, false, true),
++            (ACCESS_WRITE, ACCESS_WRITE, false, true),
++            (ACCESS_READ, ACCESS_WRITE, false, false),
++            (ACCESS_READ, ACCESS_WRITE, true, true),
++        ] {
++            let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++            mesh_pass(&mut plan);
++            // Nothing has been drawn yet.
++            assert_eq!(mesh(&mut plan, ACCESS_READ | ACCESS_WRITE), Ok(false));
++            draw(&mut plan, first);
++            if barrier { plan.explicit_barrier(true, true); }
++            assert_eq!(mesh(&mut plan, second), Ok(split), "{first} {second} {barrier}");
++            assert_eq!(passes(&plan), 1 + usize::from(split));
++            // The new part has no draws, although it still binds what the last one wrote.
++            assert_eq!(mesh(&mut plan, second), Ok(false));
++        }
++    }
++
++    #[test]
++    fn mesh_dispatch_uses_declared_resources_after_a_barrier() {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        mesh_pass(&mut plan);
++        plan.use_resource(token(20), ACCESS_READ | ACCESS_WRITE);
++        plan.use_prepass_resource(token(20), ACCESS_READ);
++        draw(&mut plan, ACCESS_READ);
++        assert_eq!(mesh(&mut plan, ACCESS_READ), Ok(false));
++        plan.explicit_barrier(true, true);
++        assert_eq!(mesh(&mut plan, ACCESS_READ), Ok(true));
++        draw(&mut plan, ACCESS_READ);
++        assert_eq!(mesh(&mut plan, ACCESS_READ), Ok(false));
++        plan.explicit_barrier(true, true);
++        assert_eq!(mesh(&mut plan, ACCESS_READ), Ok(true));
++        assert_eq!(passes(&plan), 3);
++    }
++
++    #[test]
++    fn split_pass_keeps_attachments_queries_and_state() {
++        use PlannedOp::*;
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        mesh_pass(&mut plan);
++        plan.set_active_pass_visibility_result(token(30), VisibilityResultType::Reset).unwrap();
++        plan.set_visibility_result(VisibilityResultMode::Counting, 8).unwrap();
++        for i in 0..3 {
++            plan.ops.push(SetBlendColor { rgba: [i as f32; 4] });
++            plan.ops.push(SetDepthBias { depth_bias: i as f32, slope_scale: 0., clamp: 0., depth_clip_clamp: false, flags: 1 });
++        }
++        plan.ops.push(SetDepthBias { depth_bias: 9., slope_scale: 0., clamp: 0., depth_clip_clamp: false, flags: 2 });
++        draw(&mut plan, ACCESS_WRITE);
++        plan.explicit_barrier(true, true);
++        assert_eq!(mesh(&mut plan, ACCESS_READ), Ok(true));
++        plan.set_visibility_result(VisibilityResultMode::Counting, 16).unwrap();
++        plan.set_visibility_result(VisibilityResultMode::Counting, 8).unwrap();
++        plan.end_render_pass().unwrap();
++        let end = plan.ops.iter().position(|op| matches!(op, EndPass { .. })).unwrap();
++        // The barrier before the split is part of it now. The new query starts from zero.
++        assert!(matches!(&plan.ops[end - 1..], [
++            DrawPrimitives { .. }, EndPass { pass_id: 1 }, ExplicitBarrier { .. }, BindComputePipeline { .. },
++            DispatchCompute { .. }, ExplicitBarrier { .. }, BlitFillBuffer { dst_offset: 16, size_bytes: 8, .. },
++            BeginPass { pass_id: 2, array_len: 3, .. }, SetBlendColor { rgba }, SetDepthBias { flags: 1, depth_bias, .. },
++            SetDepthBias { flags: 2, .. }, SetGraphicsBindless { .. }, SetVisibilityResult { offset: 8, .. },
++            SetVisibilityResult { offset: 16, .. }, SetVisibilityResult { offset: 8, .. }, EndPass { pass_id: 2 }
++        ] if rgba[0] == 2. && *depth_bias == 2.));
++        let (a, b) = (&plan.arenas.pass_descs[0].color_attachments[0], &plan.arenas.pass_descs[1].color_attachments[0]);
++        assert_eq!((a.load_action, a.store_action, a.resolve_texture), (LoadAction::Clear, StoreAction::Store, None));
++        assert_eq!((b.load_action, b.store_action, b.resolve_texture), (LoadAction::Load, StoreAction::MultisampleResolve, Some(token(2))));
++        assert_eq!(plan.pass_layer_pitches.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 2]);
++        assert_eq!(plan.pass_sample_positions, [(1, 7), (2, 7)]);
++        assert!(matches!(plan.pass_visibility[..], [(1, _, VisibilityResultType::Reset), (2, _, VisibilityResultType::Accumulate)]));
++    }
++
++    #[test]
++    fn split_pass_refuses_a_depth_plane_it_cannot_store() {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        let mut desc = RenderPassDescriptor::sysmem_single_color(token(1), 64, 64, LoadAction::Clear, [0; 4]);
++        desc.depth_stencil_attachment = Some(RenderPassAttachment { texture: token(3), ..desc.color_attachments[0] });
++        plan.begin_render_pass_with_desc(desc, false).unwrap();
++        draw(&mut plan, ACCESS_WRITE);
++        let mark = plan.ops.len();
++        plan.ops.push(PlannedOp::BindComputePipeline { pipeline: 0 });
++        plan.dispatch_compute_slice([1; 3], [1; 3], None, &[(token(9), ACCESS_READ)], &[]);
++        let linear = |id: NmResourceToken| Some(NmResourceDescriptor {
++            token: id,
++            gpu_addr: native_metal_schema::NmGpuAddress { va: 4096 * id.id, address_space_generation: 1, size_bytes: 4096, align_bytes: 4096, flags: 0 },
++            visibility: native_metal_schema::NmVisibilityContract { coherency_mode: 0, cpu_access_mask: 0, gpu_access_mask: 3, capability_flags: 0 },
++            layout: ImageLayout::Linear as u16,
++            pixel_format: PixelFormat::Depth32Float as u16,
++            width: 64, height: 64, stride_bytes: 256,
++        });
++        assert_eq!(plan.finish_mesh_dispatch(mark, KEEP_DEPTH, true, &linear), Err(EmitStatus::UnsupportedFeature));
++        assert_eq!(passes(&plan), 1);
++    }
++
++    #[test]
++    fn split_pass_leaves_an_unattached_stencil_plane_alone() {
++        use native_metal_schema::attachment_flags as af;
++        let actions = |load: LoadAction, store: StoreAction| af::HAS_STENCIL_ACTIONS
++            | ((load as u32) << af::STENCIL_LOAD_SHIFT) | ((store as u32) << af::STENCIL_STORE_SHIFT);
++        for (planes, kept) in [(KEEP_DEPTH, false), (KEEP_DEPTH | KEEP_STENCIL, true)] {
++            let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++            let mut desc = RenderPassDescriptor::sysmem_single_color(token(1), 64, 64, LoadAction::Clear, [0; 4]);
++            desc.depth_stencil_attachment = Some(RenderPassAttachment { texture: token(3), store_action: StoreAction::DontCare, ..desc.color_attachments[0] });
++            desc.stencil_flags = actions(LoadAction::DontCare, StoreAction::DontCare);
++            plan.begin_render_pass_with_desc(desc, false).unwrap();
++            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++            let mark = plan.ops.len();
++            plan.ops.push(PlannedOp::BindComputePipeline { pipeline: 0 });
++            plan.split_active_pass(0, mark, planes).unwrap();
++            let [a, b] = &plan.arenas.pass_descs[..] else { panic!() };
++            assert_eq!(a.depth_stencil_attachment.unwrap().store_action, StoreAction::Store);
++            assert_eq!(b.depth_stencil_attachment.unwrap().load_action, LoadAction::Load);
++            assert_eq!(a.stencil_flags, actions(LoadAction::DontCare, if kept { StoreAction::Store } else { StoreAction::DontCare }));
++            assert_eq!(b.stencil_flags, actions(if kept { LoadAction::Load } else { LoadAction::DontCare }, StoreAction::DontCare));
++        }
++    }
++
+     #[test]
+     fn patch_prepass_keeps_same_pass_writes_ordered() {
+         let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -6302,6 +6302,55 @@ pub extern "C" fn nm_v2_batch_finish_patch(batch: *mut NmV2CommandBatch, mark: u
+     })
+ }
+ 
++/// Place an object or mesh stage dispatch recorded since `mark` before the render pass, or between
++/// two parts of it. `split` receives 1 in the second case. See `CommandPlan::finish_mesh_dispatch`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_finish_mesh(
++    dev: *mut NmV2Device, batch: *mut NmV2CommandBatch, mark: usize, planes: u32, declared: u32, split: *mut u32,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || batch.is_null() || split.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let describe = |token| g.registry.get_live(token).ok().map(|m| m.descriptor);
++        match p.finish_mesh_dispatch(mark, planes, declared != 0, &describe) {
++            Ok(done) => {
++                unsafe { *split = u32::from(done) };
++                NM_V2_OK
++            }
++            Err(native_metal_schema::EmitStatus::UnsupportedFeature) => NM_V2_ERR_UNSUPPORTED,
++            Err(_) => NM_V2_ERR_INVALID_ARG,
++        }
++    })
++}
++
++/// `useResource:` for the object and mesh stages of the open render pass.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_use_prepass_resource(
++    batch: *mut NmV2CommandBatch, res_id: u64, res_gen: u32, res_kind: u16, res_flags: u16, is_write: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || res_id == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let mask = if is_write != 0 { ACCESS_READ | ACCESS_WRITE } else { ACCESS_READ };
++        p.use_prepass_resource(token_from_raw(res_id, res_gen, res_kind, res_flags), mask);
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_barrier(
+     batch: *mut NmV2CommandBatch,

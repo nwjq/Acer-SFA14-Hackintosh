@@ -1,0 +1,118 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -121,6 +121,7 @@ typedef struct NmA740TextureDescParams {
+     uint32_t tex_type;           /* NmA740TexType */
+     uint32_t chroma_midpoint_x;  /* 1 for YCbCr midpoint X */
+     uint32_t chroma_midpoint_y;  /* 1 for YCbCr midpoint Y */
++    uint32_t tiled_swap;         /* 1 for a view of a tiled surface that was made with R and B the other way round */
+ } NmA740TextureDescParams;
+ 
+ typedef struct NmA740SamplerDescParams {
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -953,7 +953,10 @@ NmEmitStatus nm_a740_pack_texture_descriptor_with_min_slice(const NmA740TextureD
+         (is_ubwc || is_tiled63) ? TILE6_3 : TILE6_LINEAR;
+     // Mesa fd6_format_table.c:392-397 (`fd6_pipe2swap`): CCU always uses WZYX when tiled,
+     // so TPL1 must also use WZYX on TILE6_3 / UBWC_4 surfaces so R<->B never swaps on silicon (#225.1).
+-    const enum a3xx_color_swap eff_swap = (tile != TILE6_LINEAR) ? WZYX : swap;
++    // The X1-85 has no MUTABLEEN, but TPL1 and image stores do honor the swap of a tiled surface. A view that
++    // orders R and B unlike the format the surface was made with exchanges them there.
++    const enum a3xx_color_swap eff_swap =
++        (tile != TILE6_LINEAR) ? (params->tiled_swap ? WXYZ : WZYX) : swap;
+ 
+     // A6XX_TEX_MEMOBJ_3_ARRAY_PITCH is encoded in 4096-byte units (`!(val & 0xfff)`).
+     // Multi-layer / 3D / Cube textures strictly require 4096-byte aligned array_pitch_bytes;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -563,6 +563,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
+         case NM_FMT_R32_UINT:
+         case NM_FMT_RG16_UINT:
+         case NM_FMT_RGBA8_UINT:
++        case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_RG32_UINT:
+         case NM_FMT_RGBA16_UINT:
+         case NM_FMT_RGBA32_UINT:
+@@ -1049,6 +1050,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     std::vector<std::pair<uint64_t, uint64_t>> sysmem_dirty_ranges;
+     bool sysmem_dirty_has_depth = false;
+     std::vector<std::pair<uint64_t, uint64_t>> cur_sysmem_pass_ranges;
++    // The CCU applies the channel order when it writes a line back, with the format bound at that time. So lines of
++    // one target must leave it before the same memory is drawn in another order, for instance BGRA8 as RGBA8.
++    struct SysmemColorOrder { uint64_t begin, end; uint32_t format; };
++    std::vector<SysmemColorOrder> sysmem_color_orders;
+     bool cur_sysmem_pass_has_depth = false;
+     bool cur_sysmem_pass_has_uav_write = false;
+     // X1E_WS_XRAY_PROF per-batch telemetry (only populated when armed!)
+@@ -4333,9 +4338,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             uint64_t end = (UINT64_MAX - att.va < sz) ? UINT64_MAX : (att.va + sz);
+                             cur_sysmem_pass_ranges.push_back({att.va, end});
+                         };
+-                        for (uint32_t k = 0; k < rp.color_count; ++k) {
+-                            if (rp.colors[k].pixel_format != NM_FMT_NONE) add_rp_range(rp.colors[k]);
++                        bool reordered = false;
++                        SysmemColorOrder orders[8];
++                        size_t order_count = 0;
++                        for (uint32_t k = 0; k < rp.color_count && k < 8u; ++k) {
++                            if (rp.colors[k].pixel_format == NM_FMT_NONE || rp.colors[k].va == 0ULL) continue;
++                            add_rp_range(rp.colors[k]);
++                            enum a3xx_color_swap swap{};
++                            enum a6xx_2d_ifmt ifmt{};
++                            bool srgb = false;
++                            const uint32_t hw = map_pixel_format(rp.colors[k].pixel_format, swap, ifmt, srgb);
++                            const auto [begin, end] = cur_sysmem_pass_ranges.back();
++                            const uint32_t format = hw | static_cast<uint32_t>(swap) << 8u;
++                            bool known = false;
++                            for (const auto &o : sysmem_color_orders) {
++                                if (begin >= o.end || o.begin >= end) continue;
++                                if (o.format != format) reordered = true;
++                                else if (o.begin == begin && o.end == end) known = true;
++                            }
++                            if (!known) orders[order_count++] = {begin, end, format};
++                        }
++                        if (reordered) {
++                            // Also when nothing is dirty, since clean lines keep the former order too.
++                            st = writer.ensure_budget(36, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
++                            if (st != NM_EMIT_OK) return st;
++                            st = writer.emit_a740_barrier(true, true, true);
++                            if (st != NM_EMIT_OK) return st;
++                            sysmem_dirty_ranges.clear();
++                            sysmem_dirty_has_depth = false;
++                            sysmem_color_orders.clear();
+                         }
++                        sysmem_color_orders.insert(sysmem_color_orders.end(), orders, orders + order_count);
+                         if (cur_sysmem_pass_has_depth) add_rp_range(rp.depth_stencil);
+ 
+                         uint32_t s_end = hdr.command_count;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -109,6 +109,7 @@ bool is_pure_uint_format(uint16_t fmt) {
+         case NM_FMT_R32_UINT:
+         case NM_FMT_RG16_UINT:
+         case NM_FMT_RGBA8_UINT:
++        case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_RG32_UINT:
+         case NM_FMT_RGBA16_UINT:
+         case NM_FMT_RGBA32_UINT:
+diff --git a/rust/harness-host/src/smoke_frame2.rs b/rust/harness-host/src/smoke_frame2.rs
+--- a/rust/harness-host/src/smoke_frame2.rs
++++ b/rust/harness-host/src/smoke_frame2.rs
+@@ -221,6 +221,7 @@ struct NmA740TextureDescParams {
+     tex_type: u32,
+     chroma_midpoint_x: u32,
+     chroma_midpoint_y: u32,
++    tiled_swap: u32,
+ }
+ 
+ #[repr(C)]
+@@ -561,6 +562,7 @@ fn pack_f2_bindless_table(
+         tex_type: 1, // NM_A740_TEX_2D
+         chroma_midpoint_x: 0,
+         chroma_midpoint_y: 0,
++        tiled_swap: 0,
+     };
+     let mut tex_dw = [0u32; 16];
+     let rc = unsafe { nm_a740_pack_texture_descriptor(&tex_params, tex_dw.as_mut_ptr()) };

@@ -1,0 +1,65 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -38902,6 +38902,23 @@ static BOOL nm_v2_msl_cache_key(NSString *cacheKeyArgs, NSData *sourceUtf8, uint
+     return YES;
+ }
+ 
++// EPERM from fsync is a sandbox refusing it, not a failed write. Readers verify the content.
++static bool nm_v2_publish_cache_file(const char *tmp, const char *path, NSData *data) {
++    const int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
++    if (fd < 0) return false;
++    const uint8_t *bytes = (const uint8_t *)data.bytes;
++    size_t done = 0;
++    while (done < data.length) {
++        const ssize_t n = write(fd, bytes + done, data.length - done);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) break;
++        done += (size_t)n;
++    }
++    bool ok = done == data.length && (fsync(fd) == 0 || errno == EPERM);
++    ok = close(fd) == 0 && ok;
++    return ok && rename(tmp, path) == 0;
++}
++
+ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
+     if (!sourceUtf8) return nil;
+     const auto &t = nm_v2_select_cache_target();
+@@ -39031,7 +39048,12 @@ static BOOL nm_v2_msl_cache_key(NSString *cacheKeyArgs, NSData *sourceUtf8, uint
+             NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
+             if (cached) {
+                 NSError *cacheErr = nil;
+-                id<MTLLibrary> cachedLib = (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0)
++                // The write may not have been synced, so check the SHA-256 of every module before using it.
++                nm::air::MtlbArchive cachedArchive;
++                std::string cachedError;
++                id<MTLLibrary> cachedLib = (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0 &&
++                                            nm::air::parse_mtlb((const uint8_t *)cached.bytes, cached.length, true,
++                                                                cachedArchive, cachedError))
+                     ? [self _newLibraryFromMetallibNSData:cached error:&cacheErr]
+                     : nil;
+                 if (cachedLib) {
+@@ -39106,10 +39128,11 @@ static BOOL nm_v2_msl_cache_key(NSString *cacheKeyArgs, NSData *sourceUtf8, uint
+                                                                         error:nil];
+                         NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
+                                              cachePath, (int)getpid(), arc4random()];
+-                        if ([metallib writeToFile:tmpFile atomically:NO]) {
+-                            if (rename(tmpFile.UTF8String, cachePath.UTF8String) != 0) {
+-                                unlink(tmpFile.UTF8String);
+-                            }
++                        // Not writeToFile: its fsync is denied in the sandbox of WebKit's GPU process, and it then
++                        // fails with the file already written.
++                        if (!nm_v2_publish_cache_file(tmpFile.fileSystemRepresentation,
++                                                      cachePath.fileSystemRepresentation, metallib)) {
++                            unlink(tmpFile.fileSystemRepresentation);
+                         }
+                     }
+                 }
+@@ -42136,6 +42159,7 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+         sp.border_color = nm_v2_map_sampler_border(descriptor.borderColor);
+         sp.lod_min_clamp = descriptor.lodMinClamp;
+         sp.lod_max_clamp = descriptor.lodMaxClamp;
++        if (@available(macOS 26.0, iOS 26.0, *)) sp.lod_bias = descriptor.lodBias;
+         s->_label = [descriptor.label copy];
+     }
+     if (nm_a740_pack_sampler_descriptor(&sp, s->_a740Descriptor) != NM_EMIT_OK) {

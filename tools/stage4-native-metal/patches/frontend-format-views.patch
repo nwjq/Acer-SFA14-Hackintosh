@@ -1,0 +1,482 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -2577,6 +2577,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port;
+ - (void)_dispatchCompletion:(dispatch_block_t)block;
+ - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(uint32_t)perItem perWave:(BOOL)perWave;
+ - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t *)dwords count:(uint32_t)count;
++- (void)_storeTier2TexSlot:(uint32_t)slot dwords:(const uint32_t *)dwords;
+ - (void)_freeTier2TexSlot:(uint32_t)slot;
+ - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
+ - (void)_freeTier2SmpSlot:(uint32_t)slot;
+@@ -7775,6 +7776,15 @@ - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t *)dwords count:(uint32_
+     }
+     return slot;
+ }
++// Replaces the first descriptor of a slot whose number stays valid.
++- (void)_storeTier2TexSlot:(uint32_t)slot dwords:(const uint32_t *)dwords {
++    NMV2_LOCK_RAW(_tier2HeapLock) {
++        if (!_tier2TexHeap.cpu_ptr) return;
++        memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + x1e_mip::start(slot) * 64u, dwords, 64u);
++        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
++    }
++}
+ - (void)_freeTier2TexSlot:(uint32_t)slot {
+     if (slot == 0u) return;
+     NMV2_LOCK_RAW(_tier2HeapLock) {
+@@ -8741,9 +8751,16 @@ @interface NMV2Texture : NMV2Object <MTLTexture> {
+     std::atomic<uint8_t> _cachedA740DescState;
+     uint32_t _tier2TexSlot;
+     pid_t _responsiblePid;
++    uint16_t _storageFormat;               // of the texture a view was made from, 0 for its own
++    uint8_t _viewRelation;                 // NMV2ViewRelation
++    std::atomic<bool> _used;               // by an encoder or a descriptor, set on the parents too
++    NSHashTable<NMV2Texture *> *_views;    // of a tiled color texture, guarded by _purgeLock
++    NSMutableArray<NMV2Texture *> *_formerStorage; // held for encoders that began before _storeLinear
++    NMV2Texture *_passImage;               // see _imageForPass, guarded by _purgeLock
+ }
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
++- (NMV2Texture *)_imageForPass;
+ - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords;
+ - (NMV2Texture *)_packed422Image;
+ @end
+@@ -8754,6 +8771,61 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
+     return (tex->_desc && tex->_desc.sampleCount) ? (uint32_t)tex->_desc.sampleCount : 1u;
+ }
+ 
++// Metal views keep the bytes of a texture. The color cache of the X1-85 ignores the channel order of a format in
++// tiled and compressed memory and always stores R first (Mesa fd6_pipe2swap), so BGRA8 lies there as R, G, B, A.
++// MUTABLEEN, with which newer GPUs keep the order of the format (Mesa fd6_view.cc), has no effect either.
++enum NMV2ViewRelation : uint8_t {
++    kNMV2ViewDirect = 0, // the format alone describes the memory
++    kNMV2ViewSwapped,    // R and B change places. The sampler and image stores do that, the color cache does not
++    kNMV2ViewForeign,    // other bits per channel, for which compressed or reordered memory cannot be read
++};
++// Formats of one family share their compression. Tested on the X1-85, as Mesa's fd6_ubwc_compat_mode has no
++// entry for several.
++static uint8_t nm_v2_format_family(uint16_t fmt, bool *outBgr) {
++    *outBgr = fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB || fmt == NM_FMT_BGR10A2_UNORM;
++    switch (fmt) {
++        case NM_FMT_RGBA8_UNORM: case NM_FMT_RGBA8_UNORM_SRGB: case NM_FMT_RGBA8_SNORM: case NM_FMT_RGBA8_UINT:
++        case NM_FMT_RGBA8_SINT: case NM_FMT_BGRA8_UNORM: case NM_FMT_BGRA8_UNORM_SRGB: return 1;
++        case NM_FMT_RGB10A2_UNORM: case NM_FMT_RGB10A2_UINT: case NM_FMT_BGR10A2_UNORM: return 2;
++        case NM_FMT_R32_UINT: case NM_FMT_R32_SINT: case NM_FMT_R32_FLOAT: return 3;
++        case NM_FMT_RG16_UNORM: case NM_FMT_RG16_SNORM: case NM_FMT_RG16_UINT: case NM_FMT_RG16_SINT:
++        case NM_FMT_RG16_FLOAT: return 4;
++        case NM_FMT_RGBA16_UNORM: case NM_FMT_RGBA16_SNORM: case NM_FMT_RGBA16_UINT: case NM_FMT_RGBA16_SINT: return 5;
++        case NM_FMT_RG32_UINT: case NM_FMT_RG32_SINT: case NM_FMT_RG32_FLOAT: return 6;
++        case NM_FMT_RGBA32_UINT: case NM_FMT_RGBA32_SINT: case NM_FMT_RGBA32_FLOAT: return 7;
++        case NM_FMT_RG8_UNORM: case NM_FMT_RG8_UNORM_SRGB: case NM_FMT_RG8_SNORM: case NM_FMT_RG8_UINT:
++        case NM_FMT_RG8_SINT: return 8;
++        default: return 0;
++    }
++}
++static bool nm_v2_is_packed16(uint16_t fmt) {
++    return fmt == NM_FMT_B5G6R5_UNORM || fmt == NM_FMT_A1BGR5_UNORM || fmt == NM_FMT_ABGR4_UNORM ||
++           fmt == NM_FMT_BGRA4_UNORM || fmt == NM_FMT_BGR5A1_UNORM;
++}
++static uint8_t nm_v2_view_relation(uint16_t layout, uint16_t storage, uint16_t view) {
++    if (layout == NM_LAYOUT_LINEAR || storage == view || nm_v2_is_depth_stencil_format(storage)) return kNMV2ViewDirect;
++    bool storedBgr = false, bgr = false;
++    const uint8_t from = nm_v2_format_family(storage, &storedBgr), to = nm_v2_format_family(view, &bgr);
++    if (from && from == to) return storedBgr == bgr ? kNMV2ViewDirect : kNMV2ViewSwapped;
++    // Without compression the memory has the bytes of its format unless that has another order. Two 8-bit
++    // channels are tiled in blocks of their own shape.
++    if (layout == NM_LAYOUT_UBWC_4 || storedBgr || nm_v2_is_packed16(storage) || nm_v2_is_packed16(view) ||
++        (from == 8) != (to == 8)) return kNMV2ViewForeign;
++    return bgr ? kNMV2ViewSwapped : kNMV2ViewDirect;
++}
++static inline uint16_t nm_v2_storage_format(__unsafe_unretained NMV2Texture *t) {
++    return t->_storageFormat ? t->_storageFormat : t->_nmPixelFormat;
++}
++// Copies move bytes, so they use the texture behind a view that orders its channels otherwise.
++static inline NMV2Texture *nm_v2_copy_texture(NMV2Texture *t) {
++    while (t && t->_viewRelation != kNMV2ViewDirect && t->_parentTexture) t = t->_parentTexture;
++    return t;
++}
++static inline void nm_v2_mark_used(__unsafe_unretained NMV2Texture *t) {
++    for (; t && !t->_used.load(std::memory_order_relaxed); t = t->_parentTexture)
++        t->_used.store(true, std::memory_order_relaxed);
++}
++
+ // MTLPixelFormat.h limits 4:2:2 to 2D textures with one level and an even width.
+ static inline bool nm_is_packed422(__unsafe_unretained NMV2Texture *t) {
+     if (t->_nmPixelFormat != NM_FMT_GBGR422 && t->_nmPixelFormat != NM_FMT_BGRG422) return false;
+@@ -10467,6 +10539,10 @@ - (void)_replayDeclaredResourcesToCurrentBatch;
+     uint32_t depthFilter = 0;
+     BOOL matchDepth = NO;
+ };
++// Up to two copies per color attachment, and depth and stencil.
++static constexpr uint32_t kNMV2PassCopies = 18;
++// Slots of the copies from the linear image of a swapped view, see _imageForPass.
++static constexpr uint8_t kNMV2CopyColorImage = 0x80, kNMV2CopyResolveImage = 0x40;
+ 
+ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+ @public
+@@ -10482,7 +10558,7 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     __unsafe_unretained NMV2Texture *_resolveAttachments[8];
+     __unsafe_unretained NMV2Texture *_depthAttachment;
+     __unsafe_unretained NMV2Texture *_stencilAttachment;
+-    NMV2SingleSampleResolveCopy _singleSampleResolveCopies[10];
++    NMV2SingleSampleResolveCopy _singleSampleResolveCopies[kNMV2PassCopies];
+     uint32_t _singleSampleResolveCount;
+     NMV2RenderSlotTable *_slots;
+     NMV2ComputeCommandEncoder *_meshEncoder, *_objectEncoder, *_tileEncoder;
+@@ -10681,6 +10757,8 @@ static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *c
+ 
+ // Method template class copied onto our dynamic `_MTLDevice` subclass `"NMV2MetalDevice"`.
+ @interface NMV2DeviceMethods : NSObject
++- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset
++                                     bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage;
+ - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                  preloadedLibraries:(NSArray *)preloadedLibraries
+@@ -10862,6 +10940,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
+                                                  NMV2Texture *tex,
+                                                  BOOL isWrite) {
+     if (!tex) return;
++    nm_v2_mark_used(tex);
+     if (tex->_isBufferShadow) {
+         nm_v2_sync_buffer_shadow_tex(tex);
+     }
+@@ -13578,6 +13657,17 @@ - (void)getBytes:(void *)pixelBytes
+                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
+     // The private conversion target is not the original surface storage.
+     if (_videoY) return nil;
++    if (_layout != NM_LAYOUT_LINEAR && _desc) {
++        const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat);
++        NMV2FormatBlockInfo from{}, to{};
++        if (nm_v2_view_relation(_layout, nm_v2_storage_format(self), fmt) == kNMV2ViewForeign &&
++            nm_v2_get_format_block_info(fmt, &to) && nm_v2_get_format_block_info(_nmPixelFormat, &from) &&
++            from.bytesPerBlock == to.bytesPerBlock && ![self _storeLinear]) {
++            nm_v2_oslog_err("newTextureView:%lu -> nil (tiled memory of format %lu cannot be read so)",
++                            (unsigned long)pixelFormat, (unsigned long)_desc.pixelFormat);
++            return nil;
++        }
++    }
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !_desc) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
+@@ -13894,8 +13984,161 @@ - (void)getBytes:(void *)pixelBytes
+     for (int c = 0; c < 4; ++c) {
+         view->_swizzle[c] = nm_v2_compose_tex_swizzle(childSwiz[c], _swizzle);
+     }
++    view->_storageFormat = nm_v2_storage_format(self);
++    view->_viewRelation = nm_v2_view_relation(_layout, view->_storageFormat, viewFmt);
++    if (_layout != NM_LAYOUT_LINEAR && !nm_v2_is_depth_stencil_format(view->_storageFormat)) {
++        NMV2Texture *root = self;
++        while (root->_parentTexture) root = root->_parentTexture;
++        NMV2_LOCK_RAW(root->_purgeLock) {
++            if (!root->_views) root->_views = [NSHashTable weakObjectsHashTable];
++            [root->_views addObject:view];
++        }
++    }
+     return view;
+ }
++// Moves the pixels to linear memory, which every format can read as it is, for good. A view in a foreign format
++// needs it. Other textures keep their compression, so nothing changes until such a view is made.
++- (BOOL)_storeLinear {
++    NMV2Texture *root = self;
++    while (root->_parentTexture) root = root->_parentTexture;
++    NMV2DeviceState *st = nm_v2_state(root->_device);
++    NmV2Device *dev = nm_v2_dev_ptr(root->_device, root->_backendBox);
++    id<MTLDevice> device = root->_device;
++    const uint16_t fmt = root->_nmPixelFormat;
++    NMV2FormatBlockInfo bi{};
++    if (!st || !dev || !device || root->_iosurface || root->_scanoutUbwcRoot || root->_parentBuffer ||
++        root->_hasMipLayout || nm_v2_tex_hw_sample_count(root) != 1u || nm_v2_total_slices_for_desc(root->_desc) != 1 ||
++        !nm_v2_get_format_block_info(fmt, &bi) || bi.isCompressed) return NO;
++    const uint32_t w = (uint32_t)root->_desc.width, h = (uint32_t)root->_desc.height;
++    const uint32_t pitch = nm_v2_required_linear_bytes_per_row_msaa(fmt, (w + 15u) & ~15u, 1u);
++    NSArray<NMV2Texture *> *views = nil;
++    NMV2_LOCK_RAW(root->_purgeLock) { views = root->_views.allObjects; }
++
++    // Most views are made with the texture, before it has contents. Otherwise wait for the work under way and
++    // take them along. Encoders that are not committed yet still use the former memory.
++    id<MTLCommandQueue> queue = nil;
++    id<MTLBuffer> pixels = nil;
++    const NSUInteger row = ((NSUInteger)w * bi.bytesPerBlock + 255u) & ~(NSUInteger)255u;
++    if (root->_used.load(std::memory_order_relaxed)) {
++        nm_v2_gpu_use_wait(root, root->_heap, st);
++        for (NMV2Texture *v in views) nm_v2_gpu_use_wait(v, root->_heap, st);
++        queue = [device newCommandQueue];
++        pixels = [device newBufferWithLength:row * h options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer> cmd = [queue commandBuffer];
++        id<MTLBlitCommandEncoder> blit = pixels ? [cmd blitCommandEncoder] : nil;
++        if (!blit) return NO;
++        [blit copyFromTexture:root sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++                   sourceSize:MTLSizeMake(w, h, 1) toBuffer:pixels destinationOffset:0
++       destinationBytesPerRow:row destinationBytesPerImage:row * h];
++        [blit endEncoding];
++        [cmd commit];
++        [cmd waitUntilCompleted];
++        if (cmd.error) return NO;
++    }
++    NMV2Texture *next = nil;
++    if (root->_heap) {
++        // The tiled size is at least that of the rows, which stay in its place.
++        const uint64_t bytes = (uint64_t)pitch * ((h + 3u) & ~3u);
++        NmV2ResourceInfo info{};
++        const NmV2ResourceInfo &heap = root->_heap->_res;
++        if (bytes > root->_heapAllocSize ||
++            nm_v2_resource_alloc_in_heap(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                                         NM_RES_TEXTURE_2D, root->_heapOffset, root->_heapAllocSize, 4096u, fmt,
++                                         NM_LAYOUT_LINEAR, w, h, pitch, &info) != NM_V2_OK) return NO;
++        next = [[NMV2Texture alloc] init];
++        next->_device = root->_device;
++        next->_backendBox = root->_backendBox;
++        next->_res = info;
++        next->_desc = root->_desc;
++        next->_nmPixelFormat = fmt;
++        next->_layout = NM_LAYOUT_LINEAR;
++        next->_hwSampleCount = 1u;
++        next->_bytesPerRow = pitch;
++        next->_bytesPerImage = (NSUInteger)root->_heapAllocSize;
++    } else {
++        next = (NMV2Texture *)[(NMV2DeviceMethods *)device newLinearTextureWithDescriptor:root->_desc offset:0
++                                                                              bytesPerRow:pitch bytesPerImage:0];
++        if (!next) return NO;
++    }
++    BOOL moved = NO;
++    NMV2_LOCK_RAW(root->_purgeLock) {
++        if (root->_layout == NM_LAYOUT_LINEAR) return YES; // by another thread
++        if (!root->_backingPurged && root->_res.token_id != 0) {
++            std::swap(root->_res, next->_res);
++            std::swap(root->_layout, next->_layout);
++            std::swap(root->_bytesPerRow, next->_bytesPerRow);
++            std::swap(root->_bytesPerImage, next->_bytesPerImage);
++            std::swap(root->_layerSizeBytes, next->_layerSizeBytes);
++            std::swap(root->_ownedPoolEpoch, next->_ownedPoolEpoch);
++            std::swap(root->_ownedPoolAllocBytes, next->_ownedPoolAllocBytes);
++            if (!root->_formerStorage) root->_formerStorage = [NSMutableArray new];
++            [root->_formerStorage addObject:next];
++            moved = YES;
++        }
++    }
++    if (!moved) return NO;
++    for (NMV2Texture *v in views) {
++        NmV2ResourceInfo info{};
++        if (nm_v2_resource_create_view_with_layout(dev, root->_res.token_id, root->_res.token_generation,
++                                                   root->_res.token_kind, root->_res.token_flags, NM_RES_TEXTURE_VIEW,
++                                                   NM_LAYOUT_LINEAR, 0, root->_res.size_bytes, v->_nmPixelFormat, w, h,
++                                                   pitch, &info) != NM_V2_OK) return NO;
++        NMV2Texture *former = [[NMV2Texture alloc] init];
++        former->_device = root->_device;
++        former->_backendBox = root->_backendBox;
++        former->_parentTexture = next;
++        NMV2_LOCK_RAW(v->_purgeLock) {
++            former->_res = v->_res;
++            v->_res = info;
++            v->_layout = NM_LAYOUT_LINEAR;
++            v->_viewRelation = kNMV2ViewDirect;
++            v->_bytesPerRow = v->_hwDescStride = pitch;
++            v->_bytesPerImage = (NSUInteger)root->_res.size_bytes;
++            v->_layerSizeBytes = root->_layerSizeBytes;
++            v->_passImage = nil;
++        }
++        [root->_formerStorage addObject:former];
++    }
++    for (NMV2Texture *t in [views arrayByAddingObject:root]) {
++        t->_cachedA740DescGpuVa = 0ULL;
++        t->_cachedA740DescState.store(0u, std::memory_order_release);
++        // Tables in memory may hold the number of this slot.
++        uint32_t dwords[16];
++        const uint32_t slot = __atomic_load_n(&t->_tier2TexSlot, __ATOMIC_ACQUIRE);
++        if (slot && [t _packA740Descriptor:dwords]) [st _storeTier2TexSlot:slot dwords:dwords];
++    }
++    if (pixels) {
++        id<MTLCommandBuffer> cmd = [queue commandBuffer];
++        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
++        [blit copyFromBuffer:pixels sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row * h
++                  sourceSize:MTLSizeMake(w, h, 1) toTexture:root destinationSlice:0 destinationLevel:0
++           destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [blit endEncoding];
++        [cmd commit];
++        [cmd waitUntilCompleted];
++        if (cmd.error) return NO;
++    }
++    return YES;
++}
++// Render passes draw a swapped view in linear memory, where the color cache does apply the order of the format, and
++// copy the pixels before and after. The parent of the image has the format of the storage, for plain copies.
++- (NMV2Texture *)_imageForPass {
++    NMV2_LOCK_RAW(_purgeLock) { if (_passImage) return _passImage; }
++    id<MTLDevice> device = _device;
++    NMV2Texture *storage = nm_v2_copy_texture(self);
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:storage->_desc.pixelFormat
++        width:_desc.width height:_desc.height mipmapped:NO];
++    d.storageMode = MTLStorageModePrivate;
++    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
++    const uint32_t pitch = nm_v2_required_linear_bytes_per_row_msaa(storage->_nmPixelFormat, ((uint32_t)_desc.width + 15u) & ~15u, 1u);
++    id<MTLTexture> memory = [(NMV2DeviceMethods *)device newLinearTextureWithDescriptor:d offset:0 bytesPerRow:pitch bytesPerImage:0];
++    auto image = (NMV2Texture *)[memory newTextureViewWithPixelFormat:_desc.pixelFormat];
++    if (!image) return nil;
++    NMV2_LOCK_RAW(_purgeLock) {
++        if (!_passImage) _passImage = image;
++        return _passImage;
++    }
++}
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                     textureType:(MTLTextureType)textureType
+                                          levels:(NSRange)levelRange
+@@ -14026,6 +14269,7 @@ - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16
+     p.sample_count = hwSamples;
+     p.pixel_format = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+     p.layout = _layout;
++    p.tiled_swap = _viewRelation == kNMV2ViewSwapped;
+     p.tex_type = cube ? NM_A740_TEX_2D : nm_v2_map_tex_type(_desc.textureType);
+     if (hwSamples == 1u && p.tex_type == NM_A740_TEX_2D_MS) {
+         p.tex_type = NM_A740_TEX_2D;
+@@ -14057,6 +14301,7 @@ - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16
+ }
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
++    nm_v2_mark_used(self);
+     if (_cachedA740DescState.load(std::memory_order_acquire) == 2u && _cachedA740DescGpuVa == _res.gpu_va) {
+         memcpy(outDwords, _cachedA740Descriptor, sizeof(_cachedA740Descriptor));
+         return YES;
+@@ -14077,6 +14322,7 @@ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+     p.sample_count = hwSamples;
+     p.pixel_format = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+     p.layout = _layout;
++    p.tiled_swap = _viewRelation == kNMV2ViewSwapped;
+     p.tex_type = nm_v2_map_tex_type(_desc.textureType);
+     if (hwSamples == 1u && p.tex_type == NM_A740_TEX_2D_MS) {
+         p.tex_type = NM_A740_TEX_2D;
+@@ -24422,6 +24668,8 @@ - (void)waitUntilCompleted {
+     const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
+     NMV2SingleSampleResolveCopy ssResolveCopies[10]{};
+     uint32_t ssResolveCount = 0u;
++    NMV2SingleSampleResolveCopy imageCopies[8]{};
++    uint32_t imageCopyCount = 0u;
+     BOOL depthDirectSwapped = NO;
+ 
+     const BOOL explicitWidth = (desc.renderTargetWidth > 0);
+@@ -24675,6 +24923,18 @@ - (void)waitUntilCompleted {
+                     rtex = nil;
+                 }
+             }
++            if (rtex && !singleSampleLowered && rtex->_viewRelation != kNMV2ViewDirect) {
++                NMV2Texture *image = [rtex _imageForPass];
++                if (!image) {
++                    NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_BACKEND, @"no memory for the linear image of a resolveTexture"); }
++                    return nil;
++                }
++                nm_v2_cb_retain_fast(self, rtex);
++                imageCopies[imageCopyCount++] = NMV2SingleSampleResolveCopy{
++                    image->_parentTexture, rtex, (uint32_t)rtex->_desc.width, (uint32_t)rtex->_desc.height, 1u,
++                    (uint8_t)(kNMV2CopyResolveImage | i), 0u, wantsResolve};
++                rtex = image;
++            }
+             if (rtex) {
+                 candidateResolveTextures[i] = rtex;
+                 if (passTextureCount < 20u) passTextures[passTextureCount++] = rtex;
+@@ -24708,6 +24968,26 @@ - (void)waitUntilCompleted {
+                 }
+             }
+         }
++        // Memoryless pixels never leave the pass, so their order does not show.
++        if (tex->_viewRelation != kNMV2ViewDirect && tex->_desc.storageMode != MTLStorageModeMemoryless) {
++            NMV2Texture *image = [tex _imageForPass];
++            if (!image) {
++                NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_BACKEND, @"no memory for the linear image of a color attachment"); }
++                return nil;
++            }
++            if (att.loadAction == MTLLoadActionLoad) {
++                id<MTLBlitCommandEncoder> blit = [self blitCommandEncoder];
++                [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++                           sourceSize:MTLSizeMake(tex->_desc.width, tex->_desc.height, 1) toTexture:image->_parentTexture
++                     destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++                [blit endEncoding];
++            }
++            nm_v2_cb_retain_fast(self, tex);
++            imageCopies[imageCopyCount++] = NMV2SingleSampleResolveCopy{
++                image->_parentTexture, tex, (uint32_t)tex->_desc.width, (uint32_t)tex->_desc.height, 1u,
++                (uint8_t)(kNMV2CopyColorImage | i), 0u, cStore != NM_STORE_ACTION_DONT_CARE};
++            tex = image;
++        }
+         if (!explicitWidth) {
+             const uint32_t w = (uint32_t)tex->_desc.width;
+             derivedWidth = (derivedWidth == 0u || w < derivedWidth) ? w : derivedWidth;
+@@ -25677,9 +25957,16 @@ - (void)waitUntilCompleted {
+     }
+     enc->_depthAttachment = depth0Tex;
+     enc->_stencilAttachment = stencil0Tex;
+-    enc->_singleSampleResolveCount = ssResolveCount;
++    // The images go back first, since a single-sample resolve reads the attachment itself.
++    for (uint32_t ri = 0u; ri < imageCopyCount; ++ri) {
++        NMV2SingleSampleResolveCopy &c = enc->_singleSampleResolveCopies[ri];
++        c = imageCopies[ri];
++        c.width = std::min(c.width, derivedWidth);
++        c.height = std::min(c.height, derivedHeight);
++    }
++    enc->_singleSampleResolveCount = imageCopyCount + ssResolveCount;
+     for (uint32_t ri = 0u; ri < ssResolveCount; ++ri) {
+-        enc->_singleSampleResolveCopies[ri] = ssResolveCopies[ri];
++        enc->_singleSampleResolveCopies[imageCopyCount + ri] = ssResolveCopies[ri];
+     }
+     enc->_samplePositions = samplePositions;
+     enc->_icbSamples = passSampleCount;
+@@ -26598,6 +26885,11 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         }
+         return;
+     }
++    NMV2Texture *const from = nm_v2_copy_texture(s), *const to = nm_v2_copy_texture(d);
++    // Between formats of another order the bytes go through a buffer.
++    const BOOL reordered = (from != s || to != d) && from->_nmPixelFormat != to->_nmPixelFormat;
++    s = from;
++    d = to;
+     sourceTexture = s;
+     destinationTexture = d;
+     if (s->_plane1Res.token_id != 0 || d->_plane1Res.token_id != 0) {
+@@ -26662,7 +26954,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         }
+     }
+ 
+-    if (isFullLevel0Slice0 && !d->_gpuReadOnly && !s->_parentTexture && !d->_parentTexture) {
++    if (isFullLevel0Slice0 && !d->_gpuReadOnly && !s->_parentTexture && !d->_parentTexture && !reordered) {
+         if (isMsaaOrDsCopy) {
+             nm_v2_diag_logf("copyFromTexture DS/MSAA mismatch s=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu) d=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu)",
+                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
+@@ -27257,7 +27549,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+         }
+         return;
+     }
+-    d = nm_v2_depth_plane_for_blit(d, destinationLevel, destinationSlice);
++    d = nm_v2_copy_texture(nm_v2_depth_plane_for_blit(d, destinationLevel, destinationSlice));
+     if (!d) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid depth/stencil buffer copy subresource");
+@@ -27754,7 +28046,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         }
+         return;
+     }
+-    s = nm_v2_depth_plane_for_blit(s, sourceLevel, sourceSlice);
++    s = nm_v2_copy_texture(nm_v2_depth_plane_for_blit(s, sourceLevel, sourceSlice));
+     if (!s) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid depth/stencil buffer copy subresource");
+@@ -30760,6 +31052,9 @@ - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colo
+          mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+     BOOL handledSingleSample = NO;
+     for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
++        NMV2SingleSampleResolveCopy &c = _singleSampleResolveCopies[ri];
++        if (c.slot == (kNMV2CopyColorImage | colorAttachmentIndex)) c.active = mapped != NM_STORE_ACTION_DONT_CARE;
++        if (c.slot == (kNMV2CopyResolveImage | colorAttachmentIndex)) c.active = wantsResolve;
+         if (_singleSampleResolveCopies[ri].slot == (uint8_t)colorAttachmentIndex) {
+             _singleSampleResolveCopies[ri].active = wantsResolve;
+             if (wantsResolve) {
+@@ -33471,9 +33766,9 @@ - (void)endEncoding {
+     const uint32_t pendingCopyCount = _singleSampleResolveCount;
+     _singleSampleResolveCount = 0u;
+     if (pendingCopyCount > 0u && _cmdBuf && _cmdBuf->_batch) {
+-        NMV2SingleSampleResolveCopy copies[10]{};
++        NMV2SingleSampleResolveCopy copies[kNMV2PassCopies]{};
+         uint32_t activeCount = 0u;
+-        for (uint32_t i = 0u; i < pendingCopyCount && i < 10u; ++i) {
++        for (uint32_t i = 0u; i < pendingCopyCount && i < kNMV2PassCopies; ++i) {
+             const NMV2SingleSampleResolveCopy &c = _singleSampleResolveCopies[i];
+             if (!c.active || !c.src || !c.dst || c.width == 0u || c.height == 0u) continue;
+             BOOL dup = NO;

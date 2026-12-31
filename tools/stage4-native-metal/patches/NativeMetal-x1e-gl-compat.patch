@@ -1,0 +1,66 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1396,7 +1396,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t pipe_m_reg = mrt_ext_ptr ? mrt_ext_ptr->fs_smask_regid : 0xFCu;
+                 const uint32_t pipe_s_reg = link_ext_ptr ? link_ext_ptr->fs_stencilref_regid : 0xFCu;
+                 const bool pipe_has_a2c_or_ss =
+-                    (ext2_ptr && ((ext2_ptr->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u)) ||
++                    (ext2_ptr && ((ext2_ptr->ext2_flags & (NM_EXT2_FLAG_ALPHA_TO_COVERAGE | NM_EXT2_FLAG_SAMPLE_MASK)) != 0u)) ||
+                     (link_ext_ptr && ((link_ext_ptr->flags & NM_LINK_FLAG_SAMPLE_SHADING) != 0u));
+                 const bool pipe_base_lz =
+                     pstate.ds_is_s8_only ||
+@@ -1439,7 +1439,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     pstate.lrz.pipe_force_late_z =
+                         pstate.pipe_base_late_z || (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss);
+                     pstate.lrz.pipe_alpha_to_coverage =
+-                        ext2_ptr && ((ext2_ptr->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u);
++                        ext2_ptr && ((ext2_ptr->ext2_flags & (NM_EXT2_FLAG_ALPHA_TO_COVERAGE | NM_EXT2_FLAG_SAMPLE_MASK)) != 0u);
+                     bool blend_or_partial = false;
+                     bool any_color_written = false;
+                     if (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2495,7 +2495,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         .dual_color_in_enable = blend_uses_dual_src,
+         .alpha_to_coverage = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u),
+         .alpha_to_one = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_ONE) != 0u),
+-        .sample_mask = 0xFFFFu,
++        .sample_mask = ext2 && (ext2->ext2_flags & NM_EXT2_FLAG_SAMPLE_MASK) ? ext2->reserved0 & 0xFFFFu : 0xFFFFu,
+     );
+ 
+     const auto hs_ccfg = SP_HS_CONST_CONFIG(A7XX, .dword = 0u);
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -660,6 +660,7 @@ int32_t nm_v2_batch_bind_render_pipeline_full(NmV2CommandBatch *batch,
+ #define NM_V2_RP_EXT2_RASTER_DISCARD     (1u << 5)
+ #define NM_V2_RP_EXT2_LOGIC_OP_ENABLE    (1u << 6)
+ #define NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1 (1u << 7)
++#define NM_V2_RP_EXT2_SAMPLE_MASK        (1u << 12) /* reserved0 holds the samples to keep */
+ #define NM_V2_RP_EXT2_LOGIC_OP_SHIFT     8u
+ #define NM_V2_RP_EXT2_LOGIC_OP_MASK      (0xFu << NM_V2_RP_EXT2_LOGIC_OP_SHIFT)
+ 
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -531,6 +531,7 @@ typedef struct NmRenderPipelineMrtState {
+ #define NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1  (1u << 7)
+ #define NM_EXT2_FLAG_LOGIC_OP_SHIFT        8u
+ #define NM_EXT2_FLAG_LOGIC_OP_MASK       (0xFu << NM_EXT2_FLAG_LOGIC_OP_SHIFT)
++#define NM_EXT2_FLAG_SAMPLE_MASK         (1u << 12) /* reserved0 holds the samples to keep */
+ 
+ typedef struct NmRenderPipelineMrtExtPayload {
+     uint32_t mrt_count;
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -301,6 +301,7 @@ pub mod ext2_flags {
+     pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 7;
+     pub const LOGIC_OP_SHIFT: u32 = 8;
+     pub const LOGIC_OP_MASK: u32 = 0xFu32 << LOGIC_OP_SHIFT;
++    pub const SAMPLE_MASK: u32 = 1 << 12;
+ }
+ 
+ pub mod ib_segment_flags {

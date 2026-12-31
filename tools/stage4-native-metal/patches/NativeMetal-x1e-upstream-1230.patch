@@ -1,0 +1,253 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -522,7 +522,8 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
+                                       NmDepthBounds bounds = {});
+ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+-                                   uint32_t fallback_cull_mode, bool fallback_front_cw);
++                                   uint32_t fallback_cull_mode, bool fallback_front_cw,
++                                   bool multisample = false);
+ NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
+ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
+                                               uint32_t reset_mask = NM_DYN_RESET_ALL);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -879,6 +879,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool pipe_bound = false;
+         uint32_t cull_mode = NM_CULL_NONE;
+         bool front_cw = true;
++        bool multisample = false;
+         uint32_t vs_dp_offset = 0u;
+         uint32_t vs_dp_dwords = 0u;
+         uint32_t rt_w = 0u;
+@@ -1426,6 +1427,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 pstate.pipe_bound = true;
+                 pstate.cull_mode = rp_pl.cull_mode;
+                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
++                pstate.multisample = rp_pl.sample_count > 1u;
+                 pstate.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
+                 pstate.vs_dp_dwords = ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u;
+                 pstate.last_pipe_valid = true;
+@@ -1608,7 +1610,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+                 rs = emit_depth_bias_state(dst_writer, bias, slope, clamp, clip_clamp, db_flags,
+-                                           pstate.cull_mode, pstate.front_cw);
++                                           pstate.cull_mode, pstate.front_cw, pstate.multisample);
+                 if (rs == NM_EMIT_OK) {
+                     pstate.last_dbias_valid = true;
+                     pstate.last_dbias_a0 = c.inline_args[0];
+@@ -1839,6 +1841,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+                     pr_custom_idx = pr_words[1];
+                 }
++                // Apple GPUs restart strips only, with any restart index: in a list it is an ordinary vertex.
++                if (prim_type == NM_PRIM_POINT_LIST || prim_type == NM_PRIM_LINE_LIST ||
++                    prim_type == NM_PRIM_TRIANGLE_LIST) {
++                    pr_enable = false;
++                }
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+                     rs = dst_writer.ensure_budget(42u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+@@ -1930,6 +1937,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+                     pr_custom_idx = pr_words[1];
+                 }
++                // Apple GPUs restart strips only, with any restart index: in a list it is an ordinary vertex.
++                if (prim_type == NM_PRIM_POINT_LIST || prim_type == NM_PRIM_LINE_LIST ||
++                    prim_type == NM_PRIM_TRIANGLE_LIST) {
++                    pr_enable = false;
++                }
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+                     rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1300,16 +1300,15 @@ int nm_a740_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
+ }
+ 
+ int nm_a740_gmem_blit_can_resolve(uint16_t pixel_format) {
+-    // Exact match to Mesa 85fda3b36405 tu_clear_blit.cc:5690-5722 (`blit_can_resolve`):
++    // The event blit averages the stored values, so sRGB formats take the A2D resolve too.
++    // Mesa 85fda3b36405 tu_clear_blit.cc:5690-5722 (`blit_can_resolve`):
+     // BLIT_EVENT_STORE hardware averages <= 10-bit unsigned normalized color formats only
+     // (excludes RGBA16_FLOAT > 10b and RG8_UNORM HW quirk — those use A2D MSAA resolve).
+     switch (pixel_format) {
+         case NM_FMT_A8_UNORM:
+         case NM_FMT_R8_UNORM:
+         case NM_FMT_RGBA8_UNORM:
+-        case NM_FMT_RGBA8_UNORM_SRGB:
+         case NM_FMT_BGRA8_UNORM:
+-        case NM_FMT_BGRA8_UNORM_SRGB:
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_BGR10A2_UNORM:
+             return 1;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2431,7 +2431,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         .cull_back = (pl.cull_mode == NM_CULL_BACK),
+         .front_cw = (pl.front_facing_cw != 0),
+         .linehalfwidth = 0.5f,
+-        .line_mode = RECTANGULAR,
++        // Metal lines follow the diamond rule; multisampled ones stay rectangular.
++        .line_mode = pl.sample_count > 1 ? RECTANGULAR : BRESENHAM,
+     );
+     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A7XX, .min = 0.0625f, .max = 4092.0f);
+     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A7XX, .gras_su_point_size = 1.0f);
+@@ -3273,7 +3274,7 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
+ // cross-checked against Mesa 85fda3b36405 tu_pipeline.cc:3127-3133, 3562-3571.
+ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+-                                   uint32_t fallback_cull_mode, bool fallback_front_cw) {
++                                   uint32_t fallback_cull_mode, bool fallback_front_cw, bool multisample) {
+     const bool poly_en = (flags & NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN) != 0u;
+     const bool has_cull = (flags & NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE) != 0u;
+     const uint32_t eff_cull = has_cull
+@@ -3293,7 +3294,7 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
+         .front_cw = eff_front_cw,
+         .linehalfwidth = 0.5f,
+         .poly_offset = poly_en,
+-        .line_mode = RECTANGULAR,
++        .line_mode = multisample ? RECTANGULAR : BRESENHAM,
+     );
+ 
+     // Golden A740 Turnip emits all polygon offset / GRAS_SU_CNTL / GRAS_CL_CNTL via PKT4 (never CRB).
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -2461,7 +2461,7 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
+ 
+     // 1. Validate GMEM blit_can_resolve matches Mesa tu_clear_blit.cc:5690-5722
+     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_BGRA8_UNORM) == 1);
+-    assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA8_UNORM_SRGB) == 1);
++    assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA8_UNORM_SRGB) == 0);
+     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGB10A2_UNORM) == 1);
+     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA16_FLOAT) == 0);
+     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RG8_UNORM) == 0);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2740,6 +2740,9 @@ impl CommandPlan {
+ 
+         let mut cur_pass_id = 0u32;
+         let mut cur_pass_unsplittable = false;
++        // Descriptor and first command of the open pass.
++        let mut cur_pass_desc = None;
++        let mut cur_pass_first_cmd = 0usize;
+ 
+         // R16-2: 2-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
+         let mut last_res0: ((u64, u32), u32) = ((0, 0), 0);
+@@ -3084,6 +3087,8 @@ impl CommandPlan {
+                 } => {
+                     cur_pass_id = pass_id;
+                     cur_pass_unsplittable = unsplittable;
++                    cur_pass_desc = desc;
++                    cur_pass_first_cmd = commands.len();
+                     cur_pass_vis_buf_size = 0;
+                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
+                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
+@@ -4132,6 +4137,30 @@ impl CommandPlan {
+                     }
+                 }
+                 PlannedOp::EndPass { pass_id } => {
++                    // A barrier inside the pass (a draw reading its own attachment) drops the write
++                    // recorded at BeginPass, but later draws write again. Record the attachments once
++                    // more so that the next reader waits for them. This emits nothing by itself.
++                    if commands[cur_pass_first_cmd..]
++                        .iter()
++                        .any(|c| c.opcode == CommandOpcode::Barrier as u16 && c.pass_id == pass_id)
++                    {
++                        if let Some(rp) = cur_pass_desc.map(|i| &arenas.pass_descs[i as usize]) {
++                            let color = stage_mask::COLOR_OUTPUT;
++                            for att in rp.color_attachments.iter().filter(|a| a.texture.id != 0) {
++                                hazards.push_access_only(registry, att.texture, color, ACCESS_WRITE);
++                                if let Some(resolve) = att.resolve_texture {
++                                    hazards.push_access_only(registry, resolve, color, ACCESS_WRITE);
++                                }
++                            }
++                            if let Some(ds) = &rp.depth_stencil_attachment {
++                                let depth = stage_mask::DEPTH_STENCIL;
++                                hazards.push_access_only(registry, ds.texture, depth, ACCESS_WRITE);
++                                if let Some(stencil) = pass_separate_stencil_for(&self.pass_separate_stencil, pass_id) {
++                                    hazards.push_access_only(registry, stencil.texture, depth, ACCESS_WRITE);
++                                }
++                            }
++                        }
++                    }
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::EndPass as u16,
+                         flags: command_flags::SAFE_SPLIT_POINT,
+@@ -9039,6 +9068,48 @@ mod plan_arena_tests {
+         assert_eq!(small, large, "freeze allocations must not grow with draw count");
+     }
+ 
++    /// A draw that reads its own attachment puts a barrier inside the pass, which drops the write
++    /// recorded at BeginPass. The draws after it write again, so the next pass still has to wait.
++    #[test]
++    fn attachment_written_after_an_in_pass_barrier_is_waited_for() {
++        let (reg, t) = setup();
++        let mut plan = new_plan();
++        for (target, read) in [(t.rt, t.rt), (t.tex, t.rt)] {
++            let color = [RenderPassAttachment {
++                texture: target,
++                resolve_texture: None,
++                load_action: LoadAction::Load,
++                store_action: StoreAction::Store,
++                clear_value: [0; 4],
++            }];
++            plan.begin_render_pass_from_parts(&color, None, 64, 64, 1, RenderMode::Sysmem, 0, 0, false, 0)
++                .unwrap();
++            plan.bind_render_pipeline_sds_slice(pso(&t), None, None, None, &[], 0, 0, 0, None).unwrap();
++            plan.set_graphics_bindless_at_iter(0, t.pool, 0, 4096, [(read, ACCESS_READ)]).unwrap();
++            plan.draw_primitives(PrimitiveType::TriangleStrip, 0, 3, 1, 0).unwrap();
++            plan.end_render_pass().unwrap();
++        }
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let bytes = &frozen.batch_bytes;
++        let hdr = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<native_metal_schema::NmCommandBatchHeader>()) };
++        let commands: Vec<NmCommandRecord> = (0..hdr.command_count as usize)
++            .map(|i| unsafe {
++                core::ptr::read_unaligned(
++                    bytes[hdr.commands_offset as usize + i * core::mem::size_of::<NmCommandRecord>()..]
++                        .as_ptr()
++                        .cast::<NmCommandRecord>(),
++                )
++            })
++            .collect();
++        let first_end = commands.iter().position(|c| c.opcode == CommandOpcode::EndPass as u16).unwrap();
++        assert!(
++            commands[first_end..].iter().any(|c| c.opcode == CommandOpcode::Barrier as u16
++                && c.inline_args[0] & u64::from(stage_mask::COLOR_OUTPUT) != 0),
++            "the second pass reads what the first wrote after its barrier"
++        );
++    }
++
+     #[test]
+     fn rolled_back_transaction_drops_its_arena_payloads() {
+         let (reg, t) = setup();
+diff --git a/rust/metal-plan/src/sync.rs b/rust/metal-plan/src/sync.rs
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -643,6 +643,17 @@ impl HazardTracker {
+         self.record_access_inner(registry, token, stage_mask, access_mask, true, true)
+     }
+ 
++    /// Record an access that an earlier barrier already covers: history only, nothing is cleared.
++    pub fn push_access_only(
++        &mut self,
++        registry: &ResourceRegistry,
++        token: NmResourceToken,
++        stage_mask: u32,
++        access_mask: u32,
++    ) {
++        let _ = self.record_access_inner(registry, token, stage_mask, access_mask, false, true);
++    }
++
+     /// Inspect prior conflicting accesses (RAW/WAR/WAW) without clearing or mutating history.
+     /// Used in pass 1 of pre-pass hazard hoisting so multiple ops/stages referencing the same
+     /// resource or overlapping heap sub-ranges all contribute their `dst_stages` to the

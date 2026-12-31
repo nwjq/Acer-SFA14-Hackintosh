@@ -13,8 +13,13 @@ its own candidate driver and its own directory on the test machine.
   nm.py run [LANE] PROBE [ARG...]     run probes/PROBE.mm on the X1E with the candidate
   nm.py installed PROBE [ARG...]      the same program with the installed driver
   nm.py mac [LANE] PROBE [ARG...]     run it on this Mac for reference
+                                      alone on the GPU, or with --shared next to other tests
   nm.py suite [LANE] [verify option]  verify-geometry.sh with the candidate
-  nm.py export LANE NAME              write patches/*-NAME.patch and probes from the lane
+  nm.py publish NAME [RANGE]          write a commit or range A..B of dev/main (default HEAD) as
+                                      patches/*-NAME.patch, register it and copy its probes
+  nm.py install [LANE]                replace the installed driver, with a smoke test and automatic rollback
+  nm.py rollback                      put the previously installed driver back
+  nm.py replay                        rebuild dev/main from the patches elsewhere and compare
 
 LANE is optional inside a lane directory. Options before PROBE: --env K=V, --timeout S,
 --keep-cache, --file PATH (sent along, available in the current directory).
@@ -28,6 +33,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent.parent
@@ -154,8 +160,15 @@ xcrun clang++ @COMMON@ -bundle @OBJECTS@ libnative_pac.a @IR3@ \
   -F@SDK@/System/Library/PrivateFrameworks -framework IOGPU -o cand.tmp
 python3 @TOOLS@/rust-pac-rewrite.py cand.tmp cand.map libnative_pac.a >pac.log || { cat pac.log; exit 1; }
 strip -x cand.tmp
-codesign --force --sign - --pagesize 4096 --identifier org.x1e.NativeAdrenoMetalV2 cand.tmp 2>/dev/null
-mv -f cand.tmp cand
+bundle=NativeAdrenoMetalV2.bundle
+rm -rf $bundle
+mkdir -p $bundle/Contents/MacOS $bundle/Contents/Resources
+sed -n "/<<'PLIST'/,/^PLIST/p" @TOOLS@/build-bundle-on-mac.sh | sed '1d;$d' >$bundle/Contents/Info.plist
+mv cand.tmp $bundle/Contents/MacOS/NativeAdrenoMetalV2
+codesign --force --sign - --pagesize 4096 --identifier org.x1e.NativeAdrenoMetalV2 $bundle 2>/dev/null
+codesign --verify --strict $bundle
+cp -c $bundle/Contents/MacOS/NativeAdrenoMetalV2 cand.new
+mv -f cand.new cand
 '''
 
 GEN = r'''#!/bin/bash
@@ -196,7 +209,7 @@ def configure(lane):
         ir3 = METAL / 'build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a'
     native = lane / 'native'
     air = [p.stem for p in sorted((native / 'cpp/air-to-nir/src').glob('*.cpp'))
-           if p.name in 'air_cache.cpp air_metadata.cpp air_to_nir.cpp air_to_nir_cabi.cpp bitcode_reader.cpp ir3_pipeline.cpp mtlb_parser.cpp'.split()]
+           if p.name.startswith('x1e_') or p.name in 'air_cache.cpp air_metadata.cpp air_to_nir.cpp air_to_nir_cabi.cpp bitcode_reader.cpp ir3_pipeline.cpp mtlb_parser.cpp'.split()]
     generated = {'air_cache', 'air_to_nir', 'air_to_nir_cabi', 'mtlb_parser'}
     pm4 = 'descriptors_a740 emitter gmem_a740 ib_writer sysmem_3d ubwc_a740'.split()
     quote = lambda items: ' '.join(shlex.quote(i) for i in items)
@@ -304,6 +317,28 @@ def loader():
     return target
 
 
+# Tests share the GPU or have it to themselves. Whoever waits for it alone holds
+# the turnstile, so that new shared tests queue up behind.
+LOCK = r"""gpu_lock() {
+    exec 8>>"$1.turn" 9>>"$1"
+    /usr/bin/perl -e 'alarm 1800; open T, ">&=8"; open L, ">&=9"; flock T, 2; flock L, $ARGV[0] or exit 1' "$2" || exit 75
+    exec 8>&-
+}
+"""
+
+
+def wait_for_machine():
+    """The lead creates dev/pause while the test machine restarts."""
+    pause = DEV / 'pause'
+    if pause.exists():
+        print('waiting for the test machine:', pause.read_text().strip(), flush=True)
+    for _ in range(900):
+        if not pause.exists():
+            return
+        time.sleep(1)
+    fail('the test machine is still in maintenance')
+
+
 def remote(command, **kw):
     kw.setdefault('check', False)
     return subprocess.run(SSH + [command], **kw)
@@ -330,7 +365,8 @@ def upload(directory, files):
 
 
 def run_remote(lane, args, candidate=True):
-    environment, files, limit = {}, {}, 120
+    environment, files, limit, mode = {}, {}, 120, 2
+    wait_for_machine()
     if candidate:
         environment.update({'NATIVE_METAL_DISABLE_DISK_CACHE': '1', 'NATIVE_ADRENO_METAL_FORCE_PUBLISH': '1'})
     while args and args[0].startswith('--'):
@@ -340,6 +376,8 @@ def run_remote(lane, args, candidate=True):
         elif option == '--env':
             key, value = args.pop(0).split('=', 1)
             environment[key] = value
+        elif option == '--shared':
+            mode = 1
         elif option == '--timeout':
             limit = int(args.pop(0))
         elif option == '--file':
@@ -362,9 +400,15 @@ def run_remote(lane, args, candidate=True):
     settings = ' '.join(shlex.quote(f'{k}={v}') for k, v in environment.items())
     # env is a system program and drops DYLD variables, so set them in perl right before exec.
     program = 'alarm shift; while (@ARGV && $ARGV[0] =~ /^(\\w+)=(.*)$/s) { $ENV{$1} = $2; shift } exec @ARGV or die "exec: $!"'
-    command = (f'cd ~/{REMOTE}/{lane.name} && /usr/bin/lockf -k -t 900 ../gpu.lock /usr/bin/perl -e {shlex.quote(program)} {limit} '
-               f'{settings} ./{shlex.quote(source.stem)} {" ".join(shlex.quote(a) for a in args)}')
-    done = remote(command + ' 2>&1', stdout=subprocess.PIPE)
+    # Count GPU resets while the lock is held, so that they belong to this run.
+    guarded = (LOCK + r"""gpu_lock ../gpu.lock "$1"; shift
+count() { ioreg -rk X1EGpuResets -d1 -w0 | sed -nE 's/.*"X1EGpuResets" = ([0-9]+).*/\1/p' | head -1; }
+before=$(count); "$@" 2>&1 9>&-; code=$?; after=$(count)
+[ "$before" = "$after" ] || echo "GPU RESET: $before -> $after"
+exit $code""")
+    run = f'/usr/bin/perl -e {shlex.quote(program)} {limit} {settings} ./{shlex.quote(source.stem)} ' + ' '.join(map(shlex.quote, args))
+    command = f'cd ~/{REMOTE}/{lane.name} && /bin/bash -c {shlex.quote(guarded)} guarded {mode} {run}'
+    done = remote(command, stdout=subprocess.PIPE)
     log = lane / 'out' / f'{source.stem}.log'
     log.write_bytes(done.stdout)
     lines = [l for l in done.stdout.decode(errors='replace').splitlines() if not re.match(r'\[NM-V2 |objc\[', l)]
@@ -374,6 +418,9 @@ def run_remote(lane, args, candidate=True):
     status = done.returncode
     note = {142: ' (timeout)', 97: ' (candidate not loaded)', 75: ' (another test holds the GPU)'}.get(status, '')
     print(f'exit {status}{note}')
+    if any(line.startswith('GPU RESET: ') for line in lines):
+        print('The GPU was reset during this run. Stop testing on the X1E and report it.')
+        status = status or 98
     sys.exit(status)
 
 
@@ -394,26 +441,129 @@ def run_mac(lane, args):
 def suite(lane, args):
     if not (lane / 'out/cand').exists():
         fail('build the lane first')
+    wait_for_machine()
     environment = dict(os.environ, NM_PROBES=str(lane / 'probes'), X1E_GPU_LOCK=REMOTE + '/gpu.lock')
     done = subprocess.run(['/bin/bash', str(TOOLS / 'verify-geometry.sh'), '--candidate', str(lane / 'out/cand'), str(loader())] + args + SSH,
                           env=environment)
     sys.exit(done.returncode)
 
 
-def export(lane, name):
+ROOT_SSH = shlex.split(os.environ.get('X1E_ROOT_SSH', str(ROOT.parent / 'rounds/r01/admin')))
+INSTALL = r'''#!/bin/bash
+# Installed by nm.py. Usage: install-metal PATH SHA256 | install-metal rollback
+set -euo pipefail
+cd /Library/GPUBundles
+bundle=NativeAdrenoMetalV2.bundle
+binary=$bundle/Contents/MacOS/NativeAdrenoMetalV2
+history=/var/root/metal-history
+mkdir -p $history
+sum(){ shasum -a256 <"$1" | cut -d" " -f1; }
+put(){
+    [ "$(sum "$1")" = "$2" ]
+    tmp=$(mktemp ./install.XXXXXXXX)
+    install -m755 -o root -g wheel "$1" $tmp
+    [ "$(sum $tmp)" = "$2" ]
+    mv -f $tmp $binary
+    codesign --verify --strict $bundle
+}
+current=$(sum $binary)
+if [ "$1" = rollback ]; then
+    previous=$(cat $history/previous)
+    put $history/$previous $previous
+    echo "restored $previous"
+    exit
+fi
+[ "$current" != "$2" ] || { echo "already installed"; exit; }
+[ -e $history/$current ] || cp -p $binary $history/$current
+[ "$(sum $history/$current)" = "$current" ]
+trap 'put $history/$current $current; echo "failed, kept $current"' ERR
+put "$1" "$2"
+echo $current >$history/previous
+echo "$(date '+%F %T') $current -> $2" >>$history/log
+echo "installed $2, previous $current"
+'''
+
+
+def root(command, **kw):
+    return subprocess.run(ROOT_SSH + [command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
+
+
+def rollback():
+    done = root('/var/root/install-metal rollback')
+    print(done.stdout.strip())
+    if done.returncode:
+        fail('rollback failed')
+
+
+def install(lane):
+    cand = lane / 'out/cand'
+    if not cand.exists():
+        fail('build the lane first')
+    value = digest(cand)
+    script = WORK / 'dev/install-metal'
+    write_changed(script, INSTALL, 0o755)
+    upload('install', {'cand': cand, 'install-metal': script})
+    home = remote('echo $HOME', stdout=subprocess.PIPE, text=True).stdout.strip()
+    source = f'{home}/{REMOTE}/install'
+    done = root(f'install -m700 -o root -g wheel {source}/install-metal /var/root/install-metal && /var/root/install-metal {source}/cand {value}')
+    print(done.stdout.strip())
+    if done.returncode:
+        fail('not installed')
+    # The programs now load the installed bundle.
+    bad = [p for p in ('geometry', 'srgb', 'video420', 'copybuf') if smoke(p)]
+    if bad:
+        rollback()
+        fail('smoke test failed: ' + ' '.join(bad))
+    print('smoke test passed')
+
+
+def smoke(name):
+    arguments = {'geometry': ['write', '/dev/null'], 'video420': ['write', '/dev/null'], 'srgb': ['--x1e']}.get(name, [])
+    return subprocess.run([sys.executable, __file__, 'installed', 'main', name] + arguments, stdout=subprocess.DEVNULL).returncode
+
+
+def register(script, pattern, name):
+    path = TOOLS / script
+    text = path.read_text()
+    found = re.search(pattern, text, re.M)
+    if name not in found[2].split():
+        path.write_text(text[:found.end(2)] + ' ' + name + text[found.end(2):])
+        print('registered', name, 'in', script)
+
+
+def publish(name, commits='HEAD'):
     if not re.fullmatch(r'[a-z0-9-]+', name):
         fail('bad patch name')
-    base = text_of('git', '-C', lane, 'merge-base', 'main', 'HEAD').strip()
-    if text_of('git', '-C', lane, 'status', '--porcelain'):
-        fail('commit the lane first')
+    base, head = commits.split('..') if '..' in commits else (commits + '^', commits)
+    git = ['git', '-C', MAIN]
     for part, target in (('native', f'NativeMetal-x1e-{name}.patch'), ('frontend', f'frontend-{name}.patch')):
-        patch = text_of('git', '-C', lane, 'diff', '--no-color', '--no-ext-diff', '--no-renames', '--full-index', f'--relative={part}', base, 'HEAD', '--', part)
-        if patch:
-            (TOOLS / 'patches' / target).write_text(re.sub(r'^index .*\n', '', patch, flags=re.M))
-            print('wrote', target)
-    for path in text_of('git', '-C', lane, 'diff', '--name-only', '--diff-filter=AM', base, 'HEAD', '--', 'probes').split():
-        shutil.copyfile(lane / path, TOOLS / path)
+        patch = text_of(*git, 'diff', '--no-color', '--no-ext-diff', '--no-renames', f'--relative={part}', base, head, '--', part)
+        if not patch:
+            continue
+        (TOOLS / 'patches' / target).write_text(re.sub(r'^index .*\n', '', patch, flags=re.M))
+        print('wrote', target)
+        if part == 'native':
+            register('prepare-sources-on-mac.sh', r'^(geometry=\()(.*)\)$', name)
+        else:
+            register('build-bundle-on-mac.sh', r'^(for layer in )(.*); do$', 'frontend-' + name)
+    for path in text_of(*git, 'diff', '--name-only', '--diff-filter=AM', base, head, '--', 'probes').split():
+        (TOOLS / path).write_bytes(sh(*git, 'show', f'{head}:{path}', stdout=subprocess.PIPE).stdout)
         print('wrote', path)
+
+
+def replay():
+    """A fresh replay must give the tree that was tested."""
+    global MAIN
+    tested, MAIN = MAIN, DEV / 'replay'
+    try:
+        init()
+        trees = [text_of('git', '-C', d, 'rev-parse', *(f'HEAD:{p}' for p in ('native', 'frontend', 'probes'))) for d in (tested, MAIN)]
+        if trees[0] != trees[1]:
+            sh('diff', '-rq', '-x', 'out', '-x', '.git', tested, MAIN, check=False)
+            fail('the patches do not reproduce dev/main')
+        print('patches reproduce dev/main')
+    finally:
+        shutil.rmtree(DEV / 'replay', ignore_errors=True)
 
 
 def main():
@@ -424,8 +574,14 @@ def main():
         init()
     elif command == 'lane' and len(args) in (1, 2):
         add_lane(*args)
-    elif command == 'export' and len(args) == 2:
-        export(lane_dir(args[0]), args[1])
+    elif command == 'publish' and len(args) in (1, 2):
+        publish(*args)
+    elif command == 'install' and len(args) < 2:
+        install(lane_dir(args[0]) if args else MAIN)
+    elif command == 'rollback' and not args:
+        rollback()
+    elif command == 'replay' and not args:
+        replay()
     elif command in ('build', 'check', 'run', 'installed', 'mac', 'suite'):
         lane, args = split_lane(args)
         if command == 'build':
