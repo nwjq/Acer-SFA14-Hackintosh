@@ -79,3 +79,5 @@
 0079-x1e-acer-usb-wake.patch
 0080-x1e-sleep-port-wake.patch
 0081-x1e-acer-input-wake.patch
+0082-x1e-work-interval-instances.patch
+0083-x1e-user-pointer-auth-no-trap.patch

@@ -1,0 +1,38 @@
+Subject: [PATCH] x1e: a bad signature on a user pointer does not panic
+
+ml_auth_ptr_unchecked() is for callers that have to survive a bad pointer, like
+pmap_auth_user_ptr() on the thread state and the function pointers that arm64e
+processes pass in. XNU has two versions, AUT* for CPUs that only poison the
+result, and strip, sign and compare for CPUs with FPAC, where AUT* traps. The
+choice is made by __ARM_ARCH_8_6__, and this board is built for ARMv8.5. So one
+unsigned pointer from any arm64e process was a kernel panic. Take the version
+for FPAC. The process gets a poisoned pointer and faults on it by itself.
+
+From sqlsec/Snapdragon-Hackintosh#166 (0047).
+
+Test, panics a kernel without this: tools/stage1-kernel/probes/unsigned_pointer.c
+---
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -1350,7 +1350,11 @@
+ void *
+ ml_poison_ptr(void *ptr, ptrauth_key key);
+ 
+-#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM
++/*
++ * X1E: the board is built for ARMv8.5, so __ARM_ARCH_8_6__ is not set, but its CPUs have FPAC. There AUT* itself traps on a bad
++ * pointer, in the kernel, and any arm64e process that passed an unsigned one took the machine down.
++ */
++#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837)
+ /*
+  * ptrauth_sign_unauthenticated() reimplemented using asm volatile, forcing the
+  * compiler to assume this operation has side-effects and cannot be reordered
+@@ -1382,7 +1386,7 @@
+ #else
+ #define _ml_auth_ptr_unchecked(_ptr, _suffix, _modifier) \
+ 	asm volatile ("aut" #_suffix " %[ptr], %[modifier]" : [ptr] "+r"(_ptr) : [modifier] "r"(_modifier));
+-#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM */
++#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837) */
+ 
+ /**
+  * Authenticates a signed pointer without trapping on failure.
