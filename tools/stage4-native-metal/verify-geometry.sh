@@ -2,28 +2,63 @@
 # SPDX-License-Identifier: MIT
 # Run on an Apple GPU Mac with the macOS 27 SDK. Pass the command that
 # executes a shell string on the X1E, e.g. bash verify-geometry.sh ssh acer
+# The default is a small daily core. --with mesh,tile adds related probes,
+# and --all runs the full baseline.
 set -euo pipefail
-extended=0
-if [ "${1:-}" = --all ]; then
-    extended=1
-    shift
-fi
-if [ "$#" -eq 0 ]; then
-    echo 'usage: bash verify-geometry.sh [--all] ssh HOST' >&2
+# Every probe the suite knows. The other lists only select from this one.
+all_probes=(geometry stage_input strides tessellation mesh tile counters icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes bf16_buffers simd_matrix mps_matrix visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores cubes bounds pairs mip_writes_threadgroup
+            argument_buffers mutable_arguments large_arguments shader_results command_buffers
+            bulk_copy astc_textures srgb packed video420 video422 bc3d edges lod query gather avatars)
+core_probes=(geometry copybuf group_sizes argument_buffers srgb video420 avatars)
+usage() {
+    if [ "$#" -gt 0 ]; then echo "$1" >&2; fi
+    echo 'usage: bash verify-geometry.sh [--all | --with NAME[,NAME...]] ssh HOST' >&2
+    echo "probes: ${all_probes[*]}" >&2
     exit 2
-fi
+}
+mode=core
+wanted=" ${core_probes[*]} "
+case "${1:-}" in
+    --all)
+        mode=all
+        wanted=" ${all_probes[*]} "
+        shift
+        ;;
+    --with)
+        case "${2:-}" in
+            ''|,*|*,|*,,*|*[!a-z0-9_,]*) usage "Malformed probe list: '${2:-}'" ;;
+        esac
+        for name in ${2//,/ }; do
+            case " ${all_probes[*]} " in
+                *" $name "*) wanted+="$name " ;;
+                *) usage "Unknown probe: $name" ;;
+            esac
+        done
+        mode="core with $2"
+        shift 2
+        ;;
+esac
+case "${1:-}" in
+    '') usage ;;
+    -*) usage "Unexpected option: $1" ;;
+esac
+# Selecting in suite order also removes duplicates.
+probes=()
+for probe in "${all_probes[@]}"; do
+    case "$wanted" in *" $probe "*) probes+=("$probe") ;; esac
+done
+printf 'Mode: %s, %d of %d programs selected\n' "$mode" "${#probes[@]}" "${#all_probes[@]}"
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-geometry.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-probes=(geometry stage_input strides tessellation mesh tile counters icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes bf16_buffers simd_matrix mps_matrix visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores cubes bounds pairs mip_writes_threadgroup
-        argument_buffers mutable_arguments large_arguments shader_results command_buffers)
-references=(geometry.bin tessellation.bin)
-if [ "$extended" = 1 ]; then
-    probes+=(bulk_copy astc_textures srgb packed video420 video422 bc3d edges lod query gather avatars)
-    references+=(astc.bin hdr.bin etc.bin video420.bin edges.bin lod.bin query.bin gather.bin avatars.bin)
-fi
+references=()
 for probe in "${probes[@]}"; do
+    # Images written on the Apple GPU and compared on the X1E.
+    case "$probe" in
+        geometry|tessellation|video420|edges|lod|query|gather|avatars) references+=("$probe.bin") ;;
+        astc_textures) references+=(astc.bin hdr.bin etc.bin) ;;
+    esac
     flags=(-framework Foundation -framework Metal -framework IOSurface)
     if [ "$probe" = video420 ]; then
         flags+=(-framework CoreVideo)
@@ -38,9 +73,17 @@ done
 cat > run <<'SCRIPT'
 set -euo pipefail
 total=0
+# Arguments are write or check, then the selected probes. run and run_cases
+# skip the others, so the list of checks below needs no conditions for them.
+programs=" ${*:2} "
+selected() {
+    case "$programs" in *" $1 "*) return 0 ;; esac
+    return 1
+}
 run() {
     local probe=$1 minimum=$2 count
     shift 2
+    selected "$probe" || return 0
     if ! "./$probe" "$@" >"$probe.log" 2>&1; then
         cat "$probe.log" >&2
         return 1
@@ -72,6 +115,7 @@ run() {
 run_cases() {
     local probe=$1 name index
     shift
+    selected "$probe" || return 0
     "./$probe" --list >"$probe.cases"
     for name in "$@"; do
         index=$(awk -v name="$name" 'NF==2 && $2==name {print $1}' "$probe.cases")
@@ -185,51 +229,53 @@ if [ "$1" = check ]; then
     run pairs 131
 else
     run pairs 121 --apple
-    grep '^Apple argument table edge differences' pairs.log
+    if selected pairs; then
+        grep '^Apple argument table edge differences' pairs.log
+    fi
 fi
 run mip_writes_threadgroup 10
 run argument_buffers "$argument_count"
 run mutable_arguments 48
 run large_arguments 8
 if [ "$1" = check ]; then
-    grep -qx 'tier=2 maxSamplers=4095' argument_buffers.log
+    if selected argument_buffers; then
+        grep -qx 'tier=2 maxSamplers=4095' argument_buffers.log
+    fi
     run_cases shader_results nonuniform-argbuf-texture nonuniform-bound-texture-array nonuniform-sample \
               nonuniform-loop-exit-index nonuniform-texture-write argbuf-buffer-per-thread
     run_cases command_buffers argbuf-texture-array argbuf-handle-from-memory argbuf-gpuHandle
 fi
-if [ -x ./astc_textures ]; then
-    NM_GPU_TIMESTAMPS=1 run bulk_copy 4
-    run astc_textures 112 "$1" astc.bin
-    run astc_textures 56 "$1" hdr.bin hdr
-    run astc_textures 40 "$1" etc.bin etc2
-    if [ "$1" = check ]; then
-        run srgb 46 --x1e
-    else
-        run srgb 27
-    fi
-    run packed 70
-    run video420 20 "$1" video420.bin
-    run video422 144
-    run bc3d 192
-    run edges 140 "$1" edges.bin
-    run lod 159 "$1" lod.bin
-    run query 216 "$1" query.bin
-    run gather 64 "$1" gather.bin
-    if [ "$1" = check ]; then
-        grep '^Cube corners 10944 components checked by CPU' gather.log
-    fi
-    run avatars 28 "$1" avatars.bin
-    if [ "$1" = check ]; then
-        grep '^PASS _neutral ' avatars.log
-    fi
+NM_GPU_TIMESTAMPS=1 run bulk_copy 4
+run astc_textures 112 "$1" astc.bin
+run astc_textures 56 "$1" hdr.bin hdr
+run astc_textures 40 "$1" etc.bin etc2
+if [ "$1" = check ]; then
+    run srgb 46 --x1e
+else
+    run srgb 27
+fi
+run packed 70
+run video420 20 "$1" video420.bin
+run video422 144
+run bc3d 192
+run edges 140 "$1" edges.bin
+run lod 159 "$1" lod.bin
+run query 216 "$1" query.bin
+run gather 64 "$1" gather.bin
+if [ "$1" = check ] && selected gather; then
+    grep '^Cube corners 10944 components checked by CPU' gather.log
+fi
+run avatars 28 "$1" avatars.bin
+if [ "$1" = check ] && selected avatars; then
+    grep '^PASS _neutral ' avatars.log
 fi
 printf 'Passed %d cases (%s)\n' "$total" "$1"
 SCRIPT
-bash run write
+bash run write "${probes[@]}"
 COPYFILE_DISABLE=1 tar -cf - "${probes[@]}" run "${references[@]}" | gzip -1 |
     "$@" 'set -euo pipefail
         work=$(mktemp -d "${TMPDIR:-/tmp}/metal-check.XXXXXXXX")
         trap '\''rm -rf -- "$work"'\'' EXIT
         cd "$work"
         gzip -dc | tar -xf -
-        bash run check'
+        bash run check '"${probes[*]}"
