@@ -1,0 +1,399 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -972,7 +972,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         const char *e = std::getenv("NM_DISABLE_BINDLESS_MASK");
+         return !e || e[0] != '1';
+     }();
++    struct PipelineRegisters {
++        uint32_t offset, bytes, start, count;
++        uint8_t color_mask;
++        bool dynamic_only;
++    };
+     struct PassInnerState {
++        PipelineRegisters local_pipes[16]{};
+         bool pipe_bound = false;
+         bool lrz_in_gmem = false;
+         uint32_t cull_mode = NM_CULL_NONE;
+@@ -1407,16 +1413,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         return rs;
+     };
+ 
+-    // Shared render-pass inner command emitter used for both direct Sysmem emission
+-    // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
+-    // Bindings in different passes may program the exact same registers.
+-    // Keep offsets in this batch's IB1, never pointers into the growing vector.
+-    struct PipelineRegisters {
+-        const uint8_t *payload;
+-        uint32_t bytes, start, count;
+-        bool dynamic_only;
+-    } recent_pipes[2]{};
+-    unsigned next_pipe = 0;
++    // The main writer survives across passes. Scratch offsets only live within the
++    // PassInnerState of the writer that produced them. Each scratch writer
++    // has its own fixed binning_only mode, the main writer never bins.
++    PipelineRegisters main_pipes[32]{};
+     sysmem_pso::Transitions transitions;
+ 
+     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
+@@ -1600,36 +1600,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         pstate.last_sds_dwords = 0u;
+                     }
+                 }
+-                // Only unmodified payloads on the main writer are reusable.
+-                // SDS selection, BO references and all post-bind fixups still
+-                // execute on every bind. Scratch and binning writers are separate.
+-                const bool reusable = &dst_writer == &writer && !mask_unbound && !pstate.binning_only &&
+-                    c.payload_bytes <= off_ext2 + sizeof(NmRenderPipelineExt2Payload);
++                // An SDS address is only a bucket hint. Compare all relocated bytes
++                // and the attachment mask before reusing the exact register sequence.
++                const uint32_t slot = uint32_t((sds_va >> 4) ^ (sds_va >> 11));
++                auto &pipe = record_only ? pstate.local_pipes[slot & 15u] : main_pipes[slot & 31u];
+                 if (!packed) {
+                     pstate.inline_id = 0;
+                     if (!use_sds_state) pstate.last_sds_dwords = 0;
+                 }
+-                bool replayed = packed != nullptr;
+-                if (!replayed && reusable) {
+-                    for (const auto &pipe : recent_pipes) {
+-                        if (pipe.bytes == c.payload_bytes && pipe.dynamic_only == use_sds_state &&
+-                            std::memcmp(pipe.payload, cur_pipe_ptr, pipe.bytes) == 0 &&
+-                            dst_writer.replay_registers(pipe.start, pipe.count)) {
+-                            replayed = true;
+-                            break;
+-                        }
+-                    }
+-                }
+-                if (!replayed) {
++                const bool replayed = !packed && pipe.bytes == c.payload_bytes &&
++                    pipe.bytes <= off_ext2 + sizeof(NmRenderPipelineExt2Payload) &&
++                    pipe.dynamic_only == use_sds_state && pipe.color_mask == pstate.color_mask &&
++                    std::memcmp(batch_bytes + hdr.payload_offset + pipe.offset, cur_pipe_ptr, pipe.bytes) == 0 &&
++                    dst_writer.replay_registers(pipe.start, pipe.count);
++                if (!packed && !replayed) {
+                     const uint32_t start = dst_writer.word_count();
+                     auto emit = use_sds_state ? emit_render_pipeline_state_dynamic :
+                         (pstate.binning_only ? emit_render_pipeline_state_vertex : emit_render_pipeline_state);
+                     rs = emit(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                     if (rs != NM_EMIT_OK) return rs;
+-                    if (reusable) {
+-                        recent_pipes[next_pipe++ & 1u] = {
+-                            cur_pipe_ptr, c.payload_bytes, start, dst_writer.word_count() - start, use_sds_state};
+-                    }
++                    pipe = {c.payload_offset, c.payload_bytes, start, dst_writer.word_count() - start,
++                            pstate.color_mask, use_sds_state};
+                 }
+                 // Mesa tu_cmd_buffer.cc:8306: standalone STENCIL8 (implemented as DEPTH6_32 + separate S8)
+                 // forces A6XX_LATE_Z so early-Z never consults the dummy Z32 depth plane!
+@@ -3538,10 +3529,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         SegmentedBatch &body_batch = tls_gmem_body_batch;
+ 
+                         // Deduplicate BO refs & sum relocs across [ci .. end_ci] for exact budgeting.
++                        // In-process IBs carry no BO tables. If even the entire resource
++                        // table plus OQ fits, only the relocation count affects budgeting.
++                        const bool count_bos = !limits.skip_reloc_tables ||
++                                               hdr.resource_count >= limits.max_bo_refs_per_ib;
+                         PassTokenList unique_bos;
+                         uint32_t total_pass_relocs = 0u;
+                         auto note_bo = [&](const NmResourceToken &tok) { unique_bos.add(tok); };
+                         for (uint32_t j = ci; j <= end_ci; ++j) {
++                            if (!count_bos) {
++                                total_pass_relocs += static_cast<uint32_t>(relocs_by_cmd[j].size());
++                                continue;
++                            }
+                             const auto &c = commands[j];
+                             for (uint32_t r = 0; r < c.resource_count; ++r) {
+                                 note_bo(resources[c.resource_start + r].token);
+@@ -4213,6 +4212,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     uint32_t cand_relocs = total_pass_relocs;
+                                     auto note_cand_bo = [&](const NmResourceToken &tok) { cand_bos.add(tok); };
+                                     for (uint32_t j = next_ci; j <= end2; ++j) {
++                                        if (!count_bos) {
++                                            cand_relocs += static_cast<uint32_t>(relocs_by_cmd[j].size());
++                                            continue;
++                                        }
+                                         const auto &c = commands[j];
+                                         for (uint32_t r = 0; r < c.resource_count; ++r) {
+                                             note_cand_bo(resources[c.resource_start + r].token);
+@@ -4869,10 +4872,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                             st = writer.begin_pass(pass_id, cur_unsplittable);
+                             if (st != NM_EMIT_OK) return st;
+-                            for (const auto &sp : fused_spans) {
+-                                for (uint32_t j = sp.first; j <= sp.second; ++j) {
+-                                    st = attach_refs_for(j);
+-                                    if (st != NM_EMIT_OK) return st;
++                            if (!limits.skip_reloc_tables) {
++                                for (const auto &sp : fused_spans) {
++                                    for (uint32_t j = sp.first; j <= sp.second; ++j) {
++                                        st = attach_refs_for(j);
++                                        if (st != NM_EMIT_OK) return st;
++                                    }
+                                 }
+                             }
+                             if (!cur_pass_oq.slots.empty()) {
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3299,66 +3299,70 @@ impl CommandPlan {
+         let mut cur_pass_desc = None;
+         let mut cur_pass_first_cmd = 0usize;
+ 
+-        // R16-2: 2-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
+-        let mut last_res0: ((u64, u32), u32) = ((0, 0), 0);
+-        let mut last_res1: ((u64, u32), u32) = ((0, 0), 0);
+-        let mut ensure_res = |tok: NmResourceToken,
+-                              resources: &mut Vec<NmResourceDescriptor>,
+-                              map: &mut crate::FxHashMap<(u64, u32), u32>|
+-         -> Result<u32, PlanError> {
+-            let key = (tok.id, tok.generation);
+-            if key.0 != 0 {
+-                if last_res0.0 == key {
+-                    return Ok(last_res0.1);
++        // Hot tokens (pool, VBO, shaders) interleave. Check the descriptor itself
++        // before using a cached index. The map remains authoritative on collision.
++        let mut res_slots = [u32::MAX; 256];
++        // An arena entry and its relocated resources are immutable for this
++        // batch. Save the command and relocation span of its first valid bind.
++        let mut pso_slots = [None::<(u32, usize, usize, usize)>; 32];
++        let mut ensure_res = {
++            #[inline(always)]
++            |tok: NmResourceToken,
++             resources: &mut Vec<NmResourceDescriptor>,
++             map: &mut crate::FxHashMap<(u64, u32), u32>|
++             -> Result<u32, PlanError> {
++                let key = (tok.id, tok.generation);
++                let slot = &mut res_slots[((tok.id ^ (tok.id >> 56)) as usize) & 255];
++                if let Some(desc) = resources.get(*slot as usize) {
++                    if (desc.token.id, desc.token.generation) == key {
++                        return Ok(*slot);
++                    }
+                 }
+-                if last_res1.0 == key {
+-                    core::mem::swap(&mut last_res0, &mut last_res1);
+-                    return Ok(last_res0.1);
++                if let Some(&idx) = map.get(&key) {
++                    *slot = idx;
++                    return Ok(idx);
+                 }
++                let managed = registry.get_live(tok)?;
++                let idx = resources.len() as u32;
++                resources.push(managed.descriptor);
++                map.insert(key, idx);
++                *slot = idx;
++                Ok(idx)
+             }
+-            if let Some(&idx) = map.get(&key) {
+-                last_res1 = last_res0;
+-                last_res0 = (key, idx);
+-                return Ok(idx);
+-            }
+-            let managed = registry.get_live(tok)?;
+-            let idx = resources.len() as u32;
+-            resources.push(managed.descriptor);
+-            map.insert(key, idx);
+-            last_res1 = last_res0;
+-            last_res0 = (key, idx);
+-            Ok(idx)
+         };
+ 
+-        let emit_barrier_if_needed = |hazards: &mut HazardTracker,
+-                                      commands: &mut Vec<NmCommandRecord>,
+-                                      pass_id: u32,
+-                                      unsplittable: bool,
+-                                      tok: NmResourceToken,
+-                                      stg: u32,
+-                                      acc: u32| {
+-            if let Some(req) = hazards.record_access(registry, tok, stg, acc) {
+-                let mut flg = if unsplittable {
+-                    command_flags::IN_UNSPLITTABLE_PASS
+-                } else {
+-                    command_flags::SAFE_SPLIT_POINT
+-                };
+-                if req.flush_gpu_writes {
+-                    flg |= command_flags::REQUIRES_CACHE_FLUSH;
+-                }
+-                if req.invalidate_gpu_reads {
+-                    flg |= command_flags::REQUIRES_CACHE_INVALIDATE;
++        let emit_barrier_if_needed = {
++            #[inline(always)]
++            |hazards: &mut HazardTracker,
++             commands: &mut Vec<NmCommandRecord>,
++             pass_id: u32,
++             unsplittable: bool,
++             tok: NmResourceToken,
++             stg: u32,
++             acc: u32| {
++                if let Some(req) = hazards.record_access(registry, tok, stg, acc) {
++                    let mut flg = if unsplittable {
++                        command_flags::IN_UNSPLITTABLE_PASS
++                    } else {
++                        command_flags::SAFE_SPLIT_POINT
++                    };
++                    if req.flush_gpu_writes {
++                        flg |= command_flags::REQUIRES_CACHE_FLUSH;
++                    }
++                    if req.invalidate_gpu_reads {
++                        flg |= command_flags::REQUIRES_CACHE_INVALIDATE;
++                    }
++                    commands.push(NmCommandRecord {
++                        opcode: CommandOpcode::Barrier as u16,
++                        flags: flg,
++                        pass_id,
++                        resource_start: 0,
++                        resource_count: 0,
++                        payload_offset: 0,
++                        payload_bytes: 0,
++                        inline_args: [u64::from(req.src_stages), u64::from(req.dst_stages), 0, 0, 0],
++                    });
+                 }
+-                commands.push(NmCommandRecord {
+-                    opcode: CommandOpcode::Barrier as u16,
+-                    flags: flg,
+-                    pass_id,
+-                    resource_start: 0,
+-                    resource_count: 0,
+-                    payload_offset: 0,
+-                    payload_bytes: 0,
+-                    inline_args: [u64::from(req.src_stages), u64::from(req.dst_stages), 0, 0, 0],
+-                });
+             }
+         };
+ 
+@@ -3382,20 +3386,36 @@ impl CommandPlan {
+                     })
+                     .unwrap_or((0, 0))
+             };
+-            let matches_target = |tok: NmResourceToken, targets: &[(u64, u64, u64)]| -> bool {
+-                if targets.is_empty() {
+-                    return false;
++            // Negative results are valid only for this pass's fixed attachment set.
++            let checked = [const { core::cell::Cell::new(None) }; 32];
++            let matches_target = {
++                #[inline(always)]
++                |tok: NmResourceToken, targets: &[(u64, u64, u64)]| -> bool {
++                    if targets.is_empty() {
++                        return false;
++                    }
++                    let key = &checked[(tok.id as usize) & 31];
++                    if key.get() == Some(tok) {
++                        return false;
++                    }
++                    let (va, end) = token_va_range(tok);
++                    let found = targets.iter().any(|&(tid, tva, tend)| {
++                        tok.id == tid
++                            || (va != 0 && end > va && tva != 0 && tend > tva && va < tend && tva < end)
++                    });
++                    if !found {
++                        key.set(Some(tok));
++                    }
++                    found
+                 }
+-                let (va, end) = token_va_range(tok);
+-                targets.iter().any(|&(tid, tva, tend)| {
+-                    tok.id == tid
+-                        || (va != 0 && end > va && tva != 0 && tend > tva && va < tend && tva < end)
+-                })
+             };
+             let arenas = &self.arenas;
+             for op in &self.ops {
+                 match op {
+                     PlannedOp::BeginPass { pass_id, desc, .. } => {
++                        for slot in &checked {
++                            slot.set(None);
++                        }
+                         scan_pid = *pass_id;
+                         scan_self_fb = false;
+                         scan_uav_w = false;
+@@ -3742,7 +3762,7 @@ impl CommandPlan {
+                                 }
+                             }
+                             let att_doms: &[(NmResourceToken, AliasDomain)] = pass_att_domains.as_slice();
+-                            let skip_target = |tok: NmResourceToken, access: u32| -> bool {
++                            let can_skip = |tok: NmResourceToken, access: u32| -> bool {
+                                 for &(att_tok, _) in att_doms {
+                                     if att_tok == tok {
+                                         return true;
+@@ -3761,9 +3781,26 @@ impl CommandPlan {
+                                 }
+                                 false
+                             };
++                            // History is fixed during collection. Only cache rejected
++                            // targets, preserving all candidates and their order.
++                            let mut skipped = [None; 32];
++                            let mut skip_target = {
++                                #[inline(always)]
++                                |tok: NmResourceToken, access: u32| {
++                                    let slot = &mut skipped[tok.id as usize & 31];
++                                    if *slot == Some((tok, access)) {
++                                        return true;
++                                    }
++                                    if can_skip(tok, access) {
++                                        *slot = Some((tok, access));
++                                        return true;
++                                    }
++                                    false
++                                }
++                            };
+                             // Preserve target order, including repeated and overlapping views.
+                             // Both hazard passes use this list, so alias checks run only once.
+-                            let collect_hoist_targets =
++                            let mut collect_hoist_targets =
+                                 |targets: &mut Vec<(NmResourceToken, u32, u32)>| {
+                                     let mut add = |tok, stg, acc| targets.push((tok, stg, acc));
+                                     if let Some(used) = self.pass_use_resources.get(&pass_id) {
+@@ -4786,6 +4823,27 @@ impl CommandPlan {
+                     cur_pass_vis_buf_size = 0;
+                 }
+                 PlannedOp::BindRenderPipeline { pipeline } => {
++                    let slot = &mut pso_slots[pipeline as usize & 31];
++                    if let Some((_, first, begin, end)) = slot.filter(|entry| entry.0 == pipeline) {
++                        let cmd_idx = commands.len() as u32;
++                        let mut cmd = commands[first];
++                        cmd.pass_id = cur_pass_id;
++                        cmd.flags = base_flags;
++                        while payload.len() % 8 != 0 {
++                            payload.push(0);
++                        }
++                        let src = cmd.payload_offset as usize;
++                        cmd.payload_offset = payload.len() as u32;
++                        payload.extend_from_within(src..src + cmd.payload_bytes as usize);
++                        commands.push(cmd);
++                        for r in begin..end {
++                            let mut rel = relocs[r];
++                            rel.command_index = cmd_idx;
++                            relocs.push(rel);
++                        }
++                        continue;
++                    }
++                    let reloc_start = relocs.len();
+                     let PlannedRenderPipeline {
+                         source: _,
+                         pso,
+@@ -4954,6 +5012,7 @@ impl CommandPlan {
+                             reserved: 0,
+                         });
+                     }
++                    *slot = Some((pipeline, commands.len() - 1, reloc_start, relocs.len()));
+                 }
+                 PlannedOp::SetViewportScissor {
+                     viewport,
+diff --git a/rust/metal-plan/src/sync.rs b/rust/metal-plan/src/sync.rs
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -914,6 +914,15 @@ impl HazardTracker {
+         push_access: bool,
+     ) -> Option<BarrierRequirement> {
+         if !self.batch_roots.is_empty() {
++            // During prepare the registry is immutable. A Whole slot names
++            // the root itself. Views, flags and shared heaps still take the
++            // full alias path. Use exactly the same access transition.
++            let slot = token.id as usize & (self.batch_roots.len() - 1);
++            if let BatchRoot::Whole(key, entry) = &mut self.batch_roots[slot] {
++                if *key == token && registry.flag_range(token).is_none() {
++                    return entry.access_whole(stage_mask, access_mask, clear_history, push_access);
++                }
++            }
+             let domain = registry.alias_domain(token);
+             let root = match domain {
+                 AliasDomain::WholeRoot(t) | AliasDomain::WholeHeap(t) => t,
