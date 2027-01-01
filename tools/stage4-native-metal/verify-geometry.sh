@@ -20,7 +20,8 @@ all_probes=(geometry stage_input strides tessellation mesh tile counters icb cop
             depth_views depth_copies declared_writes surface_cache view_swizzle
             tile_passes tile_deferred tile_samples tile_slices random_passes random_targets
             scheduled_surfaces framebuffer_fetch_overlap discard_depth msaa_fences reuse_counters
-            mip_layouts fresh_textures random_sync random_depth shader_loops fragment_scans simd_groups)
+            mip_layouts fresh_textures random_sync random_depth shader_loops fragment_scans simd_groups
+            volume_layers resize_dispatch load_while_drawing indirect_pipelines)
 core_probes=(geometry copybuf group_sizes argument_buffers srgb video420 avatars)
 usage() {
     if [ "$#" -gt 0 ]; then echo "$1" >&2; fi
@@ -372,9 +373,10 @@ if [ "$1" = check ]; then
     run_status raytracing_objects
     # Checked against the CPU. They look for layouts, passes and shaders that only this driver has.
     for probe in discard_depth msaa_fences reuse_counters mip_layouts fresh_textures random_sync random_depth shader_loops \
-                 fragment_scans; do
+                 fragment_scans volume_layers resize_dispatch load_while_drawing indirect_pipelines; do
         run_status "$probe"
     done
+    for mode in --aliased --garbage --heap-views --heap-sync; do run_status mip_layouts "$mode"; done
     # All eleven types take ten minutes.
     run_status simd_groups int4
     run_status simd_groups float

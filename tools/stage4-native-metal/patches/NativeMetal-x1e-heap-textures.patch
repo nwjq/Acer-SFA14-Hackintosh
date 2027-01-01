@@ -1,0 +1,1342 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -7309,8 +7309,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 };
+                 if (mip_tile == TILE6_LINEAR) { // see the planner
+                     mip_layout.total_bo_bytes -= mip_layout.layer_size_bytes;
+-                    mip_layout.total_bo_bytes += static_cast<uint64_t>(mip_layout.level_offset[mp.mip_levels - 1u]) +
+-                                                 mip_layout.level_size[mp.mip_levels - 1u];
++                    const uint32_t last = mp.mip_levels - 1u;
++                    mip_layout.total_bo_bytes += static_cast<uint64_t>(mip_layout.level_offset[last]) +
++                                                 static_cast<uint64_t>(mip_layout.level_pitch[last]) * std::max(1u, mp.height0 >> last);
+                 }
+                 if (mp.total_size_bytes < mip_layout.total_bo_bytes) {
+                     return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+@@ -7469,6 +7470,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
++                if (!writer.in_pass() && flush && inv && cmd.inline_args[0] == NM_STAGE_ALL_COMMANDS) {
++                    // Another resource takes the memory over, see AccessSummary::check_aliased.
++                    st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
++                    if (st != NM_EMIT_OK) return st;
++                    st = writer.emit_a740_barrier(true, true, true);
++                    if (st != NM_EMIT_OK) return st;
++                    sysmem_dirty_ranges.clear();
++                    sysmem_dirty_has_depth = false;
++                    break;
++                }
+                 if (bMode >= 7u && !writer.in_pass() && cmd.pass_id == 0u) {
+                     const uint64_t src_s = cmd.inline_args[0];
+                     const uint64_t dst_s = cmd.inline_args[1];
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -923,10 +923,9 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
+         if (want_ccu_inv) {
+             NmEmitStatus st = emit_ev(CCU_INVALIDATE_COLOR);
+             if (st != NM_EMIT_OK) return st;
+-            if (emit_depth_clean) {
+-                st = emit_ev(CCU_INVALIDATE_DEPTH);
+-                if (st != NM_EMIT_OK) return st;
+-            }
++            // A previous RB->TPL1 clean leaves valid depth lines in the CCU.
++            st = emit_ev(CCU_INVALIDATE_DEPTH);
++            if (st != NM_EMIT_OK) return st;
+         }
+         if (want_uche_inv) {
+             NmEmitStatus st = emit_ev(CACHE_INVALIDATE7);
+diff --git a/cpp/pm4-a740/tests/heap_barrier_test.cpp b/cpp/pm4-a740/tests/heap_barrier_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/tests/heap_barrier_test.cpp
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: MIT
++// Link with ib_writer.cpp only. Exercise precise dirty tracking without a GPU.
++#include "pm4_a740/ib_writer.hpp"
++#include <cassert>
++
++extern "C" uint32_t x1e_ws_trackA_flags() { return 1; }
++uint32_t nm::pm4::x1e_ws_gmem_live_mode() { return 8; }
++
++int main() {
++    nm::pm4::IbLimits lim{};
++    lim.emit_ib1_preamble = false;
++    nm::pm4::IbWriter w(lim);
++    assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_HAS_POST_BARRIER) == NM_EMIT_OK);
++    w.mark_ccu_depth_dirty();
++    assert(w.emit_a740_sysmem_rb_to_tpl1_barrier(true, false) == NM_EMIT_OK);
++    assert(!w.dirty_ccu_depth());
++    auto first = w.word_count();
++    assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
++    auto end = w.word_count();
++    nm::pm4::SegmentedBatch batch;
++    assert(w.finish(batch) == NM_EMIT_OK);
++    bool depth = false;
++    for (auto i = first; i + 1 < end; ++i) {
++        if (((batch.words[i] >> 16) & 0x7f) == CP_EVENT_WRITE7 &&
++            (batch.words[i+1] & 0xff) == CCU_INVALIDATE_DEPTH) depth = true;
++    }
++    assert(depth);
++}
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -120,6 +120,14 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
+ /* A private UBWC texture with several levels or layers, see nm_a740_compute_ubwc4_mip_layout. */
+ int32_t nm_v2_resource_alloc_ubwc_mips(NmV2Device *dev, uint16_t pixel_format, uint32_t width, uint32_t height,
+                                        uint32_t mip_levels, uint32_t layers, NmV2ResourceInfo *out_res);
++/* Gives a UBWC texture from nm_v2_resource_alloc_in_heap that layout. Its flags stay as they are. */
++int32_t nm_v2_resource_set_ubwc_mips(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
++                                     uint16_t token_kind, uint16_t token_flags, uint16_t pixel_format,
++                                     uint32_t width, uint32_t height, uint32_t mip_levels, uint32_t layers);
++/* Sets the first flag_bytes at cpu_ptr, the start of the texture, to "not compressed". The GPU must not use them. */
++int32_t nm_v2_resource_clean_ubwc_flags(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
++                                        uint16_t token_kind, uint16_t token_flags,
++                                        void *cpu_ptr, uint64_t size_bytes, uint64_t flag_bytes);
+ int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
+ int32_t nm_v2_resource_create_view(NmV2Device *dev,
+                                    uint64_t parent_id, uint32_t parent_gen,
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -6801,7 +6801,12 @@ impl CommandPlan {
+                     let last = mip_layout.mip_levels as usize - 1;
+                     let end = mip_layout.total_bo_bytes - u64::from(mip_layout.layer_size_bytes)
+                         + u64::from(mip_layout.level_offset[last])
+-                        + u64::from(mip_layout.level_size[last]);
++                        + if tiled.is_some() {
++                            u64::from(mip_layout.level_size[last])
++                        } else {
++                            // Without the padding to four rows, which only the last level of the whole texture has.
++                            u64::from(mip_layout.level_pitch[last]) * u64::from((desc.height >> last).max(1))
++                        };
+                     if desc.gpu_addr.size_bytes < end {
+                         return Err(EmitStatus::BoundsOverflow.into());
+                     }
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -4348,6 +4348,17 @@ mod tests {
+                         }
+                     }
+                 }
++                // Another resource placed in the same memory of a heap.
++                let aliased = |&(pt, _, pa): &(NmResourceToken, u32, u32)| {
++                    let ranges = matches!((reg.alias_domain(pt), reg.alias_domain(token)), (AliasDomain::HeapRange(p), AliasDomain::HeapRange(c)) if p.size > 0 && c.size > 0);
++                    ranges && reg.resources_alias(pt, token) && reg.heap_owner(pt) != reg.heap_owner(token)
++                        && ((pa & ACCESS_WRITE) != 0 || cur_writes)
++                };
++                if self.history.iter().any(aliased) {
++                    src_stages = 0xFF;
++                    flush_gpu_writes = true;
++                    invalidate_gpu_reads = true;
++                }
+                 let barrier = if src_stages != 0 {
+                     // Only retire prior accesses that were actually synchronized by this barrier
+                     // (pure reads on cur_reads-only RAW barriers remain unsynchronized!).
+@@ -4355,11 +4366,28 @@ mod tests {
+                         if !reg.resources_alias(pt, token) {
+                             return true;
+                         }
++                        // A synchronized heap range can still identify the placement even
++                        // after its last read/write retired. A full barrier retires old writes.
++                        let placed = matches!(reg.alias_domain(pt), AliasDomain::HeapRange(p) if p.size > 0 && reg.heap_owner(pt) != 0);
+                         if cur_writes {
+-                            false
++                            let part = match (reg.alias_domain(pt), reg.alias_domain(token)) {
++                                (AliasDomain::HeapRange(p), AliasDomain::HeapRange(c)) => {
++                                    p.size > 0 && c.size > 0 && (p.offset < c.offset || p.offset + p.size > c.offset + c.size)
++                                }
++                                (AliasDomain::WholeRoot(_) | AliasDomain::WholeHeap(_), AliasDomain::HeapRange(_)) => true,
++                                _ => false,
++                            };
++                            *pa &= ACCESS_WRITE;
++                            part && src_stages != 0xff && (*pa != 0 || placed)
+                         } else {
+                             *pa &= !ACCESS_WRITE;
+-                            (*pa & (ACCESS_READ | ACCESS_EXEC)) != 0
++                            let keep_owner = placed && src_stages != 0xff && match (reg.alias_domain(pt), reg.alias_domain(token)) {
++                                (_, AliasDomain::WholeHeap(_)) => true,
++                                (AliasDomain::HeapRange(p), AliasDomain::HeapRange(c)) => c.size > 0 &&
++                                    (p.offset < c.offset || p.offset + p.size > c.offset + c.size),
++                                _ => false,
++                            };
++                            keep_owner || (*pa & (ACCESS_READ | ACCESS_EXEC)) != 0
+                         }
+                     });
+                     Some(BarrierRequirement {
+@@ -4616,8 +4644,8 @@ mod tests {
+             tr.clear();
+             assert!(tr.record_access(&reg, h_a, 1, ACCESS_READ).is_none());
+             assert!(tr.record_access(&reg, h_mid_r, 2, ACCESS_WRITE).is_none());
+-            assert_eq!(tr.record_access(&reg, h_overlap, 4, ACCESS_READ).unwrap().src_stages, 2);
+-            assert_eq!(tr.record_access(&reg, h_first, 8, ACCESS_WRITE).unwrap().src_stages, 1);
++            assert_eq!(tr.record_access(&reg, h_overlap, 4, ACCESS_READ).unwrap().src_stages, 0xFF); // another buffer: every stage
++            assert_eq!(tr.record_access(&reg, h_first, 8, ACCESS_WRITE).unwrap().src_stages, 0xFF);
+ 
+             // Offset view -> nested sub-allocation normalizes to true heap offset [4096, 8192):
+             let offset_view = reg
+@@ -4648,7 +4676,7 @@ mod tests {
+                 tr.record_access(&reg, nested_from_offset_view, 2, ACCESS_READ)
+                     .unwrap()
+                     .src_stages,
+-                1
++                0xFF
+             );
+ 
+             // Zero-length child on non-empty parent boundary (offset 0 of [0, 8192)):
+@@ -5556,6 +5584,103 @@ mod tests {
+         assert!(ht.record_access(&hreg, sub_b, stage_mask::VERTEX, ACCESS_READ).is_none());
+     }
+ 
++    mod heapfix {
++        use super::*;
++        use native_metal_schema::stage_mask::{self, ALL_COMMANDS, BLIT, COLOR_OUTPUT, COMPUTE, FRAGMENT};
++
++        // A spans eight levels. B reuses the tail. Standalone textures also have ranged views.
++        fn setup(heap: bool) -> (ResourceRegistry, NmResourceToken, NmResourceToken, Vec<NmResourceToken>, NmResourceToken) {
++            let mut reg = ResourceRegistry::new(91, MemoryLimits::default());
++            let va = ADRENO740_VA_START + 0x3000_0000;
++            let desc = |id, off, size| make_buffer_desc(id, va + off, size, 91, CoherencyMode::OwnedCoherent);
++            let mut root = desc(1, 0, 32768);
++            if heap { root.token.kind = ResourceKind::Heap as u16; }
++            let root = reg.register_resource(root, None, None).unwrap();
++            let mut range = |id, parent, off, size| reg.register_resource(desc(id, off, size), Some(parent),
++                Some(HeapSubRange { heap_token: parent, offset: off, size })).unwrap();
++            let a = if heap { range(2, root, 0, 32768) } else { root };
++            let levels = (0..8).map(|l| range(10 + l, a, l * 4096, 4096)).collect();
++            let b = range(3, root, 28672, 4096);
++            (reg, root, a, levels, b)
++        }
++
++        #[test]
++        fn heap_read_preserves_owner() {
++            let (reg, heap, a, _, b) = setup(true);
++            for stage in [COMPUTE, COLOR_OUTPUT, BLIT, COMPUTE | FRAGMENT | stage_mask::VERTEX] {
++                for heap_first in [false, true] {
++                    let mut h = HazardTracker::default();
++                    if heap_first { h.record_access(&reg, heap, COMPUTE, ACCESS_READ); }
++                    h.record_access(&reg, a, stage, ACCESS_WRITE);
++                    assert!(h.record_access(&reg, heap, COMPUTE, ACCESS_READ).is_some());
++                    let same = h.peek_prior_access(&reg, a, stage, ACCESS_WRITE).unwrap();
++                    assert_ne!(same.src_stages, ALL_COMMANDS);
++                    let full = h.peek_prior_access(&reg, b, stage, ACCESS_WRITE).unwrap();
++                    assert_eq!(full.src_stages, ALL_COMMANDS);
++                    assert!(full.flush_gpu_writes && full.invalidate_gpu_reads);
++                    assert_eq!(h.sync_prior_access(&reg, b, stage, ACCESS_WRITE), Some(full));
++                }
++            }
++        }
++
++        #[test]
++        fn one_handoff() {
++            let (reg, _, a, _, b) = setup(true);
++            let mut h = HazardTracker::default();
++            h.record_access(&reg, a, COMPUTE, ACCESS_WRITE);
++            let full = (0..8).filter(|_| h.record_access(&reg, b, COLOR_OUTPUT, ACCESS_WRITE)
++                .is_some_and(|x| x.src_stages == ALL_COMMANDS)).count();
++            assert_eq!(full, 1);
++        }
++
++        #[test]
++        fn partial_read_then_load() {
++            for heap in [false, true] {
++                let (reg, _, a, levels, _) = setup(heap);
++                let mut h = HazardTracker::default();
++                h.record_access(&reg, a, COMPUTE, ACCESS_WRITE);
++                assert!(h.record_access(&reg, levels[0], COMPUTE, ACCESS_READ).is_some());
++                assert!(h.record_access(&reg, levels[1], FRAGMENT, ACCESS_READ).is_none());
++                let load = h.record_access(&reg, levels[2], COLOR_OUTPUT, ACCESS_READ | ACCESS_WRITE).unwrap();
++                assert!(load.flush_gpu_writes && load.invalidate_gpu_reads);
++                // The first load wrote back the entire shader cache.
++                assert!(h.record_access(&reg, levels[3], COLOR_OUTPUT, ACCESS_READ | ACCESS_WRITE).is_none());
++            }
++        }
++
++        #[test]
++        fn partial_update_then_tail_reuse() {
++            let (reg, _, a, levels, b) = setup(true);
++            for stage in [COMPUTE, COLOR_OUTPUT, BLIT] {
++                let mut h = HazardTracker::default();
++                h.record_access(&reg, a, stage, ACCESS_WRITE);
++                h.record_access(&reg, levels[0], COMPUTE, ACCESS_WRITE);
++                h.record_access(&reg, levels[0], COMPUTE, ACCESS_READ);
++                assert_eq!(h.record_access(&reg, b, stage, ACCESS_WRITE).unwrap().src_stages, ALL_COMMANDS);
++            }
++        }
++
++        #[test]
++        fn common_barrier_counts() {
++            for heap in [false, true] {
++                let (reg, _, a, l, _) = setup(heap);
++                let count = |ops: Vec<_>| {
++                    let mut h = HazardTracker::default();
++                    ops.into_iter().filter(|&(t, s, m)| h.record_access(&reg, t, s, m).is_some()).count()
++                };
++                let draw = count(vec![(a, COLOR_OUTPUT, ACCESS_WRITE); 16]);
++                let mip = count((1..8).flat_map(|i| [(l[i-1], FRAGMENT, ACCESS_READ), (l[i], COLOR_OUTPUT, ACCESS_WRITE)]).collect());
++                let sample = count(std::iter::once((a, COMPUTE, ACCESS_WRITE))
++                    .chain(l.iter().map(|&t| (t, FRAGMENT, ACCESS_READ))).collect());
++                let blur = count((0..4).chain((1..=4).rev()).enumerate().flat_map(|(i, j)| [
++                    (l[j], FRAGMENT, ACCESS_READ), (l[if i < 4 { j+1 } else { j-1 }], COLOR_OUTPUT, ACCESS_WRITE)
++                ]).collect());
++                eprintln!("heap={heap} draw={draw} mip={mip} sample={sample} blur={blur}");
++                assert_eq!([draw, mip, sample, blur], [15, 6, 1, 11]);
++            }
++        }
++    }
++
+     #[test]
+     fn r3_written_ranges_and_ro_cache_preserve_raw_war_waw() {
+         let mut reg = ResourceRegistry::new(91, MemoryLimits::default());
+@@ -5684,9 +5809,9 @@ mod tests {
+ 
+         // Wide write overlaps slices[10..14] (WAW), clears them, then reading slice 13 MUST hit RAW from wide!
+         let wide_waw = ht.record_access(&reg, wide, 0x10, ACCESS_WRITE).expect("wide WAW expected");
+-        assert_eq!(wide_waw.src_stages, 0x4);
++        assert_eq!(wide_waw.src_stages, 0xFF); // another resource: every stage
+         let wide_raw = ht.record_access(&reg, slices[13], 0x2, ACCESS_READ).expect("slice 13 RAW from wide expected");
+-        assert_eq!(wide_raw.src_stages, 0x10);
++        assert_eq!(wide_raw.src_stages, 0xFF);
+ 
+         // ResourceLeaseSet::add single-lookup idempotent fast-path preserves exact rollback semantics.
+         let mut ls = ResourceLeaseSet::default();
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -186,6 +186,8 @@ pub struct ManagedResource {
+     pub effective_heap_range: Option<HeapSubRange>,
+     /// Precomputed alias domain for O(1) hazard and aliasing queries.
+     pub alias_domain: AliasDomain,
++    /// The id of the resource placed in the heap that this is, or is a view of. 0 outside of heaps.
++    pub heap_owner: u64,
+     pub aliasable: bool,
+ }
+ 
+@@ -441,6 +443,8 @@ pub struct ResourceRegistry {
+     address_space_generation: u64,
+     limits: MemoryLimits,
+     resources: FxHashMap<u64, ManagedResource>,
++    /// Where the compression flags of a view into a heap are. Its own range only has the pixels.
++    flag_ranges: FxHashMap<u64, HeapSubRange>,
+     pending_retire_records: VecDeque<NmRetireRecord>,
+     descriptors: BindlessDescriptorPool,
+     retired_total: u64,
+@@ -457,6 +461,7 @@ impl ResourceRegistry {
+             address_space_generation,
+             limits,
+             resources: FxHashMap::default(),
++            flag_ranges: FxHashMap::default(),
+             pending_retire_records: VecDeque::new(),
+             descriptors: BindlessDescriptorPool::new(desc_cap),
+             retired_total: 0,
+@@ -630,6 +635,11 @@ impl ResourceRegistry {
+         }
+ 
+         let token = descriptor.token;
++        let heap_owner = match parent_token.and_then(|p| self.resources.get(&p.id)) {
++            Some(p) if p.heap_owner != 0 => p.heap_owner,
++            Some(p) if p.root_is_heap => token.id,
++            _ => 0,
++        };
+         self.domain_epoch = self.domain_epoch.wrapping_add(1);
+         self.resources.insert(
+             token.id,
+@@ -644,6 +654,7 @@ impl ResourceRegistry {
+                 root_is_heap,
+                 effective_heap_range,
+                 alias_domain,
++                heap_owner,
+                 aliasable: false,
+             },
+         );
+@@ -748,6 +759,27 @@ impl ResourceRegistry {
+         Ok(())
+     }
+ 
++    /// Views of different levels count as apart by their pixels. In a heap another resource may take the place of the
++    /// flags, so they are tracked too. A view starts with its flags.
++    pub fn set_flag_bytes(&mut self, token: NmResourceToken, bytes: u64) {
++        let Some(entry) = self.resources.get(&token.id).filter(|r| r.root_is_heap) else { return };
++        let Some(root) = self.resources.get(&entry.root_token.id) else { return };
++        let Some(offset) = entry.descriptor.gpu_addr.va.checked_sub(root.descriptor.gpu_addr.va) else { return };
++        let range = HeapSubRange { heap_token: entry.root_token, offset, size: bytes };
++        self.flag_ranges.insert(token.id, range);
++        self.domain_epoch = self.domain_epoch.wrapping_add(1);
++    }
++
++    #[inline]
++    pub fn heap_owner(&self, token: NmResourceToken) -> u64 {
++        self.resources.get(&token.id).map_or(0, |r| r.heap_owner)
++    }
++
++    #[inline]
++    pub fn flag_range(&self, token: NmResourceToken) -> Option<HeapSubRange> {
++        if self.flag_ranges.is_empty() { None } else { self.flag_ranges.get(&token.id).copied() }
++    }
++
+     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
+         let res = self
+             .resources
+@@ -980,6 +1012,7 @@ impl ResourceRegistry {
+ 
+         if entry.active_leases == 0 {
+             entry.state = ResourceLifecycleState::Destroyed;
++            self.flag_ranges.remove(&token.id);
+             if let Some(removed) = self.resources.remove(&token.id) {
+                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
+                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
+@@ -1027,7 +1060,8 @@ impl ResourceRegistry {
+                 }
+             }
+             if should_remove {
+-                if let Some(removed) = self.resources.remove(&token.id) {
++                self.flag_ranges.remove(&token.id);
++            if let Some(removed) = self.resources.remove(&token.id) {
+                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
+                     if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
+                         self.owned_resident_bytes = self
+@@ -1075,6 +1109,7 @@ impl ResourceRegistry {
+             }
+         }
+         for id in to_remove {
++            self.flag_ranges.remove(&id);
+             if let Some(removed) = self.resources.remove(&id) {
+                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
+                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
+diff --git a/rust/metal-plan/src/sync.rs b/rust/metal-plan/src/sync.rs
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -4,7 +4,7 @@
+ use crate::FxHashMap;
+ 
+ use native_metal_schema::{
+-    visibility_flags, CoherencyMode, FenceOpKind, NmFenceDependency, NmResourceDescriptor,
++    stage_mask, visibility_flags, CoherencyMode, FenceOpKind, NmFenceDependency, NmResourceDescriptor,
+     NmResourceToken,
+ };
+ 
+@@ -132,18 +132,26 @@ pub struct BarrierRequirement {
+     pub invalidate_gpu_reads: bool,
+ }
+ 
++// Matches the SP-to-SP path in IbWriter::emit_a740_barrier_ex.
++const UCHE_CLIENTS: u32 = stage_mask::TOP_OF_PIPE | stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT;
++
+ #[derive(Debug, Clone, Copy, Default)]
+ struct AccessSummary {
++    /// For ranges of a heap: the resource placed there that did this, u64::MAX if there were several.
++    owner: u64,
+     read_stages: u32,
+     write_stages: u32,
+     has_read: bool,
+     has_write: bool,
++    // Already ordered for shader reads, but not written back for other clients.
++    uche_only: bool,
+ }
+ 
+ impl AccessSummary {
+     #[inline]
+     fn check_hazard(
+         &self,
++        stage: u32,
+         cur_reads: bool,
+         cur_writes: bool,
+         src_stages: &mut u32,
+@@ -151,7 +159,7 @@ impl AccessSummary {
+         invalidate_gpu_reads: &mut bool,
+     ) {
+         // RAW (prev write -> cur read), WAW (prev write -> cur write)
+-        if self.has_write && (cur_reads || cur_writes) {
++        if self.has_write && (cur_reads || cur_writes) && (!self.uche_only || stage & !UCHE_CLIENTS != 0) {
+             *src_stages |= self.write_stages;
+             *flush_gpu_writes = true;
+             *invalidate_gpu_reads = true;
+@@ -165,6 +173,26 @@ impl AccessSummary {
+         }
+     }
+ 
++    #[inline]
++    fn share(&mut self, owner: u64) {
++        if self.owner != owner {
++            self.owner = u64::MAX;
++        }
++    }
++
++    /// A conflict with another resource in the same memory. The caches hold data as the resource sees it, so nothing may
++    /// stay there. Every stage as the source asks for that.
++    #[inline]
++    fn check_aliased(&self, owner: u64, cur_reads: bool, cur_writes: bool, src_stages: &mut u32, flush: &mut bool, invalidate: &mut bool) {
++        // Even an otherwise empty range can retain the owner after a whole-heap read.
++        let conflict = (self.has_write && cur_reads) || cur_writes;
++        if conflict && self.owner != owner {
++            *src_stages = native_metal_schema::stage_mask::ALL_COMMANDS;
++            *flush = true;
++            *invalidate = true;
++        }
++    }
++
+     #[inline]
+     fn clear_synced(&mut self, cur_writes: bool) -> bool {
+         if cur_writes {
+@@ -173,6 +201,7 @@ impl AccessSummary {
+         } else {
+             self.write_stages = 0;
+             self.has_write = false;
++            self.uche_only = false;
+             self.has_read
+         }
+     }
+@@ -180,10 +209,16 @@ impl AccessSummary {
+     /// The same after an access to one level or slice. A write there says nothing about the rest: a barrier between two
+     /// compute writes leaves the first one in a cache that render targets do not see, so it is still to be synced.
+     #[inline]
+-    fn clear_synced_by_part(&mut self, cur_writes: bool) {
++    fn clear_synced_by_part(&mut self, cur_writes: bool, stage: u32) {
+         if cur_writes {
++            // Leaving UCHE writes back the entire pending shader write, even on a partial load.
++            if self.uche_only && stage & !UCHE_CLIENTS != 0 {
++                self.clear_synced(false);
++            }
+             self.read_stages = 0;
+             self.has_read = false;
++        } else if self.has_write && (self.write_stages | stage) & !UCHE_CLIENTS == 0 {
++            self.uche_only = true;
+         } else {
+             self.clear_synced(false);
+         }
+@@ -198,6 +233,7 @@ impl AccessSummary {
+         if cur_writes {
+             self.write_stages |= stage_mask;
+             self.has_write = true;
++            self.uche_only = false;
+         }
+     }
+ }
+@@ -298,28 +334,30 @@ impl SortedRangeVec {
+     }
+ 
+     #[inline]
+-    fn record(&mut self, off: u64, sz: u64, stage_mask: u32, cur_reads: bool, cur_writes: bool) {
++    fn record(&mut self, off: u64, sz: u64, owner: u64, stage_mask: u32, cur_reads: bool, cur_writes: bool) {
+         if let Some(last) = self.entries.last_mut() {
+             if (off, sz) > (last.0, last.1) {
+-                let mut s = AccessSummary::default();
++                let mut s = AccessSummary { owner, ..Default::default() };
+                 s.record(stage_mask, cur_reads, cur_writes);
+                 self.entries.push((off, sz, s));
+             } else if (off, sz) == (last.0, last.1) {
++                last.2.share(owner);
+                 last.2.record(stage_mask, cur_reads, cur_writes);
+             } else {
+                 match self.entries.binary_search_by_key(&(off, sz), |&(o, s, _)| (o, s)) {
+                     Ok(idx) => {
++                        self.entries[idx].2.share(owner);
+                         self.entries[idx].2.record(stage_mask, cur_reads, cur_writes);
+                     }
+                     Err(idx) => {
+-                        let mut s = AccessSummary::default();
++                        let mut s = AccessSummary { owner, ..Default::default() };
+                         s.record(stage_mask, cur_reads, cur_writes);
+                         self.entries.insert(idx, (off, sz, s));
+                     }
+                 }
+             }
+         } else {
+-            let mut s = AccessSummary::default();
++            let mut s = AccessSummary { owner, ..Default::default() };
+             s.record(stage_mask, cur_reads, cur_writes);
+             self.entries.push((off, sz, s));
+         }
+@@ -329,6 +367,7 @@ impl SortedRangeVec {
+     #[inline]
+     fn check_all(
+         &self,
++        stage: u32,
+         cur_reads: bool,
+         cur_writes: bool,
+         src_stages: &mut u32,
+@@ -337,6 +376,7 @@ impl SortedRangeVec {
+     ) {
+         for &(_, _, ref summary) in &self.entries {
+             summary.check_hazard(
++                stage,
+                 cur_reads,
+                 cur_writes,
+                 src_stages,
+@@ -351,7 +391,9 @@ impl SortedRangeVec {
+         if cur_writes {
+             self.clear();
+         } else {
+-            self.entries.retain_mut(|(_, _, s)| s.clear_synced(false));
++            // useHeap reads through the resources already placed here. Preserve their
++            // identities independently of the synchronized write stages.
++            self.entries.retain_mut(|(_, _, s)| s.clear_synced(false) || s.owner != 0);
+             if self.entries.is_empty() {
+                 self.reset_bounds();
+             }
+@@ -361,11 +403,13 @@ impl SortedRangeVec {
+     #[inline]
+     fn check_overlapping(
+         &self,
++        stage: u32,
+         registry: &ResourceRegistry,
+         token: NmResourceToken,
+         heap_token: NmResourceToken,
+         hr_offset: u64,
+         hr_size: u64,
++        owner: u64,
+         cur_reads: bool,
+         cur_writes: bool,
+         src_stages: &mut u32,
+@@ -379,12 +423,14 @@ impl SortedRangeVec {
+             let (off, sz, ref summary) = self.entries[0];
+             if heap_ranges_overlap(off, sz, hr_offset, hr_size) {
+                 summary.check_hazard(
++                    stage,
+                     cur_reads,
+                     cur_writes,
+                     src_stages,
+                     flush_gpu_writes,
+                     invalidate_gpu_reads,
+                 );
++                summary.check_aliased(owner, cur_reads, cur_writes, src_stages, flush_gpu_writes, invalidate_gpu_reads);
+             }
+             return;
+         }
+@@ -398,12 +444,14 @@ impl SortedRangeVec {
+                     }
+                     if heap_ranges_overlap(off, sz, hr_offset, hr_size) {
+                         summary.check_hazard(
++                            stage,
+                             cur_reads,
+                             cur_writes,
+                             src_stages,
+                             flush_gpu_writes,
+                             invalidate_gpu_reads,
+                         );
++                        summary.check_aliased(owner, cur_reads, cur_writes, src_stages, flush_gpu_writes, invalidate_gpu_reads);
+                     }
+                 }
+                 return;
+@@ -418,12 +466,16 @@ impl SortedRangeVec {
+             };
+             if overlaps {
+                 summary.check_hazard(
++                    stage,
+                     cur_reads,
+                     cur_writes,
+                     src_stages,
+                     flush_gpu_writes,
+                     invalidate_gpu_reads,
+                 );
++                if hr_size > 0 {
++                    summary.check_aliased(owner, cur_reads, cur_writes, src_stages, flush_gpu_writes, invalidate_gpu_reads);
++                }
+             }
+         }
+     }
+@@ -437,7 +489,9 @@ impl SortedRangeVec {
+         hr_offset: u64,
+         hr_size: u64,
+         cur_writes: bool,
+-        drop_overlapping: bool,
++        writes_only: bool,
++        stage: u32,
++        full: bool,
+     ) {
+         if range_disjoint_from_bounds(self.min_off, self.max_end, hr_offset, hr_size) {
+             return;
+@@ -455,10 +509,17 @@ impl SortedRangeVec {
+                         break;
+                     }
+                     let keep = if heap_ranges_overlap(off, sz, hr_offset, hr_size) {
+-                        if drop_overlapping {
++                        let s = &mut self.entries[i].2;
++                        if full {
++                            // A handoff retires even a wider write. Keep independent reads on RAW.
++                            !writes_only && !cur_writes && s.clear_synced(false)
++                        } else if off < hr_offset || off.saturating_add(sz) > hr_end {
++                            s.clear_synced_by_part(cur_writes, stage);
++                            s.has_write || (!writes_only && (s.has_read || s.owner != 0))
++                        } else if writes_only {
+                             false
+                         } else {
+-                            self.entries[i].2.clear_synced(cur_writes)
++                            s.clear_synced(cur_writes)
+                         }
+                     } else {
+                         true
+@@ -490,7 +551,7 @@ impl SortedRangeVec {
+                     || registry.has_ancestor_with_heap_range(token, heap_token, off, sz)
+             };
+             if overlaps {
+-                if drop_overlapping {
++                if full || writes_only {
+                     false
+                 } else {
+                     s.clear_synced(cur_writes)
+@@ -529,11 +590,13 @@ impl HeapHazardState {
+     #[inline]
+     fn check_subrange_hazards(
+         &self,
++        stage: u32,
+         registry: &ResourceRegistry,
+         token: NmResourceToken,
+         heap_token: NmResourceToken,
+         hr_offset: u64,
+         hr_size: u64,
++        owner: u64,
+         cur_reads: bool,
+         cur_writes: bool,
+         src_stages: &mut u32,
+@@ -549,11 +612,13 @@ impl HeapHazardState {
+             &self.written_ranges
+         };
+         target.check_overlapping(
++            stage,
+             registry,
+             token,
+             heap_token,
+             hr_offset,
+             hr_size,
++            owner,
+             cur_reads,
+             cur_writes,
+             src_stages,
+@@ -782,6 +847,31 @@ impl HazardTracker {
+         access_mask: u32,
+         clear_history: bool,
+         push_access: bool,
++    ) -> Option<BarrierRequirement> {
++        let pixels = self.record_range(registry, token, stage_mask, access_mask, clear_history, push_access, None);
++        let Some(range) = registry.flag_range(token) else { return pixels };
++        let flags = self.record_range(registry, token, stage_mask, access_mask, clear_history, push_access, Some(range));
++        match (pixels, flags) {
++            (Some(a), Some(b)) => Some(BarrierRequirement {
++                src_stages: a.src_stages | b.src_stages,
++                dst_stages: stage_mask,
++                flush_gpu_writes: a.flush_gpu_writes | b.flush_gpu_writes,
++                invalidate_gpu_reads: a.invalidate_gpu_reads | b.invalidate_gpu_reads,
++            }),
++            (a, b) => a.or(b),
++        }
++    }
++
++    /// `flags`: that range instead of the one of the token.
++    fn record_range(
++        &mut self,
++        registry: &ResourceRegistry,
++        token: NmResourceToken,
++        stage_mask: u32,
++        access_mask: u32,
++        clear_history: bool,
++        push_access: bool,
++        flags: Option<crate::resource::HeapSubRange>,
+     ) -> Option<BarrierRequirement> {
+         let mut src_stages = 0u32;
+         let mut flush_gpu_writes = false;
+@@ -813,7 +903,7 @@ impl HazardTracker {
+ 
+         // R5 direct-mapped 32-slot RO dedup fast-path (split whole_gen vs heap_gen): O(1) single-slot
+         // check instead of linear scan.
+-        if !cur_writes && (push_access || !clear_history) {
++        if !cur_writes && flags.is_none() && (push_access || !clear_history) {
+             let (id, g, k, fl, sm, am, cg, dom) = self.ro_cache[Self::ro_slot(token.id, stage_mask)];
+             let expected_gen = if dom == 0 { self.whole_gen } else { self.heap_gen };
+             if id == token.id
+@@ -831,12 +921,14 @@ impl HazardTracker {
+         let mut domain_is_heap = false;
+         let mut touches_cross_domain = false;
+ 
+-        match self.lookup_alias_domain(registry, token) {
++        let domain = flags.map_or_else(|| self.lookup_alias_domain(registry, token), AliasDomain::HeapRange);
++        match domain {
+             AliasDomain::WholeRoot(root) => {
+                 let rkey = Self::root_key(root);
+                 if !push_access && !clear_history {
+                     if let Some(entry) = self.root_states.get(&rkey) {
+                         entry.check_hazard(
++                            stage_mask,
+                             cur_reads,
+                             cur_writes,
+                             &mut src_stages,
+@@ -847,6 +939,7 @@ impl HazardTracker {
+                     if !self.heap_states.is_empty() {
+                         if let Some(state) = self.heap_states.get(&Self::heap_key(root)) {
+                             state.whole.check_hazard(
++                                stage_mask,
+                                 cur_reads,
+                                 cur_writes,
+                                 &mut src_stages,
+@@ -855,6 +948,7 @@ impl HazardTracker {
+                             );
+                             if cur_writes {
+                                 state.ranges.check_all(
++                                    stage_mask,
+                                     cur_reads,
+                                     cur_writes,
+                                     &mut src_stages,
+@@ -863,6 +957,7 @@ impl HazardTracker {
+                                 );
+                             } else if state.any_range_write {
+                                 state.written_ranges.check_all(
++                                    stage_mask,
+                                     cur_reads,
+                                     cur_writes,
+                                     &mut src_stages,
+@@ -873,6 +968,7 @@ impl HazardTracker {
+                             if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
+                                 for (_, summary) in state.zero_ranges.values() {
+                                     summary.check_hazard(
++                                        stage_mask,
+                                         cur_reads,
+                                         cur_writes,
+                                         &mut src_stages,
+@@ -896,6 +992,7 @@ impl HazardTracker {
+                 }
+                 let entry = self.root_states.entry(rkey).or_default();
+                 entry.check_hazard(
++                    stage_mask,
+                     cur_reads,
+                     cur_writes,
+                     &mut src_stages,
+@@ -905,6 +1002,7 @@ impl HazardTracker {
+                 let has_subranges = if !self.heap_states.is_empty() {
+                     if let Some(state) = self.heap_states.get(&Self::heap_key(root)) {
+                     state.whole.check_hazard(
++                        stage_mask,
+                         cur_reads,
+                         cur_writes,
+                         &mut src_stages,
+@@ -913,6 +1011,7 @@ impl HazardTracker {
+                     );
+                     if cur_writes {
+                         state.ranges.check_all(
++                            stage_mask,
+                             cur_reads,
+                             cur_writes,
+                             &mut src_stages,
+@@ -921,6 +1020,7 @@ impl HazardTracker {
+                         );
+                     } else if state.any_range_write {
+                         state.written_ranges.check_all(
++                            stage_mask,
+                             cur_reads,
+                             cur_writes,
+                             &mut src_stages,
+@@ -931,6 +1031,7 @@ impl HazardTracker {
+                     if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
+                         for (_, summary) in state.zero_ranges.values() {
+                             summary.check_hazard(
++                                stage_mask,
+                                 cur_reads,
+                                 cur_writes,
+                                 &mut src_stages,
+@@ -974,6 +1075,7 @@ impl HazardTracker {
+                     .entry(hkey)
+                     .or_insert_with(|| pool.pop().unwrap_or_default());
+                 state.whole.check_hazard(
++                    stage_mask,
+                     cur_reads,
+                     cur_writes,
+                     &mut src_stages,
+@@ -982,6 +1084,7 @@ impl HazardTracker {
+                 );
+                 if cur_writes {
+                     state.ranges.check_all(
++                        stage_mask,
+                         cur_reads,
+                         cur_writes,
+                         &mut src_stages,
+@@ -990,6 +1093,7 @@ impl HazardTracker {
+                     );
+                 } else if state.any_range_write {
+                     state.written_ranges.check_all(
++                        stage_mask,
+                         cur_reads,
+                         cur_writes,
+                         &mut src_stages,
+@@ -1000,6 +1104,7 @@ impl HazardTracker {
+                 if !state.zero_ranges.is_empty() && (cur_writes || state.any_zero_write) {
+                     for (_, summary) in state.zero_ranges.values() {
+                         summary.check_hazard(
++                            stage_mask,
+                             cur_reads,
+                             cur_writes,
+                             &mut src_stages,
+@@ -1011,6 +1116,7 @@ impl HazardTracker {
+                 if !state.unranged_children.is_empty() && (cur_writes || state.any_unranged_write) {
+                     for (_, summary) in state.unranged_children.values() {
+                         summary.check_hazard(
++                            stage_mask,
+                             cur_reads,
+                             cur_writes,
+                             &mut src_stages,
+@@ -1045,6 +1151,7 @@ impl HazardTracker {
+                     .entry(hkey)
+                     .or_insert_with(|| pool.pop().unwrap_or_default());
+                 state.whole.check_hazard(
++                    stage_mask,
+                     cur_reads,
+                     cur_writes,
+                     &mut src_stages,
+@@ -1054,6 +1161,7 @@ impl HazardTracker {
+                 for &(prev_tok, summary) in state.unranged_children.values() {
+                     if prev_tok == token || registry.resources_alias(prev_tok, token) {
+                         summary.check_hazard(
++                            stage_mask,
+                             cur_reads,
+                             cur_writes,
+                             &mut src_stages,
+@@ -1086,9 +1194,11 @@ impl HazardTracker {
+             }
+             AliasDomain::HeapRange(hr) => {
+                 domain_is_heap = true;
++                let owner = registry.heap_owner(token);
+                 if let Some(whole_root_entry) = self.root_states.get(&Self::root_key(hr.heap_token)) {
+                     touches_cross_domain = true;
+                     whole_root_entry.check_hazard(
++                        stage_mask,
+                         cur_reads,
+                         cur_writes,
+                         &mut src_stages,
+@@ -1100,6 +1210,7 @@ impl HazardTracker {
+                 if !push_access && !clear_history {
+                     if let Some(state) = self.heap_states.get(&hkey) {
+                         state.whole.check_hazard(
++                            stage_mask,
+                             cur_reads,
+                             cur_writes,
+                             &mut src_stages,
+@@ -1107,11 +1218,13 @@ impl HazardTracker {
+                             &mut invalidate_gpu_reads,
+                         );
+                         state.check_subrange_hazards(
++                            stage_mask,
+                             registry,
+                             token,
+                             hr.heap_token,
+                             hr.offset,
+                             hr.size,
++                            owner,
+                             cur_reads,
+                             cur_writes,
+                             &mut src_stages,
+@@ -1128,6 +1241,7 @@ impl HazardTracker {
+                                 };
+                                 if aliases {
+                                     summary.check_hazard(
++                                        stage_mask,
+                                         cur_reads,
+                                         cur_writes,
+                                         &mut src_stages,
+@@ -1141,6 +1255,7 @@ impl HazardTracker {
+                             for &(prev_tok, summary) in state.unranged_children.values() {
+                                 if registry.resources_alias(prev_tok, token) {
+                                     summary.check_hazard(
++                                        stage_mask,
+                                         cur_reads,
+                                         cur_writes,
+                                         &mut src_stages,
+@@ -1174,6 +1289,7 @@ impl HazardTracker {
+                 };
+                 if let Some(state) = state_opt {
+                 state.whole.check_hazard(
++                    stage_mask,
+                     cur_reads,
+                     cur_writes,
+                     &mut src_stages,
+@@ -1181,11 +1297,13 @@ impl HazardTracker {
+                     &mut invalidate_gpu_reads,
+                 );
+                 state.check_subrange_hazards(
++                    stage_mask,
+                     registry,
+                     token,
+                     hr.heap_token,
+                     hr.offset,
+                     hr.size,
++                    owner,
+                     cur_reads,
+                     cur_writes,
+                     &mut src_stages,
+@@ -1202,6 +1320,7 @@ impl HazardTracker {
+                         };
+                         if aliases {
+                             summary.check_hazard(
++                                stage_mask,
+                                 cur_reads,
+                                 cur_writes,
+                                 &mut src_stages,
+@@ -1215,6 +1334,7 @@ impl HazardTracker {
+                     for &(prev_tok, summary) in state.unranged_children.values() {
+                         if registry.resources_alias(prev_tok, token) {
+                             summary.check_hazard(
++                                stage_mask,
+                                 cur_reads,
+                                 cur_writes,
+                                 &mut src_stages,
+@@ -1228,9 +1348,14 @@ impl HazardTracker {
+                     if let Some(whole_root_entry) =
+                         self.root_states.get_mut(&Self::root_key(hr.heap_token))
+                     {
+-                        whole_root_entry.clear_synced_by_part(cur_writes);
++                        whole_root_entry.clear_synced_by_part(cur_writes, stage_mask);
++                    }
++                    let full = src_stages == stage_mask::ALL_COMMANDS && flush_gpu_writes && invalidate_gpu_reads;
++                    if full {
++                        state.whole.clear_synced(cur_writes);
++                    } else {
++                        state.whole.clear_synced_by_part(cur_writes, stage_mask);
+                     }
+-                    state.whole.clear_synced(cur_writes);
+                     if !state.unranged_children.is_empty() {
+                         state.unranged_children.retain(|_, &mut (prev_tok, ref mut s)| {
+                             if registry.resources_alias(prev_tok, token) {
+@@ -1248,6 +1373,8 @@ impl HazardTracker {
+                         hr.size,
+                         cur_writes,
+                         false,
++                        stage_mask,
++                        full,
+                     );
+                     if !state.written_ranges.is_empty() {
+                         state.written_ranges.clear_overlapping(
+@@ -1258,6 +1385,8 @@ impl HazardTracker {
+                             hr.size,
+                             cur_writes,
+                             true,
++                            stage_mask,
++                            full,
+                         );
+                         state.any_range_write = !state.written_ranges.is_empty();
+                     }
+@@ -1281,11 +1410,11 @@ impl HazardTracker {
+                     if hr.size > 0 {
+                         state
+                             .ranges
+-                            .record(hr.offset, hr.size, stage_mask, cur_reads, cur_writes);
++                            .record(hr.offset, hr.size, owner, stage_mask, cur_reads, cur_writes);
+                         if cur_writes {
+                             state
+                                 .written_ranges
+-                                .record(hr.offset, hr.size, stage_mask, cur_reads, cur_writes);
++                                .record(hr.offset, hr.size, owner, stage_mask, cur_reads, cur_writes);
+                             state.any_range_write = true;
+                         }
+                     } else {
+@@ -1305,7 +1434,7 @@ impl HazardTracker {
+                     if let Some(whole_root_entry) =
+                         self.root_states.get_mut(&Self::root_key(hr.heap_token))
+                     {
+-                        whole_root_entry.clear_synced_by_part(cur_writes);
++                        whole_root_entry.clear_synced_by_part(cur_writes, stage_mask);
+                     }
+                 }
+             }
+@@ -1336,7 +1465,7 @@ impl HazardTracker {
+                     }
+                 }
+             }
+-        } else if push_access && src_stages == 0 {
++        } else if push_access && src_stages == 0 && flags.is_none() {
+             let dom: u8 = if domain_is_heap || touches_cross_domain { 1 } else { 0 };
+             let mgen = if dom == 0 { self.whole_gen } else { self.heap_gen };
+             let idx = Self::ro_slot(token.id, stage_mask);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -302,22 +302,27 @@ impl UbwcMips {
+             | (self.layout.flag_pitch[level] / 64).trailing_zeros()
+     }
+ 
+-    /// The layer and level a view of `bytes` at `offset` of the texture starts with. Such a view reaches from the flags
+-    /// there to the end of the pixels of its last level in its last layer.
+-    fn view_start(&self, offset: u64, bytes: u64, width: u32, height: u32, stride: u32) -> Option<(u32, usize)> {
++    /// First layer, first level and extent of the flags. The view ends at the last pixel
++    /// of its last level in its last layer, which also determines its last flag.
++    fn view_span(&self, offset: u64, bytes: u64, width: u32, height: u32, stride: u32) -> Option<(u32, usize, u64)> {
+         let l = &self.layout;
+         let count = l.mip_levels as usize;
+         let layer = u32::try_from(offset / u64::from(l.flag_layer_size)).ok().filter(|&n| n < self.layers)?;
+         let first = (0..count).find(|&i| self.flag_offset(layer, i) == offset)?;
+         let end = offset.checked_add(bytes)?;
+         let last = end.checked_sub(l.flag_total_bytes + 1)? / u64::from(l.pixel_layer_size);
+-        let fits = last >= u64::from(layer) && last < u64::from(self.layers)
+-            && (first..count).any(|i| self.pixel_offset(last as u32, i) + u64::from(l.pixel_size[i]) == end);
+-        (fits
+-            && (self.width >> first).max(1) == width
++        if last < u64::from(layer) || last >= u64::from(self.layers) { return None; }
++        let last = last as u32;
++        let level = (first..count).find(|&i| self.pixel_offset(last, i) + u64::from(l.pixel_size[i]) == end)?;
++        let flag_end = if level + 1 < count {
++            self.flag_offset(last, level + 1)
++        } else {
++            u64::from(last + 1) * u64::from(l.flag_layer_size)
++        };
++        ((self.width >> first).max(1) == width
+             && (self.height >> first).max(1) == height
+             && l.pixel_pitch[first] == stride)
+-            .then_some((layer, first))
++            .then_some((layer, first, flag_end - offset))
+     }
+ }
+ 
+@@ -2234,6 +2239,76 @@ pub extern "C" fn nm_v2_resource_alloc_ex(
+     })
+ }
+ 
++/// Gives a UBWC texture the layout of several levels or layers. Its flags stay as they are.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_resource_set_ubwc_mips(
++    dev: *mut NmV2Device,
++    token_id: u64,
++    token_generation: u32,
++    token_kind: u16,
++    token_flags: u16,
++    pixel_format: u16,
++    width: u32,
++    height: u32,
++    mip_levels: u32,
++    layers: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || token_id == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let mut mips = UbwcMips { width, height, layers, layout: UbwcMipLayout::default() };
++        let st = unsafe { nm_a740_compute_ubwc4_mip_layout(width, height, pixel_format, mip_levels, layers, &mut mips.layout) };
++        if st != 0 {
++            return NM_V2_ERR_UNSUPPORTED;
++        }
++        let Ok(mut g) = unsafe { &*dev }.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
++        let fits = g.registry.get_live(tok).is_ok_and(|r| {
++            r.descriptor.layout == ImageLayout::Ubwc4 as u16 && r.descriptor.gpu_addr.size_bytes >= mips.layout.total_bo_bytes
++        });
++        if !fits || g.registry.set_ubwc_level(tok, mips.level_word(0, 0)).is_err() {
++            return NM_V2_ERR_PLAN;
++        }
++        g.ubwc_mips.insert(tok.id, Box::new(mips));
++        NM_V2_OK
++    })
++}
++
++/// Sets the first `flag_bytes` at `cpu_ptr`, the start of a UBWC texture, to "not compressed". The GPU must not use them.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_resource_clean_ubwc_flags(
++    dev: *mut NmV2Device,
++    token_id: u64,
++    token_generation: u32,
++    token_kind: u16,
++    token_flags: u16,
++    cpu_ptr: *mut c_void,
++    size_bytes: u64,
++    flag_bytes: u64,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || token_id == 0 || cpu_ptr.is_null() || flag_bytes > size_bytes {
++            return NM_V2_ERR_BACKEND;
++        }
++        unsafe {
++            core::ptr::write_bytes(cpu_ptr.cast::<u8>(), metal_plan::ubwc_uncompressed_byte(), flag_bytes as usize);
++        }
++        let Ok(mut g) = unsafe { &*dev }.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
++        g.cache.mark_cpu_written(tok);
++        let root = g.root_bo_token(tok);
++        if root != tok {
++            g.cache.mark_cpu_written(root);
++        }
++        NM_V2_OK
++    })
++}
++
+ /// Allocates a private UBWC texture with several levels or layers. All flags say that nothing is compressed.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_resource_alloc_ubwc_mips(
+@@ -2245,12 +2320,11 @@ pub extern "C" fn nm_v2_resource_alloc_ubwc_mips(
+     layers: u32,
+     out_res: *mut NmV2ResourceInfo,
+ ) -> i32 {
+-    let mut mips = UbwcMips { width, height, layers, layout: UbwcMipLayout::default() };
+-    let st = unsafe { nm_a740_compute_ubwc4_mip_layout(width, height, pixel_format, mip_levels, layers, &mut mips.layout) };
++    let mut l = UbwcMipLayout::default();
++    let st = unsafe { nm_a740_compute_ubwc4_mip_layout(width, height, pixel_format, mip_levels, layers, &mut l) };
+     if st != 0 {
+         return NM_V2_ERR_UNSUPPORTED;
+     }
+-    let l = mips.layout;
+     let rc = nm_v2_resource_alloc_with_layout(
+         dev, ResourceKind::Texture2D as u16, l.total_bo_bytes, 4096, pixel_format, ImageLayout::Ubwc4 as u16,
+         width, height, l.pixel_pitch[0], 0, out_res,
+@@ -2259,25 +2333,12 @@ pub extern "C" fn nm_v2_resource_alloc_ubwc_mips(
+         return rc;
+     }
+     let info = unsafe { *out_res };
+-    let done = guard_ffi(|| {
+-        if info.cpu_ptr.is_null() || info.size_bytes < l.total_bo_bytes {
+-            return NM_V2_ERR_BACKEND;
+-        }
++    let (id, generation, kind, flags) = (info.token_id, info.token_generation, info.token_kind, info.token_flags);
++    let mut done = nm_v2_resource_set_ubwc_mips(dev, id, generation, kind, flags, pixel_format, width, height, mip_levels, layers);
++    if done == NM_V2_OK {
+         // The backend set the flags of a single level.
+-        unsafe {
+-            core::ptr::write_bytes(info.cpu_ptr.cast::<u8>(), metal_plan::ubwc_uncompressed_byte(), l.flag_total_bytes as usize);
+-        }
+-        let Ok(mut g) = unsafe { &*dev }.inner.lock() else {
+-            return NM_V2_ERR_FAULT;
+-        };
+-        let tok = token_from_raw(info.token_id, info.token_generation, info.token_kind, info.token_flags);
+-        if g.registry.set_ubwc_level(tok, mips.level_word(0, 0)).is_err() {
+-            return NM_V2_ERR_PLAN;
+-        }
+-        g.ubwc_mips.insert(tok.id, Box::new(mips));
+-        g.cache.mark_cpu_written(tok);
+-        NM_V2_OK
+-    });
++        done = nm_v2_resource_clean_ubwc_flags(dev, id, generation, kind, flags, info.cpu_ptr, info.size_bytes, u64::from(l.flag_total_bytes));
++    }
+     if done != NM_V2_OK {
+         nm_v2_resource_destroy(dev, info.token_id, info.token_generation, info.token_kind, info.token_flags);
+         unsafe { *out_res = NmV2ResourceInfo::default() };
+@@ -2396,14 +2457,19 @@ fn resource_create_view_impl(
+     let mut ubwc_word = 0u32;
+     let mut ubwc_pixels = None;
+     if parent_desc.gpu_addr.flags != 0 && parent_desc.layout == ImageLayout::Ubwc4 as u16 {
+-        let root_tok = g.root_bo_token(parent_tok);
+-        let found = g.backend.bo_descriptor(root_tok).and_then(|root| {
+-            let offset = parent_desc.gpu_addr.va.checked_sub(root.gpu_addr.va)?.checked_add(byte_offset)?;
+-            let mips = g.ubwc_mips.get(&root_tok.id)?;
+-            let (layer, level) = mips.view_start(offset, view_size_bytes, width, height, stride_bytes)?;
+-            Some((mips.level_word(layer, level), mips.pixel_offset(layer, level) - mips.flag_offset(layer, level)))
++        // The texture itself, which may sit anywhere in a heap, or else a view of one that has memory of its own.
++        let whole = g.ubwc_mips.get(&parent_tok.id).map(|mips| (mips, 0)).or_else(|| {
++            let root_tok = g.root_bo_token(parent_tok);
++            let root = g.backend.bo_descriptor(root_tok)?;
++            Some((g.ubwc_mips.get(&root_tok.id)?, parent_desc.gpu_addr.va.checked_sub(root.gpu_addr.va)?))
+         });
+-        let Some((word, delta)) = found.filter(|_| {
++        let found = whole.and_then(|(mips, start)| {
++            let offset = start.checked_add(byte_offset)?;
++            let (layer, level, flag_bytes) = mips.view_span(offset, view_size_bytes, width, height, stride_bytes)?;
++            let delta = mips.pixel_offset(layer, level) - mips.flag_offset(layer, level);
++            Some((mips.level_word(layer, level), delta, flag_bytes))
++        });
++        let Some((word, delta, flag_bytes)) = found.filter(|_| {
+             view_layout == parent_desc.layout
+                 && metal_plan::format_block_info(pixel_format) == metal_plan::format_block_info(parent_desc.pixel_format)
+         }) else {
+@@ -2414,7 +2480,7 @@ fn resource_create_view_impl(
+             return NM_V2_ERR_UNSUPPORTED;
+         };
+         ubwc_word = word;
+-        ubwc_pixels = Some((byte_offset + delta, view_size_bytes - delta));
++        ubwc_pixels = Some((delta, view_size_bytes - delta, flag_bytes));
+     } else
+     // Contract 7: UBWC_4 parents only allow full-surface same-layout views (format/swizzle
+     // reinterpret); TILE6_3 parents allow full-surface views OR level-0 slice views aligned to
+@@ -2583,8 +2649,9 @@ fn resource_create_view_impl(
+     // Sub-range mip/slice/buffer views on non-UBWC parents retain their exact `(offset, size)`
+     // byte range in `ResourceRegistry` / `HazardTracker` so disjoint mip-chain/slice passes
+     // (Hi-Z pyramid, Bloom, FSR2 mip downsamples) never trigger false whole-texture WFI barriers.
+-    let sub_range = if let Some((offset, size)) = ubwc_pixels {
+-        Some(metal_plan::HeapSubRange { heap_token: root_tok, offset, size })
++    // The registry adds where the parent starts.
++    let sub_range = if let Some((delta, size, _)) = ubwc_pixels {
++        Some(metal_plan::HeapSubRange { heap_token: root_tok, offset: byte_offset + delta, size })
+     } else if parent_desc.layout != ImageLayout::Ubwc4 as u16
+         && view_size_bytes > 0
+         && view_size_bytes < parent_desc.gpu_addr.size_bytes
+@@ -2603,6 +2670,9 @@ fn resource_create_view_impl(
+     {
+         return NM_V2_ERR_PLAN;
+     }
++    if let Some((_, _, flag_bytes)) = ubwc_pixels {
++        g.registry.set_flag_bytes(view_tok, flag_bytes);
++    }
+     g.view_to_root.insert(view_tok.id, root_tok);
+     if let Some(&parent_samples) = g.tiled_sample_counts.get(&parent_desc.token.id) {
+         g.tiled_sample_counts.insert(view_tok.id, parent_samples);
+@@ -2734,9 +2804,8 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+             && metal_plan::compute_ubwc4_layout(width, height, pixel_format, 1, 1, 1)
+                 .is_some_and(|u| u.pixel_pitch == stride_bytes && size_bytes >= u.total_bo_bytes)
+         {
+-            // Nothing resets the flag plane here, so aliased contents would be decoded with the flags of
+-            // another texture. Only for memory whose contents are undefined when a pass starts (the shared
+-            // block of the memoryless targets); MTLHeap textures of an app use Linear or TILE6_3.
++            // Nothing resets the flag plane here, see nm_v2_resource_clean_ubwc_flags. Whatever another texture
++            // left there only decides what texels read that nobody wrote since.
+             ImageLayout::Ubwc4
+         } else {
+             return NM_V2_ERR_UNSUPPORTED;
+@@ -10005,6 +10074,61 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn heapfix_flag_end() {
++        use native_metal_schema::stage_mask::COMPUTE;
++        let mut layout = UbwcMipLayout { mip_levels: 4, flag_layer_size: 16384, flag_total_bytes: 49152,
++            pixel_layer_size: 61440, ..Default::default() };
++        layout.pixel_offset[..4].copy_from_slice(&[0, 32768, 49152, 57344]);
++        layout.pixel_size[..4].copy_from_slice(&[32768, 16384, 8192, 4096]);
++        layout.pixel_pitch[..4].copy_from_slice(&[512, 256, 256, 256]);
++        layout.flag_offset[..4].copy_from_slice(&[0, 4096, 8192, 12288]);
++        layout.flag_pitch[..4].fill(64);
++        let m = UbwcMips { width: 128, height: 64, layers: 3, layout };
++        let mut dev = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut heap = NmV2ResourceInfo::default();
++        let mut t = NmV2ResourceInfo::default();
++        let fmt = PixelFormat::Rgba8Unorm as u16;
++        let ubwc = ImageLayout::Ubwc4 as u16;
++        let token = |r: &NmV2ResourceInfo| token_from_raw(r.token_id, r.token_generation, r.token_kind, r.token_flags);
++        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Heap as u16, 262144, 4096, 0, 262144, 1, 262144, 0, &mut heap), NM_V2_OK);
++        assert_eq!(nm_v2_resource_alloc_in_heap(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++            ResourceKind::Texture2D as u16, 4096, 233472, 4096, fmt, ubwc, 128, 64, 512, &mut t), NM_V2_OK);
++        let d = unsafe { &*dev };
++        {
++            // Supply a layout directly so host tests need no PM4 library.
++            let mut g = d.inner.lock().unwrap();
++            g.registry.set_ubwc_level(token(&t), m.level_word(0, 0)).unwrap();
++            g.ubwc_mips.insert(t.token_id, Box::new(m));
++        }
++        let view = |layer, first, last_layer, last: usize| {
++            let start = m.flag_offset(layer, first);
++            let end = m.pixel_offset(last_layer, last) + u64::from(layout.pixel_size[last]);
++            let mut v = NmV2ResourceInfo::default();
++            assert_eq!(nm_v2_resource_create_view_with_layout(dev, t.token_id, t.token_generation, t.token_kind, t.token_flags,
++                ResourceKind::TextureView as u16, ubwc, start, end - start, fmt, 128 >> first, 64 >> first,
++                layout.pixel_pitch[first], &mut v), NM_V2_OK);
++            token(&v)
++        };
++        let a = view(1, 1, 1, 2);
++        let next = view(1, 3, 1, 3);
++        let later = view(2, 0, 2, 1);
++        let across = view(0, 1, 1, 2);
++        {
++            let g = d.inner.lock().unwrap();
++            let reg = &g.registry;
++            let mut h = metal_plan::HazardTracker::default();
++            h.record_access(reg, a, COMPUTE, ACCESS_WRITE);
++            let count = [next, later].iter().filter(|&&v| h.peek_prior_access(reg, v, COMPUTE, ACCESS_READ).is_some()).count();
++            assert_eq!(count, 0);
++            assert!(h.peek_prior_access(reg, across, COMPUTE, ACCESS_READ).is_some());
++            assert_eq!(reg.flag_range(a).unwrap().size, 8192);
++            assert_eq!(reg.flag_range(across).unwrap().size, 16384 + 8192);
++        }
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn ffi_batch_write_timestamp_validates_args_and_records_a_write() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();

@@ -7,8 +7,11 @@ Before installing a batch:  compare.py --new ../dev/main/out/cand suite
 --old defaults to ./before-1231 (the driver of 12-30), --new to ../dev/main/out/cand. For a routine
 check pass the installed driver as --old. A run stops if the GPU was reset. Each run is limited to 10 s
 and holds the GPU lock of nm.py alone. Raw results are appended to results.jsonl.
+
+The GPU clock is held at its highest step, OPP=n for another one and OPP=0 for none. Without that the same driver gives
+two results that differ by 25%, by the step the clock happens to be at.
 """
-import json, os, re, shlex, subprocess, sys, time
+import atexit, json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -70,10 +73,16 @@ def main():
     nm['upload'](DIR, {name: binary, 'old': paths['old'], 'new': paths['new'], 'loader.dylib': nm['loader']()})
     print('old', nm['digest'](paths['old'])[:8], 'new', nm['digest'](paths['new'])[:8])
     log = (HERE / 'results.jsonl').open('a')
+    opp = str(int(os.environ.get('OPP', '11')))
+    if opp != '0':
+        before = nm['root']('sysctl -n debug.x1e_gpu_opp_lock').stdout.strip()   # somebody else may hold it
+        atexit.register(nm['root'], f'sysctl debug.x1e_gpu_opp_lock={before if before.isdigit() else 0}')
     for group in groups:
         args = [group] if group else argv[2:]
         data = {'old': {}, 'new': {}}
         for which in os.environ.get('SIDES', 'old new').split() * int(os.environ.get('PAIRS', '2')):
+            if opp != '0':   # each time, because another comparison may have ended meanwhile
+                nm['root'](f'sysctl debug.x1e_gpu_opp_lock={opp}')
             code, seconds, resets, lines = run(which, name, args)
             log.write(json.dumps({'t': time.time(), 'which': which, 'digest': nm['digest'](paths[which])[:8], 'name': name,
                                   'args': args, 'code': code, 's': seconds, 'resets': resets, 'lines': lines}) + '\n')

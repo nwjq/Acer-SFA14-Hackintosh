@@ -25,6 +25,9 @@ static void result(const char *name, double g, double c, double w) { printf("R %
 // Three command buffers in flight, as applications do, so that the GPU does not drop its clock between them.
 // Runs for about 0.3 s and at least `iters` times; cpu and gpu are medians, wall is the time per command buffer.
 static void bench(const std::string &name, int iters, void (^body)(id<MTLCommandBuffer>, int), int warm = 3) {
+    // ONLY=text runs the tests with that text in the name, LONG=seconds each for that long, to sample the process meanwhile.
+    static const char *only = getenv("ONLY"), *longer = getenv("LONG");
+    if (only && name.find(only) == std::string::npos) return;
     std::vector<double> g, c;
     std::vector<id<MTLCommandBuffer>> flight;
     std::vector<id<MTLCommandBuffer>> *f = &flight;
@@ -51,7 +54,7 @@ static void bench(const std::string &name, int iters, void (^body)(id<MTLCommand
     while (!flight.empty()) @autoreleasepool { take(false); }
     double t0 = now();
     int n = 0;
-    while (n < iters || (now() - t0 < 250 && n < 400)) { submit(true); n++; }
+    while (n < iters || (now() - t0 < 250 && n < 400) || (longer && now() - t0 < 1e3 * atof(longer))) { submit(true); n++; }
     while (!flight.empty()) @autoreleasepool { take(true); }
     measured = (now() - t0) / n;
     result(name.c_str(), med(g), med(c), measured);

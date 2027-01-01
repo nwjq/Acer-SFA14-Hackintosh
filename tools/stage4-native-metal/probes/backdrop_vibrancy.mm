@@ -49,6 +49,7 @@ static CALayer *textLayer(double alpha) {
 
 int main() {
     @autoreleasepool {
+        if (getenv("WS")) setprogname("WindowServer"); // the paths that only the window server takes
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [device newCommandQueue];
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // clang++ -std=c++20 -fobjc-arc -framework Metal -framework Foundation mip_timing.mm -o mip_timing
 // GPU time of private textures with one level and with all levels: blending into them, sampling them in 12 draws over
-// 2048x2048, uploading and generating their levels. Lowest and median of the frames, CPU time and time until done.  mip_timing [frames] [only cases with this text]
+// 2048x2048, uploading and generating their levels. Lowest and median of the frames, CPU time and time until done.  mip_timing [frames] [only cases with this text, or ""] [heap]
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -63,9 +63,21 @@ static void measure(const char *name, const std::function<void(id<MTLCommandBuff
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc > 1) frames = std::max(1, atoi(argv[1]));
-        if (argc > 2) only = argv[2];
+        if (argc > 2 && argv[2][0]) only = argv[2];
         device = MTLCreateSystemDefaultDevice();
         queue = [device newCommandQueue];
+        // In a heap that is just large enough, like a game places its targets.
+        const bool heaps = argc > 3 && !strcmp(argv[3], "heap");
+        size_t in_heaps = 0;
+        auto make = [&](MTLTextureDescriptor *d) -> id<MTLTexture> {
+            if (!heaps) return [device newTextureWithDescriptor:d];
+            MTLHeapDescriptor *h = [MTLHeapDescriptor new];
+            h.type = MTLHeapTypePlacement; h.storageMode = MTLStorageModePrivate; h.hazardTrackingMode = MTLHazardTrackingModeTracked;
+            d.hazardTrackingMode = MTLHazardTrackingModeTracked;
+            h.size = [device heapTextureSizeAndAlignWithDescriptor:d].size;
+            in_heaps = h.size;
+            return [[device newHeapWithDescriptor:h] newTextureWithDescriptor:d offset:0];
+        };
         id<MTLLibrary> library = [device newLibraryWithSource:kSource options:nil error:nil];
         auto pipeline = [&](NSString *fragment, bool blend) {
             MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
@@ -82,7 +94,7 @@ int main(int argc, char **argv) {
             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:size height:size mipmapped:mips];
             d.storageMode = MTLStorageModePrivate;
             d.usage = MTLTextureUsageShaderRead | (target ? MTLTextureUsageRenderTarget : 0);
-            return [device newTextureWithDescriptor:d];
+            return make(d);
         };
         // A picture with smooth and noisy parts.
         auto pixels = [&](MTLPixelFormat format, int size, bool tight) {
@@ -132,7 +144,7 @@ int main(int argc, char **argv) {
             d.arrayLength = cube ? 1 : 6;
             d.storageMode = MTLStorageModePrivate;
             d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-            id<MTLTexture> t = [device newTextureWithDescriptor:d];
+            id<MTLTexture> t = make(d);
             auto into = [&](id<MTLCommandBuffer> c, int slice) {
                 MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
                 p.colorAttachments[0].texture = t;
@@ -181,6 +193,7 @@ int main(int argc, char **argv) {
                 id<MTLBlitCommandEncoder> e = [fill blitCommandEncoder];
                 upload(e, b, t, false);
                 [e endEncoding]; [fill commit]; [fill waitUntilCompleted];
+                if (heaps) printf("%s %d %s takes %zu KiB\n", label, size, mips ? "mips" : "single", in_heaps >> 10);
                 const float k = 2048.0f / size;
                 for (const Look &look : {Look{"upright", {k, 0, 0, k}}, Look{"turned 90", {0, k, k, 0}}, Look{"quarter size", {k * 4, 0, 0, k * 4}},
                                          Look{"turned 30 at 0.7", {k * 1.24f, k * 0.71f, k * -0.71f, k * 1.24f}}}) {

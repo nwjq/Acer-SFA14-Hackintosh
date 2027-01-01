@@ -6,9 +6,9 @@
 // Finds levels at a wrong place (they overwrite each other, or units disagree) and compression flags that were not
 // set up (texels nobody wrote then read as something else than zero).
 //   mip_layouts [--seed n] [--rounds n] [--only format] [--read-only] [--single] [--arrays] [--flat] [--mipmaps] [--targets]
-//               [--shared] [--heap] [--verbose]
-// --single gives the textures one level, --arrays several layers or six faces, --flat one layer. --targets only draws, most often
-// into first levels. --shared and --heap change where the textures live; the driver keeps those linear.
+//               [--shared] [--heap] [--aliased] [--garbage] [--thin] [--verbose] [--heap-views] [--heap-sync]
+// --single gives the textures one level, --arrays several layers or six faces, --flat one layer. --thin one to four rows. --targets only draws, most often
+// into first levels. --shared and --heap change where the textures live.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -100,6 +100,19 @@ fragment float4 paint(constant float4 &color [[buffer(0)]]) { return color; }
 fragment uint4 paint_uint(constant uint4 &color [[buffer(0)]]) { return color; }
 )";
 
+static NSString *const kHeapSource = @R"(
+struct WriteTable { texture2d<float, access::write> t [[id(0)]]; };
+struct ReadTable { texture2d<float> t [[id(0)]]; };
+kernel void put_level(constant WriteTable &table [[buffer(0)]], constant uint &m [[buffer(1)]],
+                      uint2 p [[thread_position_in_grid]]) {
+    table.t.write(float4(float(m & 1), float((m >> 1) & 1), float(m < 256), 1.0), p, m & 255);
+}
+kernel void read_heap(constant ReadTable &table [[buffer(0)]], device float4 *out [[buffer(1)]],
+                      uint2 p [[thread_position_in_grid]]) {
+    out[p.y * 256 + p.x] = table.t.read(p);
+}
+)";
+
 enum Kind { Unorm, Srgb, Half, Float, Uint, Packed10, Packed11, Packed565, Block };
 struct Format {
     const char *name; MTLPixelFormat mtl; Kind kind; int bytes, channels, block; bool bgr; MTLPixelFormat swapped, foreign;
@@ -130,7 +143,7 @@ static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLLibrary> library;
 static NSMutableDictionary *pipelines;
-static bool verbose, single, arrays, flat, only_mipmaps, shared, heaps, only_targets;
+static bool verbose, single, arrays, flat, only_mipmaps, shared, heaps, only_targets, aliased, garbage, thin;
 struct Args { uint32_t origin[2], size[2], level, pitch, layer, pad; };
 static int failures, checks;
 static std::string history;
@@ -211,13 +224,15 @@ static void random_texel(const Format &f, uint8_t *p) {
 struct Level { int w, h, bw, bh; std::vector<uint8_t> bytes, known; }; // bw, bh: in blocks
 struct Texture {
     const Format *f; id<MTLTexture> t; std::vector<Level> levels; bool writable; // the levels of layer after layer
-    int mips, layers; bool cube;
+    int mips, layers; bool cube; size_t at = 0, size = 0; // in a heap
+    bool lost = false; // another texture was written there since the last write to this one
     int mip(int l) const { return l % mips; }
     int layer(int l) const { return l / mips; }
 };
 struct Area { int x, y, w, h; }; // in blocks
 
-static Texture make(const Format &f, int w, int h, int mips, bool writable, int layers, bool cube) {
+static void fail(const Texture &t, int l, int x, int y, const char *how, const char *detail);
+static Texture make(const Format &f, int w, int h, int mips, bool writable, int layers, bool cube, id<MTLHeap> heap = nil, size_t at = 0) {
     Texture r{&f, nil, {}, writable, mips, layers, cube};
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f.mtl width:w height:h mipmapped:YES];
     d.mipmapLevelCount = mips;
@@ -227,7 +242,16 @@ static Texture make(const Format &f, int w, int h, int mips, bool writable, int 
     d.usage = MTLTextureUsageShaderRead | (writable ? MTLTextureUsageRenderTarget : 0) |
               (writable && f.kind != Srgb && f.kind != Packed565 ? MTLTextureUsageShaderWrite : 0) |
               (f.swapped || f.foreign ? MTLTextureUsagePixelFormatView : 0);
-    if (heaps) {
+    if (heap) {
+        const MTLSizeAndAlign need = [device heapTextureSizeAndAlignWithDescriptor:d];
+        if (heap.type == MTLHeapTypeAutomatic) at = [heap maxAvailableSizeWithAlignment:need.align] < need.size ? SIZE_MAX : 0;
+        else if (at + need.size > heap.size) at = SIZE_MAX;
+        d.hazardTrackingMode = MTLHazardTrackingModeTracked;
+        if (at != SIZE_MAX) r.t = heap.type == MTLHeapTypePlacement ? [heap newTextureWithDescriptor:d offset:at] : [heap newTextureWithDescriptor:d];
+        if (at != SIZE_MAX && !r.t) { r.levels.push_back({w, h, w, h, {}, {}}); fail(r, 0, 0, 0, "heap", "no texture where its size fits"); }
+        if (!r.t) return r;
+        r.at = r.t.heapOffset; r.size = need.size;
+    } else if (heaps) {
         const MTLSizeAndAlign need = [device heapTextureSizeAndAlignWithDescriptor:d];
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.size = need.size + need.align; hd.storageMode = d.storageMode; hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
@@ -238,7 +262,7 @@ static Texture make(const Format &f, int w, int h, int mips, bool writable, int 
         const int l = n % mips;
         Level v{std::max(1, w >> l), std::max(1, h >> l), 0, 0, {}, {}};
         v.bw = (v.w + f.block - 1) / f.block; v.bh = (v.h + f.block - 1) / f.block;
-        v.bytes.resize(size_t(v.bw) * v.bh * f.bytes); v.known.assign(size_t(v.bw) * v.bh, !heaps); // new memory reads as zero, but not in a heap
+        v.bytes.resize(size_t(v.bw) * v.bh * f.bytes); v.known.assign(size_t(v.bw) * v.bh, !heaps && !heap); // new memory reads as zero, but not in a heap
         r.levels.push_back(std::move(v));
     }
     return r;
@@ -485,7 +509,7 @@ static bool check_bytes(Texture &t) {
     bool good = true;
     for (size_t l = 0; l < reads.size(); ++l)
         good &= compare(t, int(l), reads[l].r, (const uint8_t *)reads[l].b.contents + reads[l].start, reads[l].pitch, "blit");
-    if (good && !(single && t.layers == 1) && chance(15)) {
+    if (good && !((single || t.size) && t.mips == 1 && t.layers == 1) && chance(15)) {
         const int l = pick(0, int(t.levels.size()) - 1); const Level &v = t.levels[l]; const Area r = some_rect(v.bw, v.bh);
         const size_t pitch = some_pitch(f, r.w); std::vector<uint8_t> got(pitch * r.h);
         [t.t getBytes:got.data() bytesPerRow:pitch bytesPerImage:0 fromRegion:MTLRegion{MTLOriginMake(r.x * f.block, r.y * f.block, 0), pixels_of(t, l, r)}
@@ -496,13 +520,14 @@ static bool check_bytes(Texture &t) {
 }
 // Every level as shaders see it, through the texture or a view that starts at a later level and layer. Six layers of
 // an array may be seen as a cube, and those of a cube as an array.
-static bool check_shader(Texture &t) {
+static bool check_shader(Texture &t, bool direct = false) {
     const Format &f = *t.f;
     if (f.kind == Block) return true;
-    const int first = chance(50) ? pick(0, t.mips - 1) : 0, count = pick(1, t.mips - first), w = t.levels[0].w, h = t.levels[0].h;
+    const int first = !direct && chance(50) ? pick(0, t.mips - 1) : 0, count = direct ? t.mips : pick(1, t.mips - first), w = t.levels[0].w, h = t.levels[0].h;
     const bool cube = t.layers >= 6 && w == h && f.kind != Uint && chance(50), array = !cube && t.layers > 1 && chance(80);
     const int base = cube ? 6 * pick(0, t.layers / 6 - 1) : chance(50) ? pick(0, t.layers - 1) : 0, slices = cube ? 6 : array ? pick(1, t.layers - base) : 1;
-    const bool sampled = cube || (f.kind != Uint && chance(50)), swapped = f.swapped && chance(30), swizzled = !swapped && f.kind != Uint && chance(20);
+    const bool sampled = cube || (f.kind != Uint && (direct || chance(50))), swapped = !direct && f.swapped && chance(30);
+    const bool swizzled = !direct && !swapped && f.kind != Uint && chance(20);
     id<MTLTexture> view = t.t;
     const MTLTextureType type = cube ? MTLTextureTypeCube : array ? MTLTextureType2DArray : MTLTextureType2D;
     if (first || base || count != t.mips || slices != t.layers || type != t.t.textureType || swapped || swizzled)
@@ -556,6 +581,7 @@ static bool check_shader(Texture &t) {
 static bool check_cube(Texture &t) {
     const Format &f = *t.f;
     if (!t.cube || f.kind == Block || f.kind == Uint) return true;
+    for (const Level &v : t.levels) if (std::find(v.known.begin(), v.known.end(), 0) != v.known.end()) return true;
     MTLTextureDescriptor *d = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:f.mtl size:t.levels[0].w mipmapped:YES];
     d.mipmapLevelCount = t.mips;
     d.storageMode = MTLStorageModeShared;
@@ -686,15 +712,227 @@ static bool foreign(Texture &t) {
     return finish(c, t) && compare(t, l, {0, 0, v.w, v.h}, (const uint8_t *)b.contents, pitch, "earlier view");
 }
 
+static id<MTLBuffer> table_for(NSString *name, id<MTLTexture> t) {
+    auto ae = [[library newFunctionWithName:name] newArgumentEncoderWithBufferIndex:0];
+    if (!ae.encodedLength) return nil;
+    auto b = [device newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+    [ae setArgumentBuffer:b offset:0];
+    [ae setTexture:t atIndex:0];
+    return b;
+}
+
+// No earlier view. Keep the original descriptor and the argument buffer live across view creation.
+static bool heap_case(int mips, bool pending, bool reuse, bool sync) {
+    printf("heap case levels=%d pending=%d reuse=%d sync=%d\n", mips, pending, reuse, sync);
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = MTLHeapTypePlacement; hd.size = 2 << 20;
+    hd.storageMode = MTLStorageModePrivate; hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    auto heap = [device newHeapWithDescriptor:hd];
+    Format f = kFormats[0];
+    if (sync) f.foreign = f.swapped = MTLPixelFormatInvalid; // exercise the fast layout
+    if (!heap) return false;
+    Texture a = make(f, 256, 128, mips, true, 1, false, heap);
+    if (!a.t) return false;
+    auto table = table_for(@"put_level", a.t);
+    if (!table || !compute(@"put_level")) return false;
+    auto write = [&](id<MTLCommandBuffer> c, Texture &target, id<MTLBuffer> args, bool second) {
+        auto e = [c computeCommandEncoder];
+        [e setComputePipelineState:compute(@"put_level")];
+        [e setBuffer:args offset:0 atIndex:0];
+        [e useResource:target.t usage:MTLResourceUsageWrite];
+        for (uint32_t m = 0; m < unsigned(target.mips); ++m) {
+            const auto &v = target.levels[m];
+            const uint32_t level = m + (second ? 256 : 0);
+            [e setBytes:&level length:sizeof level atIndex:1];
+            [e dispatchThreads:MTLSizeMake(v.w, v.h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            const uint8_t color[] = {uint8_t(255 * (m & 1)), uint8_t(255 * ((m >> 1) & 1)), uint8_t(second ? 0 : 255), 255};
+            fill(target, m, {0, 0, v.w, v.h}, color);
+        }
+        [e endEncoding];
+    };
+    auto c = [queue commandBuffer];
+    if (sync) {
+        auto reader = table_for(@"read_heap", a.t);
+        auto out = [device newBufferWithLength:256 * 128 * 16 options:MTLResourceStorageModeShared];
+        if (!reader || !out || !compute(@"read_heap")) return false;
+        write(c, a, table, false);
+        auto e = [c computeCommandEncoder];
+        [e setComputePipelineState:compute(@"read_heap")];
+        [e setBuffer:reader offset:0 atIndex:0];
+        [e setBuffer:out offset:0 atIndex:1];
+        [e useHeap:heap];
+        [e dispatchThreads:MTLSizeMake(256, 128, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [e endEncoding];
+        Texture b = make(f, 128, 256, 1, true, 1, false, heap);
+        if (!b.t) return false;
+        auto dest = table_for(@"put_level", b.t);
+        if (!dest) return false;
+        write(c, b, dest, true);
+        if (!finish(c, b)) return false;
+        const float blue[4] = {0, 0, 1, 1};
+        for (int i = 0; i < 256 * 128; ++i)
+            if (memcmp((const float *)out.contents + 4*i, blue, 16)) {
+                fail(a, 0, i % 256, i / 256, "useHeap", "wrong read"); return false;
+            }
+        if ([a.t newTextureViewWithPixelFormat:MTLPixelFormatR32Uint]) {
+            fail(a, 0, 0, 0, "undeclared incompatible view", "expected nil"); return false;
+        }
+        return check_shader(b, true);
+    }
+    for (int m = 0; m < mips; ++m)
+        upload(c, a, m, {0, 0, a.levels[m].w, a.levels[m].h}, false);
+    if (!pending && (!finish(c, a) || !check_shader(a, true))) return false;
+    if (reuse) {
+        Texture b = make(f, 128, 256, 1, true, 1, false, heap);
+        if (!b.t) return false;
+        c = [queue commandBuffer];
+        upload(c, b, 0, {0, 0, 128, 256}, false);
+        if (!finish(c, b) || ![a.t newTextureViewWithPixelFormat:f.foreign]) return false;
+        return check_shader(b, true);
+    }
+    auto view = [a.t newTextureViewWithPixelFormat:f.foreign];
+    if (!view || (pending && !finish(c, a))) return false;
+    auto verify = [&]() {
+        Texture u = a;
+        const Format raw{"r32u", f.foreign, Uint, 4, 1, 1, false, MTLPixelFormatInvalid, MTLPixelFormatInvalid};
+        u.t = view; u.f = &raw;
+        return check_shader(a, true) && check_shader(u, true);
+    };
+    if (!verify()) return false;
+    c = [queue commandBuffer];
+    write(c, a, table, false);
+    return finish(c, a) && verify();
+}
+
 static int some_size(bool large) {
     const int kind = pick(0, 9);
     return large ? pick(600, 2100) : kind < 3 ? 1 << pick(0, 9) : kind < 5 ? (1 << pick(3, 9)) + pick(-1, 1) : pick(1, 500);
 }
-static bool round_of(const Format &f, bool read_only) {
+// Reads a level in the middle of a command buffer. The expected bytes are those known now.
+struct Later { Texture t; id<MTLBuffer> b; size_t pitch; };
+static std::vector<Later> later;
+static void read_later(id<MTLCommandBuffer> c, Texture &t) {
+    const int l = pick(0, int(t.levels.size()) - 1); const Level &v = t.levels[l]; const size_t pitch = (size_t(v.bw) * t.f->bytes + 255) & ~size_t(255);
+    NOTE("read level %d", l);
+    Later r{{t.f, nil, {v}, false, 1, 1, false}, [device newBufferWithLength:pitch * v.bh options:MTLResourceStorageModeShared], pitch};
+    id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+    [e copyFromTexture:t.t sourceSlice:t.layer(l) sourceLevel:t.mip(l) sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(v.w, v.h, 1)
+              toBuffer:r.b destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:pitch * v.bh];
+    [e endEncoding];
+    later.push_back(std::move(r));
+}
+static bool check_later() {
+    bool good = true;
+    for (Later &r : later) good &= compare(r.t, 0, {0, 0, r.t.levels[0].bw, r.t.levels[0].bh}, (const uint8_t *)r.b.contents, r.pitch, "earlier read");
+    later.clear();
+    return good;
+}
+// fresh: nobody has written to it since it got its memory, so it is not read.
+static void change(id<MTLCommandBuffer> c, Texture &a, Texture &other, bool fresh = false) {
+    if (chance(15) && !fresh) read_later(c, a);
+    const Format &f = *a.f; const int l = pick(0, int(a.levels.size()) - 1);
+    const Level &v = a.levels[l]; const int what = pick(0, 99);
+    if (what < 30 || (what < 75 && !a.writable)) upload(c, a, l, some_rect(v.bw, v.bh), false);
+    else if (what < 48 && a.layers > 1 && chance(40)) paint_layers(c, a, a.mip(l));
+    else if (what < 48) paint(c, a, l, false);
+    else if (what < 55 && f.kind != Uint) paint(c, a, l, true);
+    else if (what < 75 && f.kind != Srgb && f.kind != Packed565) store(c, a, l);
+    else if (!fresh || other.t != a.t) copy(c, other, pick(0, int(other.levels.size()) - 1), a, l);
+}
+// Textures of any format and size share the memory of one heap. Those that overlap take turns: a write to one makes the
+// contents of the others unknown, and all that is known must stay. Those are not read either, until they are written: the
+// shader cache holds what a texture decoded from its memory, also for the next one that is read there. A texture may still be read by commands encoded before
+// another one took its place. With --garbage buffers with random bytes take turns too, so compression flags are random.
+static bool round_of_heap(const char *only) {
     history.clear();
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = chance(60) ? MTLHeapTypePlacement : MTLHeapTypeAutomatic;
+    hd.size = size_t(pick(1, 12)) << 20; hd.storageMode = MTLStorageModePrivate; hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    id<MTLHeap> heap = [device newHeapWithDescriptor:hd];
+    const bool placement = hd.type == MTLHeapTypePlacement;
+    NOTE("%s heap of %zu MiB", placement ? "placement" : "automatic", size_t(hd.size) >> 20);
+    std::vector<Texture> live; std::vector<id> former;
+    later.clear();
+    id<MTLCommandBuffer> c = nil;
+    const auto overlap = [](const Texture &a, size_t at, size_t size) { return a.at < at + size && at < a.at + a.size; };
+    const auto taken = [&](size_t at, size_t size, const Texture *by) {
+        for (Texture &t : live) if (&t != by && overlap(t, at, size)) {
+            t.lost = true;
+            for (Level &v : t.levels) std::fill(v.known.begin(), v.known.end(), 0);
+        } else if (&t == by) t.lost = false;
+    };
+    const auto settle = [&] {
+        if (c && !finish(c, live.empty() ? Texture{&kFormats[0], nil, {Level{}}, false, 1, 1, false} : live[0])) return false;
+        c = nil;
+        return check_later();
+    };
+    for (int step = 0, steps = pick(15, 40); step < steps; ++step) {
+        if (!c) c = [queue commandBuffer];
+        const int what = live.empty() ? 0 : pick(0, 99);
+        if (what < 25) {
+            if (!live.empty() && chance(60)) { // read one more time, then give the memory away
+                const int n = pick(0, int(live.size()) - 1); Texture &t = live[n];
+                if (!t.lost) read_later(c, t);
+                if (!placement || chance(50)) {
+                    NOTE("aliasable at %zu, %zu bytes", t.at, t.size);
+                    [t.t makeAliasable]; former.push_back(t.t); live.erase(live.begin() + n);
+                }
+            }
+            const Format *f = &kFormats[rng() % std::size(kFormats)];
+            if (only) for (const Format &x : kFormats) if (!strcmp(x.name, only)) f = &x;
+            const bool cube = chance(15); const int w = some_size(false) + (f->block > 1 ? 3 : 0), h = cube ? w : some_size(false);
+            const int full = 32 - __builtin_clz(std::max(w, h)), layers = cube ? 6 : chance(25) ? pick(2, 5) : 1;
+            size_t at = 0;
+            if (placement && !live.empty()) { const Texture &o = live[pick(0, int(live.size()) - 1)]; at = chance(50) ? o.at : (o.at + o.size + 4095) & ~size_t(4095); }
+            if (placement && chance(25)) at = size_t(pick(0, int(hd.size >> 12) - 1)) << 12;
+            Texture t = make(*f, w, h, single || chance(40) ? 1 : pick(1, full), f->kind != Block && chance(80), layers, cube, heap, at);
+            if (!t.t && !t.levels.empty()) return false;
+            if (!t.t) { if (!placement && !live.empty()) { [live[0].t makeAliasable]; former.push_back(live[0].t); live.erase(live.begin()); } continue; }
+            NOTE("new %s %dx%d %d levels %d layers%s at %zu, %zu bytes", f->name, w, h, t.mips, layers, t.writable ? " target" : "", t.at, t.size);
+            t.lost = true;
+            live.push_back(std::move(t));
+        } else if (what < 75) {
+            Texture &t = live[pick(0, int(live.size()) - 1)]; Texture *other = &t;
+            for (Texture &o : live) if (o.f == t.f && &o != &t && !o.lost && !overlap(o, t.at, t.size) && chance(50)) other = &o;
+            NOTE("in the %s at %zu:", t.f->name, t.at);
+            const bool fresh = t.lost;
+            taken(t.at, t.size, &t);
+            change(c, t, *other, fresh);
+        } else if (what < 80 && garbage) {
+            const Texture &t = live[pick(0, int(live.size()) - 1)]; const size_t at = t.at, size = std::min<size_t>(t.size, 1 << 20) & ~size_t(255);
+            if (!placement || !size) continue;
+            id<MTLBuffer> b = [heap newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked offset:at];
+            id<MTLBuffer> from = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+            for (size_t i = 0; i < size / 4; ++i) ((uint32_t *)from.contents)[i] = rng();
+            NOTE("random bytes at %zu, %zu bytes", at, size);
+            id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+            [e copyFromBuffer:from sourceOffset:0 toBuffer:b destinationOffset:0 size:size];
+            [e endEncoding];
+            taken(at, size, nullptr);
+        } else if (what < 85) { NOTE("commit"); [c commit]; [c waitUntilScheduled]; if (chance(50) && !later.empty()) [c waitUntilCompleted]; former.push_back(c); c = nil; if (!later.empty()) { c = [queue commandBuffer]; } }
+        else if (what < 90 && live.size() > 1) {
+            const int n = pick(0, int(live.size()) - 1); NOTE("release at %zu", live[n].at);
+            live.erase(live.begin() + n);
+        } else {
+            NOTE("check");
+            if (!settle()) return false;
+            for (Texture &t : live) if (!t.lost) if (!check_bytes(t) || (chance(50) && !check_shader(t)) || !check_cube(t)) return false;
+            if (chance(30)) former.clear();
+            Texture &t = live[pick(0, int(live.size()) - 1)];
+            const bool whole = t.t.usage & MTLTextureUsageRenderTarget && t.mips > 1 && t.f->kind != Uint && chance(20);
+            if (whole) { taken(t.at, t.size, &t); if (!generate(t)) return false; }
+            else if (!t.lost && t.f->foreign && chance(10) && !foreign(t)) return false;
+        }
+    }
+    if (!settle()) return false;
+    for (Texture &t : live) if (!t.lost && (!check_bytes(t) || !check_shader(t))) return false;
+    return true;
+}
+static bool round_of(const Format &f, bool read_only) {
+    history.clear(); later.clear();
     const bool large = chance(6), writable = f.kind != Block && !read_only && !chance(20);
     const bool layered = !flat && (arrays || chance(35)), cube = layered && chance(50);
-    const int w = some_size(large) + (f.block > 1 ? 3 : 0), h = cube ? w : some_size(large), full = 32 - __builtin_clz(std::max(w, h));
+    const int w = (thin ? pick(200, 800) : some_size(large)) + (f.block > 1 ? 3 : 0), h = cube ? w : thin ? pick(1, 4) : some_size(large), full = 32 - __builtin_clz(std::max(w, h));
     if (full < 2) return true;
     const int most = large ? 6 : 13, layers = cube ? 6 * pick(1, most / 6) : layered ? pick(2, most) : 1;
     Texture t[2] = {make(f, w, h, single ? 1 : chance(60) ? full : pick(2, full), writable, layers, cube), {}};
@@ -718,16 +956,9 @@ static bool round_of(const Format &f, bool read_only) {
         id<MTLCommandBuffer> c = [queue commandBuffer];
         const int count = pick(3, 9);
         for (int i = 0; i < count; ++i) {
-            Texture &a = t[chance(70) ? 0 : 1]; const int l = pick(0, int(a.levels.size()) - 1);
-            const Level &v = a.levels[l]; const int what = pick(0, 99);
-            if (what < 30 || (what < 75 && !a.writable)) upload(c, a, l, some_rect(v.bw, v.bh), false);
-            else if (what < 48 && a.layers > 1 && chance(40)) paint_layers(c, a, a.mip(l));
-            else if (what < 48) paint(c, a, l, false);
-            else if (what < 55 && f.kind != Uint) paint(c, a, l, true);
-            else if (what < 75 && f.kind != Srgb && f.kind != Packed565) store(c, a, l);
-            else { Texture &b = t[pick(0, 1)]; copy(c, a, l, b, pick(0, int(b.levels.size()) - 1)); }
+            change(c, t[chance(70) ? 0 : 1], t[pick(0, 1)]);
         }
-        if (!finish(c, t[0])) return false;
+        if (!finish(c, t[0]) || !check_later()) return false;
         if (!(single && t[0].layers == 1) && chance(15)) { const int l = pick(0, int(t[0].levels.size()) - 1); upload(nil, t[0], l, some_rect(t[0].levels[l].bw, t[0].levels[l].bh), true); }
         for (Texture &x : t) if (!(chance(50) ? check_bytes(x) && check_shader(x) : check_shader(x) && check_bytes(x))) return false;
         if (!check_cube(t[0])) return false;
@@ -740,6 +971,7 @@ static bool round_of(const Format &f, bool read_only) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         unsigned seed = 1; int rounds = 120; const char *only = nullptr; bool read_only = false;
+        bool views = false, sync = false;
         for (int i = 1; i < argc; ++i) {
             if (!strcmp(argv[i], "--seed")) seed = unsigned(atoi(argv[++i]));
             else if (!strcmp(argv[i], "--rounds")) rounds = atoi(argv[++i]);
@@ -751,7 +983,12 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--mipmaps")) only_mipmaps = true;
             else if (!strcmp(argv[i], "--targets")) only_targets = true;
             else if (!strcmp(argv[i], "--shared")) shared = true;
+            else if (!strcmp(argv[i], "--heap-views")) views = true;
+            else if (!strcmp(argv[i], "--heap-sync")) sync = true;
             else if (!strcmp(argv[i], "--heap")) heaps = true;
+            else if (!strcmp(argv[i], "--aliased")) aliased = true;
+            else if (!strcmp(argv[i], "--thin")) thin = true;
+            else if (!strcmp(argv[i], "--garbage")) aliased = garbage = true;
             else if (!strcmp(argv[i], "--verbose")) verbose = true;
             else { printf("FAIL unknown option %s\n", argv[i]); return 2; }
         }
@@ -759,15 +996,29 @@ int main(int argc, char **argv) {
         queue = [device newCommandQueue];
         pipelines = [NSMutableDictionary new];
         NSError *error = nil;
-        library = [device newLibraryWithSource:kSource options:nil error:&error];
+        library = [device newLibraryWithSource:(views || sync ? [kSource stringByAppendingString:kHeapSource] : kSource) options:nil error:&error];
         if (!library) { printf("FAIL library: %s\n", error.localizedDescription.UTF8String); return 1; }
+        if (views || sync) {
+            rng.seed(seed);
+            bool ok = true;
+            for (int mips : {1, 4}) {
+                if (views) {
+                    ok &= heap_case(mips, true, false, false);
+                    ok &= heap_case(mips, false, false, false);
+                    ok &= heap_case(mips, false, true, false);
+                }
+                if (sync) ok &= heap_case(mips, false, true, true);
+            }
+            printf("%s mip_layouts heap: %d levels compared\n", ok && !failures ? "PASS" : "FAIL", checks);
+            return !ok || failures;
+        }
         const double start = CFAbsoluteTimeGetCurrent();
         int done = 0;
         for (; done < rounds && failures < 5 && CFAbsoluteTimeGetCurrent() - start < 9; ++done) @autoreleasepool {
             rng.seed(seed + unsigned(done));
             const Format *f = &kFormats[rng() % std::size(kFormats)];
             if (only) { f = nullptr; for (const Format &x : kFormats) if (!strcmp(x.name, only)) f = &x; if (!f) return 2; }
-            if (!round_of(*f, read_only)) printf("  seed %u after:\n%s", seed + unsigned(done), history.c_str());
+            if (!(aliased ? round_of_heap(only) : round_of(*f, read_only))) printf("  seed %u after:\n%s", seed + unsigned(done), history.c_str());
         }
         printf("%s mip_layouts: %d rounds, %d levels compared, %d wrong\n", failures ? "FAIL" : "PASS", done, checks, failures);
         return failures != 0;

@@ -1,0 +1,143 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -67,6 +67,37 @@
+ #include "X1EMetalPackCache.hpp"
+ #include <os/log.h>
+ extern "C" uint32_t x1e_ws_trackA_flags(void);
++extern "C" uint64_t x1e_single_sample_tiled(void);
++// Bits of /Library/GPUBundles/x1e_ws_trackA_flags beside the older ones (63): both are off without the file.
++static constexpr uint32_t kX1EFlagClearWithSpares = 0x40u;  // the clear by a triangle also in passes with transient attachments
++static constexpr uint32_t kX1EFlagStats = 0x80u;            // a line "X1E ws stats" in the log every five seconds
++// What the checks before each submission cost the window server.
++struct X1EWsStats {
++    std::atomic<uint64_t> frames, commits, seedNs, seedRoots, writerNs, writerRoots, signals, waits, waitNs, waitMaxNs,
++        passes, clears, clearPixels, turned, lastNs, lastTiled;
++};
++static X1EWsStats gX1EWsStats;
++static inline bool x1e_ws_stats_on(void) { return (x1e_ws_trackA_flags() & kX1EFlagStats) != 0u; }
++static void x1e_ws_stats_report(void) {
++    X1EWsStats &s = gX1EWsStats;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t last = s.lastNs.load();
++    if (last && now - last < 5000000000ull) return;
++    if (!s.lastNs.compare_exchange_strong(last, now)) return;
++    auto take = [](std::atomic<uint64_t> &v) { return (unsigned long long)v.exchange(0); };
++    const unsigned long long tiled = x1e_single_sample_tiled(), before = s.lastTiled.exchange(tiled);
++    const unsigned long long frames = take(s.frames), commits = take(s.commits), seed = take(s.seedNs), seedRoots = take(s.seedRoots),
++        writer = take(s.writerNs), writerRoots = take(s.writerRoots), signals = take(s.signals), waits = take(s.waits), wait = take(s.waitNs),
++        longest = take(s.waitMaxNs), passes = take(s.passes), clears = take(s.clears), pixels = take(s.clearPixels), turned = take(s.turned);
++    if (!last) return; // the first interval has no beginning
++    char line[512];
++    snprintf(line, sizeof line, "X1E ws stats %.1fs: updates %llu commits %llu | seeds %llu us, %llu surfaces | writers %llu us, %llu surfaces, %llu signals, "
++             "waited %llu times %llu us, longest %llu us | passes %llu, in GMEM %llu, clears with spare targets %llu (%.1f Mpx), by triangle %llu",
++             (now - last) / 1e9, frames, commits, seed / 1000, seedRoots, writer / 1000, writerRoots, signals, waits, wait / 1000, longest / 1000,
++             passes, tiled - before, clears, pixels / 1e6, turned);
++    os_log(OS_LOG_DEFAULT, "%{public}s", line);
++    if (getenv("NATIVE_METAL_WS_FLAGS")) fprintf(stderr, "%s\n", line);
++}
+ 
+ struct NMV2Lock {
+     os_unfair_lock unfair;
+@@ -7220,6 +7251,8 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+         }
+         return crc;
+     }
++    const bool stats = x1e_ws_stats_on();
++    const uint64_t statsBegin = stats ? nm_v2_uptime_ns() : 0ULL;
+     NmV2ImportSeed stackSeeds[128];
+     uint32_t stackCount = 0u;
+     std::vector<NmV2ImportSeed> heapSeeds;
+@@ -7272,6 +7305,12 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+         }
+     }
+     [_ioSurfaceRootCond unlock];
++    if (stats) {
++        gX1EWsStats.seedNs += nm_v2_uptime_ns() - statsBegin;
++        gX1EWsStats.seedRoots += heapSeeds.empty() ? stackCount : heapSeeds.size();
++        gX1EWsStats.commits += 1;
++        x1e_ws_stats_report();
++    }
+     const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
+     const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
+     const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+@@ -22069,6 +22108,7 @@ static void x1e_ws_hook_display_update(void) {
+     static auto finishOriginal = reinterpret_cast<BOOL (*)(id, SEL, void *, uint32_t, uint64_t)>(method_getImplementation(finish));
+     method_setImplementation(finish, imp_implementationWithBlock(^BOOL(id obj, void *update, uint32_t flags, uint64_t info) {
+         tX1EDisplayUpdate = false;
++        gX1EWsStats.frames.fetch_add(1, std::memory_order_relaxed);
+         return finishOriginal(obj, finishSel, update, flags, info);
+     }));
+     method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id obj, void *update, uint64_t software) {
+@@ -24278,6 +24318,11 @@ static bool x1e_waits_for_other_writers(void) {
+ }
+ static void x1e_wait_for_other_writers(NMV2DeviceState *st, const std::vector<NMV2DirectAccessRecord> &tail,
+                                        NSArray<NMV2CmdSegment *> *segs) {
++    struct Timer { // everything but the wait
++        const uint64_t begin = x1e_ws_stats_on() ? nm_v2_uptime_ns() : 0ULL;
++        uint64_t waited = 0;
++        ~Timer() { if (begin) gX1EWsStats.writerNs += nm_v2_uptime_ns() - begin - waited; }
++    } timer;
+     std::vector<uint32_t> reads, writes;
+     auto sort = [&](const std::vector<NMV2DirectAccessRecord> &accesses) {
+         for (const NMV2DirectAccessRecord &d : accesses) {
+@@ -24300,6 +24345,7 @@ static void x1e_wait_for_other_writers(NMV2DeviceState *st, const std::vector<NM
+                  std::find(reads.begin(), reads.end(), r->_iosurfaceId) != reads.end())
+             others.push_back((IOSurfaceRef)CFRetain(r->_iosurface));
+     }
++    if (timer.begin) gX1EWsStats.writerRoots += st->_liveIoSurfaceRoots.count;
+     [st->_ioSurfaceRootCond unlock];
+     if (others.empty()) return;
+     using SignalFn = kern_return_t (*)(IOSurfaceRef, id, uint64_t, uint64_t);
+@@ -24311,6 +24357,7 @@ static void x1e_wait_for_other_writers(NMV2DeviceState *st, const std::vector<NM
+     static thread_local Waiter waiter;
+     id<NMV2IOSurfaceSharedEventProtocol> event = waiter.event;
+     std::vector<IOSurfaceRef> busy;
++    if (timer.begin) gX1EWsStats.signals += others.size();
+     for (IOSurfaceRef surface : others) {
+         if (signal && event && signal(surface, event, ++waiter.value, 0) == KERN_SUCCESS && [event signaledValue] < waiter.value)
+             busy.push_back(surface);
+@@ -24338,6 +24385,13 @@ static void x1e_wait_for_other_writers(NMV2DeviceState *st, const std::vector<NM
+     const int64_t least = since > 4 * NSEC_PER_MSEC ? 4 * NSEC_PER_MSEC : 0;    // once, not for each command buffer of the frame
+     (void)dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, std::clamp<int64_t>(have, least, 40 * NSEC_PER_MSEC)));
+     const uint64_t end = nm_v2_uptime_ns();
++    if (timer.begin) {
++        timer.waited = end - begin;
++        gX1EWsStats.waits += 1;
++        gX1EWsStats.waitNs += end - begin;
++        uint64_t most = gX1EWsStats.waitMaxNs.load();
++        while (end - begin > most && !gX1EWsStats.waitMaxNs.compare_exchange_weak(most, end - begin)) {}
++    }
+     credit.store(std::max<int64_t>(have - (int64_t)(end - begin), 0));
+     counted.store(end);
+ }
+@@ -27192,9 +27246,20 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     id<MTLRenderPipelineState> x1e3dClearPso = nil;
+     BOOL x1e3dClearIsZero = NO;
+     float x1e3dClearRgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    // CoreAnimation adds transient attachments to nearly every pass, which the emitter drops when nothing reads them.
++    bool x1eSpares = rp.color_count > 1u;
++    for (uint32_t i = 1u; i < rp.color_count && i < 8u; ++i)
++        x1eSpares &= rp.colors[i].load_action == NM_LOAD_ACTION_DONT_CARE && rp.colors[i].store_action == NM_STORE_ACTION_DONT_CARE;
++    if (x1e_ws_stats_on()) {
++        gX1EWsStats.passes += 1;
++        if (x1eSpares && rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR) {
++            gX1EWsStats.clears += 1;
++            gX1EWsStats.clearPixels += (uint64_t)rp.render_width * rp.render_height;
++        }
++    }
+     if (((x1e_ws_trackA_flags() & 0x02u) != 0u) && nm_v2_is_window_server_proc() &&
+         !hasVisDesc && !rp.has_depth_stencil && resolveMask == 0u &&
+-        rp.sample_count == 1u && rp.color_count == 1u &&
++        rp.sample_count == 1u && (rp.color_count == 1u || (x1eSpares && (x1e_ws_trackA_flags() & kX1EFlagClearWithSpares) != 0u)) &&
+         rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR && colorTextures[0] != nil &&
+         renderArrayLen <= 1u && !rateMap) {
+         const MTLPixelFormat c0Fmt = colorTextures[0]->_desc ? colorTextures[0]->_desc.pixelFormat : MTLPixelFormatInvalid;
+@@ -27270,6 +27335,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+             }
+             if (x1e3dClearPso != nil) {
+                 rp.colors[0].load_action = NM_LOAD_ACTION_DONT_CARE;
++                if (x1eSpares && x1e_ws_stats_on()) gX1EWsStats.turned += 1;
+             }
+         }
+     }

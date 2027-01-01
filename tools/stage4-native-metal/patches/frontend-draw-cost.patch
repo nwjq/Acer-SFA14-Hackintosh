@@ -1,0 +1,455 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10623,7 +10623,9 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+ @public
+     NMV2Lock _lock;
+     __weak id<MTLDevice> _device;
+-    NMV2DeviceState *_deviceState; // R13 P0-3: cached state ref (no objc_getAssociatedObject per draw/dispatch)
++    // Set once before publication. Encoders own this CB and can borrow its strong state
++    // across thread handoffs and autorelease pool drains, including parallel pass replay.
++    NMV2DeviceState *_deviceState;
+     NMV2BackendBox *_backendBox;
+     NMV2CommandQueue *_queue;
+     NmV2CommandBatch *_batch;
+@@ -10812,7 +10814,8 @@ static BOOL nm_v2_cb_data_arena_slice_fast(
+     size_t byteLen,
+     size_t allocBytes,
+     __unsafe_unretained NMV2TransientBO **outChunk,
+-    uint64_t *outOffset);
++    uint64_t *outOffset,
++    __unsafe_unretained id<MTLDevice> encodingDevice = nil);
+ static inline BOOL nm_v2_zero_full_desc_slice(void) {
+     static const bool sFlag = []() {
+         const char *e = getenv("NM_V2_ZERO_FULL_DESC_SLICE");
+@@ -10829,7 +10832,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     size_t poolBytes,
+     BOOL zeroInit,
+     __unsafe_unretained NMV2TransientBO **outChunk,
+-    uint64_t *outOffset);
++    uint64_t *outOffset,
++    __unsafe_unretained id<MTLDevice> encodingDevice = nil);
+ 
+ @interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
+ @public
+@@ -10864,6 +10868,7 @@ @implementation NMV2TileMemory
+ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+ @public
+     NSMutableSet<NMV2Texture *> *_convertedVideo;
++    id<MTLDevice> _encodingDevice; // Strong during public encoding. Internal encoders can use the CB weak fallback.
+     NMV2CommandBuffer *_cmdBuf;
+     std::vector<NMV2CounterSample> _endSamples;
+     BOOL _ended;
+@@ -10944,9 +10949,23 @@ - (void)_replayDeclaredResourcesToCurrentBatch;
+ // Slots of the copies from the linear image of a swapped view, see _imageForPass.
+ static constexpr uint8_t kNMV2CopyColorImage = 0x80, kNMV2CopyResolveImage = 0x40;
+ 
++// Only these arguments cross _drawViews:. Each view still builds a fresh, zeroed FFI bundle.
++struct NMV2DrawTail {
++    uint32_t flags;
++    uint32_t draw_prim_type, draw_vertex_start, draw_count, draw_instance_count, draw_base_instance;
++    int32_t draw_vertex_offset;
++    uint32_t draw_index_type;
++    uint64_t draw_idx_id;
++    uint32_t draw_idx_gen;
++    uint16_t draw_idx_kind, draw_idx_flags;
++    uint64_t draw_idx_offset;
++    uint32_t draw_prim_restart_flags, draw_prim_restart_index;
++};
++
+ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+ @public
+     NSMutableSet<NMV2Texture *> *_convertedVideo;
++    id<MTLDevice> _encodingDevice; // Strong during public encoding. Internal encoders can use the CB weak fallback.
+     NMV2CommandBuffer *_cmdBuf;
+     std::vector<NMV2CounterSample> _endSamples;
+     NMV2RenderPipelineState *_pipeline;
+@@ -11049,6 +11068,7 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     BOOL _hasDrawnInPass;
+     BOOL _ended;
+     // X1E_TRACKA_T6_SCISSOR_FBF: deferred scissor-disjoint FB-fetch barrier elision
++    BOOL _x1eDeferFbf; // Barrier and draw must agree on the policy for this pass.
+     BOOL _x1ePendingFbf;
+     BOOL _x1eFbfEverEmitted;
+     uint32_t _x1eDirtyRectCount;
+@@ -16532,8 +16552,7 @@ static BOOL nm_v2_cb_has_unsatisfied_event_wait(NMV2CommandBuffer *cb) {
+ // D2-P0.2 / #354 #1: Metal allows 4B/8B-aligned constant buffer offsets (e.g. QuartzCore/AppKit
+ // sub-allocated uniform rings), while Adreno 740 bindless UBO descriptors require 16B alignment.
+ // When `(va & 15) != 0` and the buffer is CPU-mapped, stage into a 16B-aligned CB data arena slice!
+-static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+-                                            NMV2CommandBuffer *cmdBuf,
++static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
+                                             NMV2Buffer *buf,
+                                             uint64_t offset,
+                                             uint64_t sz,
+@@ -16553,7 +16572,8 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+     // Bound single UBO staging size to A740 max UBO (64 KiB * 16 = 1 MiB, or cap at 256 KiB).
+     const size_t copyBytes = (size_t)std::min<uint64_t>(sz, 262144ULL);
+     const size_t allocBytes = (copyBytes + 63u) & ~((size_t)63u);
+-    NMV2DeviceState *st = nm_v2_state(device);
++    id<MTLDevice> device = cmdBuf->_device; // Only staging needs the weak device.
++    __unsafe_unretained NMV2DeviceState *st = cmdBuf->_deviceState;
+     const BOOL writtenInCurrentBatch =
+         nm_v2_cb_has_write_to_buffer_in_current_batch(st, cmdBuf, buf, offset, (uint64_t)copyBytes);
+     const BOOL writtenInSameCB =
+@@ -23527,10 +23547,12 @@ static BOOL nm_v2_cb_data_arena_slice_fast(
+     size_t byteLen,
+     size_t allocBytes,
+     __unsafe_unretained NMV2TransientBO **outChunk,
+-    uint64_t *outOffset) {
++    uint64_t *outOffset,
++    __unsafe_unretained id<MTLDevice> encodingDevice) {
+     if (outChunk) *outChunk = nil;
+     if (outOffset) *outOffset = 0ULL;
+-    if (!cb || allocBytes == 0 || allocBytes > SIZE_MAX - 63u || !cb->_device) return NO;
++    if (!cb || allocBytes == 0 || allocBytes > SIZE_MAX - 63u) return NO;
++    if (!encodingDevice && !cb->_device) return NO;
+     const size_t sliceBytes = (allocBytes + 63u) & ~((size_t)63u);
+     // R15-5 fast path: per-CB adaptive sub-bump block (4 KiB first refill -> 16 KiB subsequent
+     // refills), eliminating `_sharedArenaLock`, `@synchronized(cb)`, `objc_msgSend`, and ARC
+@@ -23562,10 +23584,12 @@ static BOOL nm_v2_cb_data_arena_slice_fast(
+             return YES;
+         }
+     }
++    id<MTLDevice> device = encodingDevice ?: cb->_device;
++    if (!device) return NO;
+     const size_t maxChunkBytes = (size_t)nm_v2_data_arena_chunk_bytes();
+     if (sliceBytes > maxChunkBytes) {
+         NMV2TransientBO *standalone = nm_v2_alloc_transient_bo(
+-            cb->_device, NM_RES_BUFFER, initBytes, byteLen, sliceBytes);
++            device, NM_RES_BUFFER, initBytes, byteLen, sliceBytes);
+         if (!standalone) return NO;
+         NMV2_LOCK(cb) {
+             [cb->_retainedObjects addObject:standalone];
+@@ -23573,7 +23597,7 @@ static BOOL nm_v2_cb_data_arena_slice_fast(
+         if (outChunk) *outChunk = standalone;
+         return YES;
+     }
+-    NMV2DeviceState *st = cb->_deviceState ? cb->_deviceState : nm_v2_state(cb->_device);
++    NMV2DeviceState *st = cb->_deviceState;
+     if (!st || !st->_dev) return NO;
+     size_t reqBytes = sliceBytes;
+     if (sliceBytes <= 4096u) {
+@@ -23586,7 +23610,7 @@ static BOOL nm_v2_cb_data_arena_slice_fast(
+         }
+     }
+     uint64_t off = 0ULL;
+-    NMV2TransientBO *chunk = [st _allocSharedArenaSliceForDevice:cb->_device
++    NMV2TransientBO *chunk = [st _allocSharedArenaSliceForDevice:device
+                                                           isDesc:NO
+                                                       sliceBytes:reqBytes
+                                                        outOffset:&off];
+@@ -23630,10 +23654,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     size_t poolBytes,
+     BOOL zeroInit,
+     __unsafe_unretained NMV2TransientBO **outChunk,
+-    uint64_t *outOffset) {
++    uint64_t *outOffset,
++    __unsafe_unretained id<MTLDevice> encodingDevice) {
+     if (outChunk) *outChunk = nil;
+     if (outOffset) *outOffset = 0ULL;
+-    if (!cb || poolBytes == 0 || poolBytes > SIZE_MAX - 63u || !cb->_device) return NO;
++    if (!cb || poolBytes == 0 || poolBytes > SIZE_MAX - 63u) return NO;
++    if (!encodingDevice && !cb->_device) return NO;
+     // R15-2: A740 SP_*_BINDLESS_BASE / FDL6_TEX_CONST_DWORDS requires 64-byte alignment
+     // (hardware-verified against Mesa Turnip `tu_cmd_buffer.cc` & `a6xx.xml.h`).
+     const size_t sliceBytes = (poolBytes + 63u) & ~((size_t)63u);
+@@ -23655,12 +23681,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             return YES;
+         }
+     }
++    id<MTLDevice> device = encodingDevice ?: cb->_device;
++    if (!device) return NO;
+     const size_t maxChunkBytes = (size_t)nm_v2_desc_arena_chunk_bytes();
+     if (sliceBytes > maxChunkBytes) {
+         NMV2TransientBO *standalone = nm_v2_alloc_transient_bo(
+-            cb->_device, NM_RES_DESCRIPTOR_POOL, nullptr, 0, sliceBytes);
++            device, NM_RES_DESCRIPTOR_POOL, nullptr, 0, sliceBytes);
+         if (!standalone) return NO;
+-        NMV2DeviceState *st = nm_v2_state(cb->_device);
++        NMV2DeviceState *st = cb->_deviceState;
+         if (st && st->_dev) {
+             nm_v2_resource_mark_cpu_written(st->_dev, standalone->_res.token_id,
+                                             standalone->_res.token_generation,
+@@ -23676,7 +23704,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         if (outChunk) *outChunk = standalone;
+         return YES;
+     }
+-    NMV2DeviceState *st = cb->_deviceState ? cb->_deviceState : nm_v2_state(cb->_device);
++    NMV2DeviceState *st = cb->_deviceState;
+     if (!st || !st->_dev) return NO;
+     size_t reqBytes = sliceBytes;
+     if (sliceBytes <= 4096u) {
+@@ -23689,7 +23717,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+     }
+     uint64_t off = 0ULL;
+-    NMV2TransientBO *chunk = [st _allocSharedArenaSliceForDevice:cb->_device
++    NMV2TransientBO *chunk = [st _allocSharedArenaSliceForDevice:device
+                                                           isDesc:YES
+                                                       sliceBytes:reqBytes
+                                                        outOffset:&off];
+@@ -25819,6 +25847,7 @@ - (BOOL)_copySwappedFrom:(NMV2Texture *)src to:(NMV2Texture *)dst swapped:(NMV2T
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
+     NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
+     enc->_cmdBuf = self;
++    enc->_encodingDevice = _device;
+     enc->_ended = NO;
+     enc->_dispatchType = dispatchType;
+     enc->_csBindlessDirty = YES;
+@@ -27250,16 +27279,18 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     bool x1eSpares = rp.color_count > 1u;
+     for (uint32_t i = 1u; i < rp.color_count && i < 8u; ++i)
+         x1eSpares &= rp.colors[i].load_action == NM_LOAD_ACTION_DONT_CARE && rp.colors[i].store_action == NM_STORE_ACTION_DONT_CARE;
+-    if (x1e_ws_stats_on()) {
++    const uint32_t passFlags = x1e_ws_trackA_flags();
++    const bool wsPass = nm_v2_is_window_server_proc();
++    if (passFlags & kX1EFlagStats) {
+         gX1EWsStats.passes += 1;
+         if (x1eSpares && rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR) {
+             gX1EWsStats.clears += 1;
+             gX1EWsStats.clearPixels += (uint64_t)rp.render_width * rp.render_height;
+         }
+     }
+-    if (((x1e_ws_trackA_flags() & 0x02u) != 0u) && nm_v2_is_window_server_proc() &&
++    if (((passFlags & 0x02u) != 0u) && wsPass &&
+         !hasVisDesc && !rp.has_depth_stencil && resolveMask == 0u &&
+-        rp.sample_count == 1u && (rp.color_count == 1u || (x1eSpares && (x1e_ws_trackA_flags() & kX1EFlagClearWithSpares) != 0u)) &&
++        rp.sample_count == 1u && (rp.color_count == 1u || (x1eSpares && (passFlags & kX1EFlagClearWithSpares) != 0u)) &&
+         rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR && colorTextures[0] != nil &&
+         renderArrayLen <= 1u && !rateMap) {
+         const MTLPixelFormat c0Fmt = colorTextures[0]->_desc ? colorTextures[0]->_desc.pixelFormat : MTLPixelFormatInvalid;
+@@ -27335,7 +27366,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+             }
+             if (x1e3dClearPso != nil) {
+                 rp.colors[0].load_action = NM_LOAD_ACTION_DONT_CARE;
+-                if (x1eSpares && x1e_ws_stats_on()) gX1EWsStats.turned += 1;
++                if (x1eSpares && (passFlags & kX1EFlagStats)) gX1EWsStats.turned += 1;
+             }
+         }
+     }
+@@ -27425,6 +27456,8 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+ 
+     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
+     enc->_cmdBuf = self;
++    enc->_encodingDevice = _device;
++    enc->_x1eDeferFbf = wsPass && (passFlags & 0x20u);
+     enc->_endSamples = std::move(endSamples);
+     enc->_visibilityResultBuffer = visBuf;
+     enc->_visibilityMode = MTLVisibilityResultModeDisabled;
+@@ -31155,7 +31188,7 @@ - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteg
+         uint64_t sliceOff = 0ULL;
+         __unsafe_unretained NMV2TransientBO *tbo = nil;
+         (void)nm_v2_cb_data_arena_slice_fast(
+-            _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
++            _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff, _encodingDevice);
+         if (!tbo) {
+             NMV2_LOCK(_cmdBuf) {
+                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"compute setBytes transient arena alloc failed");
+@@ -32099,7 +32132,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         if (_pipeline->_mipWrites.count) {
+             csPoolBytes = std::max(csPoolBytes, (size_t)_pipeline->_mipWrites.end() * NM_A740_BINDLESS_DESC_BYTES);
+         }
+-        (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, csPoolBytes, YES, &descPool, &descPoolOff);
++        (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, csPoolBytes, YES, &descPool, &descPoolOff, _encodingDevice);
+         if (!descPool || !descPool->_res.cpu_ptr) {
+             NMV2_LOCK(_cmdBuf) {
+                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate compute bindless pool");
+@@ -32187,7 +32220,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                     (_pipeline->_globalAddrBufMask & (1u << slot));
+                 if (va != 0 && sz > 0 && !oddGlobal) {
+                     const NmEmitStatus pst = isUbo
+-                        ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, b, _boundOffsets[encSlot], sz,
++                        ? nm_v2_pack_ubo_or_stage(_cmdBuf, b, _boundOffsets[encSlot], sz,
+                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff)
+                         : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+                     if (pst != NM_EMIT_OK) {
+@@ -32450,7 +32483,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         for (bool heap : {false, true}) {
+             const uint32_t slot = x1e_stage::samplerSlot(false, heap);
+             if (!(_pipeline->_reflectedSlotMask[slot / 64] & (1ull << (slot % 64)))) continue;
+-            if (!nm_v2_sampler_range(nm_v2_state(_cmdBuf->_device), heap, descPool->_res.gpu_va + descPoolOff,
++            if (!nm_v2_sampler_range(_cmdBuf->_deviceState, heap, descPool->_res.gpu_va + descPoolOff,
+                                      csPoolBytes, slot, slotPtr(0))) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to bind compute sampler limits");
+@@ -32487,8 +32520,8 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+     }
+ 
+     if (!_tier2HeapsBound) {
+-        NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
+-        NmV2ResourceInfo t2Tex{}, t2Smp{};
++        __unsafe_unretained NMV2DeviceState *devSt = _cmdBuf->_deviceState;
++        NmV2ResourceInfo t2Tex, t2Smp;
+         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+             (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+                                                    t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+@@ -32498,12 +32531,11 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         }
+     }
+ 
+-    NMV2DeviceState *constDevSt = needCsBindless
+-        ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
++    __unsafe_unretained NMV2DeviceState *constDevSt = _cmdBuf->_deviceState;
+     const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
+     const BOOL needConstsUpload = pipelineJustChanged || (isA750 && needCsBindless);
+ 
+-    uint32_t dpWords[16] = {};
++    uint32_t dpWords[16];
+     uint32_t dpVec4 = 0u;
+     uint32_t dpSendVec4 = 0u;
+     BOOL needDpUpload = NO;
+@@ -32525,6 +32557,8 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         dpWords[9] = (uint32_t)threadsPerThreadgroup.height;
+         dpWords[10] = (uint32_t)threadsPerThreadgroup.depth;
+         dpWords[11] = sgShift;
++        // A four-vec4 upload includes one zero vector after the twelve dispatch words.
++        dpWords[12] = dpWords[13] = dpWords[14] = dpWords[15] = 0u;
+         const uint32_t availVec4 = (_pipeline->_constlenVec4s > dpVec4)
+             ? (_pipeline->_constlenVec4s - dpVec4)
+             : 4u;
+@@ -33228,7 +33262,7 @@ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStag
+             (after == MTLRenderStageFragment) &&
+             (before == MTLRenderStageFragment);
+         if (![self _flushPendingIndexedDraws]) return;
+-        if (fbFetchOnly && ((x1e_ws_trackA_flags() & 0x20u) != 0u) && nm_v2_is_window_server_proc()) {
++        if (fbFetchOnly && _x1eDeferFbf) {
+             if (_x1eFbfEverEmitted) {
+                 _x1ePendingFbf = YES;
+                 return;
+@@ -33719,7 +33753,7 @@ - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NS
+     uint64_t sliceOff = 0ULL;
+     __unsafe_unretained NMV2TransientBO *tbo = nil;
+     (void)nm_v2_cb_data_arena_slice_fast(
+-        _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
++        _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff, _encodingDevice);
+     if (!tbo) {
+         _vsBufMask &= ~bit;
+         [self _recordError:NM_V2_ERR_BACKEND message:@"setVertexBytes transient arena alloc failed"];
+@@ -33889,7 +33923,7 @@ - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(
+     uint64_t sliceOff = 0ULL;
+     __unsafe_unretained NMV2TransientBO *tbo = nil;
+     (void)nm_v2_cb_data_arena_slice_fast(
+-        _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
++        _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff, _encodingDevice);
+     if (!tbo) {
+         _fsBufMask &= ~bit;
+         [self _recordError:NM_V2_ERR_BACKEND message:@"setFragmentBytes transient arena alloc failed"];
+@@ -33997,7 +34031,7 @@ - (BOOL)_flushPendingIndexedDraws {
+     return YES;
+ }
+ 
+-- (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint32_t)view {
++- (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail view:(uint32_t)view {
+     const bool amplify = _pipeline && _pipeline->_maxViews > 1;
+     if (_pipeline && _viewCount > _pipeline->_maxViews) {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"view count exceeds render pipeline maximum"];
+@@ -34006,7 +34040,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+     if (amplify) _vsBindlessDirty = _fsBindlessDirty = YES;
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+-    if (((x1e_ws_trackA_flags() & 0x20u) != 0u) && nm_v2_is_window_server_proc()) {
++    if (_x1eDeferFbf) {
+         const MTLScissorRect curSc = (_scissorCount == 1u)
+             ? _slots->scissors[0]
+             : MTLScissorRect{0u, 0u, (NSUInteger)_screenWidth, (NSUInteger)_screenHeight};
+@@ -34051,10 +34085,12 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+     }
+ 
+     NmV2DrawBundle bnd{};
+-    NmV2RenderPipelineDesc pipeDesc{};
+-    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
+-    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
+-    uint64_t vbSizes[kNMV2MaxVertexBindings]{};
++    // Only dirty state publishes pointers. The template and each counted entry
++    // (including fallback vertex bindings) are fully written before publication.
++    NmV2RenderPipelineDesc pipeDesc;
++    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports];
++    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings];
++    uint64_t vbSizes[kNMV2MaxVertexBindings];
+     struct NMV2BindlessRefStorage {
+         uint64_t stackIds[64];
+         uint32_t stackGens[64];
+@@ -34096,7 +34132,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+         bnd.fs_pvt_kind = fsPvt.token_kind;
+         bnd.fs_pvt_flags = fsPvt.token_flags;
+         if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+-            NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
++            __unsafe_unretained NMV2DeviceState *sdsDevSt = _cmdBuf->_deviceState;
+             if (sdsDevSt != nil &&
+                 _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                 nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+@@ -34289,7 +34325,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+                  nm_v2_zero_full_desc_slice());
+             uint64_t descPoolOff = 0ULL;
+             __unsafe_unretained NMV2TransientBO *descPool = nil;
+-            (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff);
++            (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff, _encodingDevice);
+             if (!descPool || !descPool->_res.cpu_ptr) {
+                 [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
+                 return NO;
+@@ -34437,7 +34473,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+                     }
+                     if (exportAddresses) addresses[slot] = va;
+                     const NmEmitStatus pst = (isUbo && chosenBuf)
+-                        ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, chosenBuf, chosenOff, sz,
++                        ? nm_v2_pack_ubo_or_stage(_cmdBuf, chosenBuf, chosenOff, sz,
+                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &chosenResVal,
+                                                   nullptr, YES)
+                         : (isUbo
+@@ -34668,7 +34704,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+             for (bool heap : {false, true}) {
+                 const uint32_t slot = x1e_stage::samplerSlot(true, heap);
+                 if (!hasReflSlotMask || !reflSlotMask || !(reflSlotMask[slot / 64] & (1ull << (slot % 64)))) continue;
+-                if (!nm_v2_sampler_range(nm_v2_state(_cmdBuf->_device), heap, descPool->_res.gpu_va + descPoolOff,
++                if (!nm_v2_sampler_range(_cmdBuf->_deviceState, heap, descPool->_res.gpu_va + descPoolOff,
+                                          poolBytes, slot, slotPtr(0))) {
+                     [self _recordError:NM_V2_ERR_BACKEND message:@"failed to bind graphics sampler limits"];
+                     return NO;
+@@ -34774,8 +34810,8 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+     }
+ 
+     if (!_tier2HeapsBound) {
+-        NMV2DeviceState *devSt = nm_v2_state(_cmdBuf->_device);
+-        NmV2ResourceInfo t2Tex{}, t2Smp{};
++        __unsafe_unretained NMV2DeviceState *devSt = _cmdBuf->_deviceState;
++        NmV2ResourceInfo t2Tex, t2Smp;
+         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+                                                     t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+@@ -34786,7 +34822,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+     }
+ 
+     const BOOL emittedBindless = needVsBindless || needFsBindless;
+-    NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
++    __unsafe_unretained NMV2DeviceState *constDevSt = _cmdBuf->_deviceState;
+     const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
+     if (pipelineJustChanged || (isA750 && emittedBindless)) {
+         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
+@@ -34949,7 +34985,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail view:(uint
+ // Adreno executes one draw per view. Preserve the application's instance
+ // stream (including indirect and indexed draws) and keep the fast path for
+ // ordinary pipelines free of per-view bindings.
+-- (void)_drawViews:(const NmV2DrawBundle *)tail {
++- (void)_drawViews:(const NMV2DrawTail *)tail {
+     for (uint32_t view = 0; view < _viewCount; ++view) {
+         if (![self _flushDrawStateAndCommitDraw:tail view:view]) return;
+         _hasDrawnInPass = YES;
+@@ -34970,7 +35006,7 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+         return;
+     }
+     if (![self _allowPrimitive:pt]) return;
+-    NmV2DrawBundle drawTail{};
++    NMV2DrawTail drawTail{};
+     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+     drawTail.draw_prim_type = pt;
+     drawTail.draw_vertex_start = (uint32_t)vertexStart;
+@@ -35110,7 +35146,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+         }
+     }
+ 
+-    NmV2DrawBundle drawTail{};
++    NMV2DrawTail drawTail{};
+     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
+     drawTail.draw_prim_type = pt;
+     drawTail.draw_count = (uint32_t)indexCount;

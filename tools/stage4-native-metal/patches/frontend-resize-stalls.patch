@@ -1,0 +1,175 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -9882,7 +9882,8 @@ @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
+     NSMutableDictionary<NSData *, id> *_packedVariants;
+     NSMutableDictionary<NSString *, id> *_tpgSpecCache;
+     NSMutableDictionary<NSString *, id> *_uboDivSpecCache;
+-    NSMutableDictionary<NSString *, NSNumber *> *_uboDivSeenCounts;
++    NSMutableDictionary<NSString *, NSNumber *> *_uboDivSeenCounts; // dispatches per key until its compile starts
++    uint32_t _uboDivCompiling;
+     NMV2FastSpecEntry _fastSpecLut[kNMV2FastSpecLutCap];
+     std::atomic<uint32_t> _fastSpecCount;
+     NMV2Lock _lock;
+@@ -9904,7 +9905,8 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+                                                              uboSpecSlots:(const uint32_t *)uboSpecSlots
+                                                            uboSpecOffsets:(const uint32_t *)uboSpecOffsets
+                                                             uboSpecValues:(const uint32_t *)uboSpecValues
+-                                                               uboSpecKey:(NSString *)uboSpecKey;
++                                                               uboSpecKey:(NSString *)uboSpecKey
++                                                                  pending:(BOOL *)pending;
+ @end
+ 
+ static constexpr uint32_t kNMV2MaxVertexBindings = 16;
+@@ -17437,11 +17439,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         static std::atomic<uint32_t> sAirCacheSeedHits{0};
+         static std::atomic<uint32_t> sAirCacheColdMisses{0};
+         static std::atomic<uint32_t> sAirCacheTotalQueries{0};
++        // The key includes the stage layout, so pipelines for indirect commands are kept like all others.
++        static const bool sCacheStageLayouts = []() {
++            const char *e = getenv("NM_V2_CACHE_STAGE_LAYOUTS");
++            return !e || e[0] != '0';
++        }();
++        const bool cacheLayout = sCacheStageLayouts || !x1e_stage::current();
+         NmAirCacheKey cacheKey{};
+         bool haveKey = false;
+         bool cacheHit = false;
+         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-        if (!fn->_tess && !x1e_stage::current() && !x1e_tg::current() && !x1e_packed::current() && !captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {
++        if (!fn->_tess && cacheLayout && !x1e_tg::current() && !x1e_packed::current() && !captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+             }
+@@ -17526,7 +17534,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 // Threads that ask for the same shader at once compile it once.
+                 NmAirCacheKey flightKey = cacheKey;
+                 std::optional<NMV2SingleFlight> flight;
+-                if (!fn->_tess && !x1e_stage::current() && !x1e_tg::current() && !x1e_packed::current() && !captureDebug &&
++                if (!fn->_tess && cacheLayout && !x1e_tg::current() && !x1e_packed::current() && !captureDebug &&
+                     (haveKey || nm_air_cache_compute_key(cacheChipId, &req, &flightKey) == NM_AIR_OK)) {
+                     flight.emplace((uint8_t)'A', flightKey.bytes);
+                     if (!flight->compiling()) {
+@@ -20251,7 +20259,8 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+                                                              uboSpecSlots:(const uint32_t *)uboSpecSlots
+                                                            uboSpecOffsets:(const uint32_t *)uboSpecOffsets
+                                                             uboSpecValues:(const uint32_t *)uboSpecValues
+-                                                               uboSpecKey:(NSString *)uboSpecKey {
++                                                               uboSpecKey:(NSString *)uboSpecKey
++                                                                  pending:(BOOL *)pending {
+     const uint32_t wantMask = _globalAddrBufMask | largeBufMask;
+     static const bool sDisableTpgSpec = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_CS_TPG_SPEC");
+@@ -20291,18 +20300,66 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+            (unsigned long)w, (unsigned long)h, (unsigned long)d, wantMask, uboSpecKey]
+         : [NSString stringWithFormat:@"%lu_%lu_%lu_0x%x",
+            (unsigned long)w, (unsigned long)h, (unsigned long)d, wantMask];
++    // The values in the constants only make the code faster. Without them it still needs the masks and the group size.
++    const auto withoutUboSpec = [&]() -> NMV2ComputePipelineState * {
++        return [self _specializedPipelineForThreadsPerThreadgroup:tpg largeBufferMask:largeBufMask uboSpecCount:0u
++                                                     uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
++                                                       uboSpecKey:nil pending:nullptr];
++    };
++    BOOL full = NO, start = NO;
+     NMV2_LOCK(self) {
+         auto &dict = needUboSpec ? _uboDivSpecCache : _tpgSpecCache;
+         const size_t cap = needUboSpec ? 64u : 32u;
+         id cached = dict[key];
+-        if (cached) {
+-            return [cached isKindOfClass:[NMV2ComputePipelineState class]]
+-                ? (NMV2ComputePipelineState *)cached
+-                : self;
+-        }
+-        if (dict.count >= cap) {
+-            return self;
++        if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) return (NMV2ComputePipelineState *)cached;
++        if (cached && !needUboSpec) return self;
++        full = cached || dict.count + (pending ? _uboDivCompiling : 0u) >= cap;
++        if (!full && pending) {
++            // Compile once the same values have come back often enough. While an image or a window changes its size
++            // they are different every time, and a compile takes milliseconds.
++            constexpr uint32_t kCompileAt = 8u;
++            if (!_uboDivSeenCounts) _uboDivSeenCounts = [[NSMutableDictionary alloc] initWithCapacity:16];
++            const uint32_t seen = _uboDivSeenCounts[key].unsignedIntValue;
++            if (seen < kCompileAt) {
++                // Forget sizes that did not stay, but not those that are being compiled: at most 64.
++                if (seen == 0u && _uboDivSeenCounts.count >= 256u) {
++                    for (NSString *old in _uboDivSeenCounts.allKeys)
++                        if (_uboDivSeenCounts[old].unsignedIntValue < kCompileAt) [_uboDivSeenCounts removeObjectForKey:old];
++                }
++                _uboDivSeenCounts[key] = @(seen + 1u);
++                start = seen + 1u == kCompileAt;
++                if (start) ++_uboDivCompiling;
++            }
++        }
++    }
++    if (full) return needUboSpec ? withoutUboSpec() : self;
++    if (pending) {
++        *pending = YES;
++        if (start) {
++            struct Spec { uint32_t slots[8], offsets[8], values[8]; } spec{};
++            for (uint32_t i = 0; i < uboSpecCount && i < 8u; ++i) {
++                spec.slots[i] = uboSpecSlots[i];
++                spec.offsets[i] = uboSpecOffsets[i];
++                spec.values[i] = uboSpecValues[i];
++            }
++            NSString *values = [uboSpecKey copy];
++            nm_v2_dispatch_async_compile(^{
++                @autoreleasepool {
++                    const Spec copy = spec;
++                    // The stage input of a kernel is passed to the compiler on the side.
++                    std::optional<x1e_stage::Scope> stage;
++                    if (self->_stageLayout) stage.emplace(static_cast<const x1e_stage::Layout *>(self->_stageLayout.bytes));
++                    (void)[self _specializedPipelineForThreadsPerThreadgroup:tpg largeBufferMask:largeBufMask uboSpecCount:uboSpecCount
++                                                                uboSpecSlots:copy.slots uboSpecOffsets:copy.offsets
++                                                               uboSpecValues:copy.values uboSpecKey:values pending:nullptr];
++                    NMV2_LOCK(self) {
++                        --self->_uboDivCompiling;
++                        [self->_uboDivSeenCounts removeObjectForKey:key];
++                    }
++                }
++            });
+         }
++        return withoutUboSpec();
+     }
+     id<MTLDevice> dev = _device;
+     if (!dev) return self;
+@@ -31311,6 +31368,10 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         const char *e = getenv("NM_V2_UBO_DIV_SPEC");
+         return !e || e[0] == '\0' || e[0] != '0';
+     }();
++    static const BOOL sDeferUboSpec = []() {
++        const char *e = getenv("NM_V2_UBO_DIV_SPEC_ASYNC");
++        return !e || e[0] == '\0' || e[0] != '0';
++    }();
+     uint32_t rawUboCnt = 0u;
+     uint32_t uboSpecVals[8]{};
+     if (sEnableUboDivSpec && origPipe->_hasAirCompiled && origPipe->_function &&
+@@ -31386,7 +31447,8 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                     kpos += snprintf(kbuf + kpos, sizeof(kbuf) - (size_t)kpos, ui == 0 ? "%u" : ",%u", uboSpecVals[ui]);
+                 }
+                 NSString *candKey = (kpos > 0) ? [NSString stringWithUTF8String:kbuf] : nil;
+-                BOOL shouldTrigger = (dispTotalTgs >= 16ULL);
++                // Without waiting for the compiler, the pipeline counts how often it sees the values itself.
++                BOOL shouldTrigger = sDeferUboSpec || (dispTotalTgs >= 16ULL);
+                 if (!shouldTrigger && candKey) {
+                     NMV2_LOCK(origPipe) {
+                         if (origPipe->_uboDivSpecCache[candKey] != nil) {
+@@ -31412,14 +31474,16 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 }
+             }
+             if (wantGaMask != origPipe->_globalAddrBufMask || uboSpecCount > 0u || needTpgCheck) {
++                BOOL pendingSpec = NO;
+                 activePipe = [origPipe _specializedPipelineForThreadsPerThreadgroup:specGroup
+                                                                    largeBufferMask:largeBufMask
+                                                                       uboSpecCount:uboSpecCount
+                                                                       uboSpecSlots:(uboSpecCount ? origPipe->_idivUboSlots : nullptr)
+                                                                     uboSpecOffsets:(uboSpecCount ? origPipe->_idivUboOffsets : nullptr)
+                                                                      uboSpecValues:(uboSpecCount ? uboSpecVals : nullptr)
+-                                                                        uboSpecKey:uboSpecKey];
+-                if (useFastLut && canCacheInLut) {
++                                                                        uboSpecKey:uboSpecKey
++                                                                           pending:sDeferUboSpec && uboSpecCount ? &pendingSpec : nullptr];
++                if (useFastLut && canCacheInLut && !pendingSpec) {
+                     NMV2ComputePipelineState *storePso = activePipe ? activePipe : origPipe;
+                     NMV2_LOCK(origPipe) {
+                         const uint32_t curN = origPipe->_fastSpecCount.load(std::memory_order_relaxed);

@@ -1,0 +1,132 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -77,6 +77,19 @@ bool gmem_tile_hits_clip(const NmA740GmemTilePlan &plan, const NmA740GmemClipRec
+ } // anonymous namespace
+ // 0 = baseline, 1 = keep FB-fetch in GMEM, 2 = keep ALL 1x & FB-fetch in GMEM, 3 = prefer SYSMEM 1x
+ static std::atomic<uint32_t> g_x1e_trackA_flags{63u};
++namespace {
++bool in_window_server() {
++#if defined(__APPLE__)
++    static const bool yes = [] { const char *name = getprogname(); return name && !std::strcmp(name, "WindowServer"); }();
++    return yes;
++#else
++    return false;
++#endif
++}
++std::atomic<char> g_ws_tile_single{'0'};
++std::atomic<uint64_t> g_single_sample_tiled{0};
++} // namespace
++
+ uint32_t x1e_ws_gmem_live_mode_impl() {
+     static std::atomic<uint64_t> sLastNs{0ULL};
+     // X1E_6LAYER_DEFAULT_MODE5: SYSMEM 1x turbo + lightweight barriers (validated 21/21 pixel_regression PASS)
+@@ -94,6 +107,15 @@ uint32_t x1e_ws_gmem_live_mode_impl() {
+             if (ch >= '0' && ch <= '9') m = static_cast<uint32_t>(ch - '0'); // X1E_SYSMEM_TURBO_MODES
+         }
+         sMode.store(m, std::memory_order_relaxed);
++        if (in_window_server()) {
++            char tiles = '0';
++            if (FILE *fp = std::fopen("/Library/GPUBundles/x1e_ws_tile_single", "rb")) {
++                const int ch = std::fgetc(fp);
++                std::fclose(fp);
++                if (ch >= '0' && ch <= '2') tiles = static_cast<char>(ch);
++            }
++            g_ws_tile_single.store(tiles, std::memory_order_relaxed);
++        }
+         // X1E_TRACKA_FLAGS: 2s hot-toggleable bitmask from /Library/GPUBundles/x1e_ws_trackA_flags
+         uint32_t tf = 63u;
+         if (FILE *tfp = std::fopen("/Library/GPUBundles/x1e_ws_trackA_flags", "rb")) {
+@@ -103,6 +125,9 @@ uint32_t x1e_ws_gmem_live_mode_impl() {
+             }
+             std::fclose(tfp);
+         }
++        // For test programs that take the paths of the window server
++        static const char *const own_flags = std::getenv("NATIVE_METAL_WS_FLAGS");
++        if (own_flags && own_flags[0]) tf = static_cast<uint32_t>(std::strtoul(own_flags, nullptr, 0));
+         g_x1e_trackA_flags.store(tf, std::memory_order_relaxed);
+         // X1E_WS_XRAY_PROF: one-shot gated profiler (zero overhead when file absent)
+         if (FILE *pfp = std::fopen("/Library/GPUBundles/x1e_ws_prof", "rb")) {
+@@ -122,6 +147,8 @@ uint32_t x1e_ws_gmem_live_mode_impl() {
+ }
+ std::atomic<int> g_x1e_ws_prof_last_tok{0};
+ std::atomic<int> g_x1e_ws_prof_rem{0};
++// Passes with one sample that went to GMEM by the rule of tile_single_mode
++extern "C" uint64_t x1e_single_sample_tiled(void) { return g_single_sample_tiled.load(std::memory_order_relaxed); }
+ extern "C" uint32_t x1e_ws_trackA_flags(void) {
+     (void)x1e_ws_gmem_live_mode_impl();
+     return g_x1e_trackA_flags.load(std::memory_order_relaxed);
+@@ -143,17 +170,15 @@ bool gmem_lrz_enabled() {
+     return on;
+ }
+ // NATIVE_METAL_TILE_SINGLE: passes with one sample in GMEM with visibility streams. 0 none, 1 (default) those that are likely to gain,
+-// 2 every one that can (to measure). Not yet in the window server, whose passes have not been measured this way.
++// 2 every one that can (to measure). The window server takes the first character of /Library/GPUBundles/x1e_ws_tile_single, looked at
++// every two seconds, and none without that file.
+ char tile_single_mode() {
+     static const char mode = [] {
+         const char *e = std::getenv("NATIVE_METAL_TILE_SINGLE");
+         if (e && e[0]) return e[0];
+-#if defined(__APPLE__)
+-        if (const char *name = getprogname(); name && !std::strcmp(name, "WindowServer")) return '0';
+-#endif
+-        return '1';
++        return in_window_server() ? 'f' : '1';
+     }();
+-    return mode;
++    return mode == 'f' ? g_ws_tile_single.load(std::memory_order_relaxed) : mode;
+ }
+ 
+ // NATIVE_METAL_LOG_MSAA=1: the first 400 multisampled passes, on stderr and in the system log.
+@@ -2935,6 +2960,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             return draws >= 6u && reads * plan.total_tiles <= 64u && scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u;
+                         }();
+                         // One sample in GMEM: nothing but draws that the streams can describe, and no side effects.
++                        // Whether the draws of a pass cover its target twice or more, judging by the scissors. A draw without one
++                        // counts like the others on average, but not the first, which is the wallpaper or the like.
++                        const auto scissors_cover = [&](uint32_t from, uint32_t to) -> bool {
++                            const uint64_t whole = uint64_t(rp.render_width) * rp.render_height;
++                            uint64_t area = whole, known = 0u;
++                            uint32_t cut = 0u, open = 0u;
++                            for (uint32_t j = from + 1u; j < to; ++j) {
++                                const auto &c = commands[j];
++                                if (c.opcode == NM_CMD_SET_VIEWPORT_SCISSOR && c.payload_bytes >= sizeof(NmViewportScissorPayload)) {
++                                    NmViewportScissorPayload vp;
++                                    std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
++                                    const uint32_t x = std::min(vp.scissor_x, rp.render_width), y = std::min(vp.scissor_y, rp.render_height);
++                                    area = uint64_t(std::min(vp.scissor_w, rp.render_width - x)) * std::min(vp.scissor_h, rp.render_height - y);
++                                } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
++                                    if (area < whole) { known += area; ++cut; } else ++open;
++                                }
++                            }
++                            if (cut < 4u) return false;
++                            return known + known / cut * (open ? open - 1u : 0u) >= 2u * whole;
++                        };
+                         const char *not_tiled = [&]() -> const char * {
+                             if (rp.sample_count > 1u || tile_single_mode() == '0' || x1eLiveEarly < 4u) return "off";
+                             if (fetch_in_gmem || raster_order_feedback || scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u) return "framebuffer fetch";
+@@ -2961,13 +3006,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 // GMEM saves the memory traffic of every layer after the first, about half of the time of a
+                                 // blended layer and two thirds at 64 bits per pixel. It costs a load and a store of the whole
+                                 // target, and the binning of each draw: 160 draws cost as much as one layer saves. How much the
+-                                // draws cover is not known here, so a loaded target, which may be hardly touched, stays out.
++                                // draws cover is not known here, so a loaded target, which may be hardly touched, stays out
++                                // unless its scissors say otherwise: CoreAnimation cuts every window down to what is visible.
+                                 const auto stencil_load = [](const NmRenderPassAttachmentDesc &d) -> uint32_t {
+                                     return (d.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) ? (d.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK
+                                                                                        : uint32_t(NM_LOAD_ACTION_DONT_CARE);
+                                 };
+                                 for (uint32_t k = 0; k < rp.color_count; ++k)
+-                                    if (rp.colors[k].pixel_format != NM_FMT_NONE && rp.colors[k].load_action == NM_LOAD_ACTION_LOAD) return "load";
++                                    if (rp.colors[k].pixel_format != NM_FMT_NONE && rp.colors[k].load_action == NM_LOAD_ACTION_LOAD && !scissors_cover(ci, gmem_end_ci)) return "load";
+                                 if (rp.has_depth_stencil && (rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+                                                              stencil_load(rp.depth_stencil) == NM_LOAD_ACTION_LOAD)) return "load";
+                                 if (draws > 128u) return "many draws";
+@@ -4672,6 +4718,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             log_msaa(line);
+                         }
+                         if (!fallback_sysmem) {
++                            if (tile_single) g_single_sample_tiled.fetch_add(1u, std::memory_order_relaxed);
+                             if (is_fb_fetch_pass) {
+                                 g_fb_guard_gmem_kept.fetch_add(1u, std::memory_order_relaxed);
+                             }

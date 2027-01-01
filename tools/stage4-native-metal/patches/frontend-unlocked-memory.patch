@@ -1,0 +1,38 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -1240,9 +1240,11 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+ // Held strongly by NMV2DeviceState AND by all GPU resource / PSO / event objects so surviving
+ // resources NEVER UAF if MTLDevice deallocates first — without creating any retain cycle with
+ // NMV2DeviceState._pipelineCache!
++@class NMV2DeviceState;
+ @interface NMV2BackendBox : NSObject {
+ @public
+     NMV2Lock _lock;
++    __weak NMV2DeviceState *_sweepState; // for nm_v2_sweep_wanted
+     io_service_t _acceleratorPort;
+     NmV2Device *_dev;
+     // Pure C IOSurfaceRef handles (guaranteed back-pointer-FREE — NEVER store ObjC objects or
+@@ -2869,6 +2871,12 @@ static inline BOOL nm_v2_iosurface_root_expired(NMV2IoSurfaceRoot *r, uint64_t n
+     return !r || (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_idle_ttl_ns(r));
+ }
+ 
++// The device has memory left to free, or the kernel refused to, and no other call may come. Only sets a timer.
++static void nm_v2_sweep_wanted(void *context) {
++    NMV2DeviceState *state = ((__bridge NMV2BackendBox *)context)->_sweepState;
++    [state _scheduleIoSurfaceSweepForDeadlineNs:nm_v2_uptime_ns() + 100ULL * NSEC_PER_MSEC];
++}
++
+ @implementation NMV2DeviceState
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     self = [super init];
+@@ -3003,6 +3011,9 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+                                       25ULL * 1000ULL * 1000ULL);
+             // Resume immediately so dealloc can always safely dispatch_source_cancel without trapping.
+             dispatch_resume(_ioSurfaceSweepTimer);
++            // The box outlives every call on the device, and the calls are what runs the handler.
++            _backendBox->_sweepState = self;
++            nm_v2_device_set_sweep_handler(_dev, nm_v2_sweep_wanted, (__bridge void *)_backendBox);
+         }
+         // Listen for both system memory pressure and per-process jetsam/inactive limit warnings
+         // (libdispatch private PROC_LIMIT_WARN=0x10 | PROC_LIMIT_CRITICAL=0x20, matching Switch GpuMemoryRelease).

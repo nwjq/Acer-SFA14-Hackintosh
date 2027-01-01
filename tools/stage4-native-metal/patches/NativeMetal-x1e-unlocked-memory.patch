@@ -1,0 +1,2601 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -97,6 +97,7 @@ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+ int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+ int32_t nm_v2_device_purge_pools(NmV2Device *dev);
++int32_t nm_v2_device_set_sweep_handler(NmV2Device *dev, void (*handler)(void *context), void *context);
+ int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
+ int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
+ 
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -127,11 +127,19 @@ struct XnuBo {
+     cpu_token: Option<u32>,
+     is_imported: bool,
+     descriptor: NmResourceDescriptor,
++    /// Threads that write its memory without the lock, see `ubwc_fresh_contents`. It is not freed meanwhile.
++    writers: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+ }
+ 
+ // SAFETY: `XnuAdrenoBackend` owns all mapped BO views exclusively (`&mut self`).
+ unsafe impl Send for XnuBo {}
+ 
++impl XnuBo {
++    fn is_being_written(&self) -> bool {
++        self.writers.as_ref().is_some_and(|w| w.load(Ordering::Acquire) > 0)
++    }
++}
++
+ #[derive(Debug)]
+ struct PendingIbBo {
+     fence: NmFenceToken,
+@@ -168,6 +176,9 @@ struct QuarantinedRawBo {
+     iova_range: Option<(u64, u64)>,
+     cpu_token: u32,
+     cpu_ptr: *mut u8,
++    /// `take_last_failed_rollback_token` gave the token away. Its owner frees the buffer with `free_bo` and has to learn
++    /// when that worked, so nobody else may.
++    tracked: bool,
+ }
+ 
+ unsafe impl Send for QuarantinedRawBo {}
+@@ -1458,6 +1469,23 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         sample_count: u32,
+         stride_bytes: u32,
+     ) -> Result<(), XnuAdrenoError> {
++        let fresh = self.ubwc_fresh_contents(token, width, height, pixel_format, sample_count, stride_bytes)?;
++        self.cpu_clean_count += u64::from(fresh.clean);
++        fresh.write();
++        Ok(())
++    }
++
++    /// Checks the arguments of `reset_ubwc_flag_plane`. Writing the memory, 16 MB for a large target, needs no lock: the
++    /// buffer cannot be freed as long as the result exists.
++    pub fn ubwc_fresh_contents(
++        &mut self,
++        token: NmResourceToken,
++        width: u32,
++        height: u32,
++        pixel_format: u16,
++        sample_count: u32,
++        stride_bytes: u32,
++    ) -> Result<UbwcFreshContents, XnuAdrenoError> {
+         let bo = self
+             .bos
+             .get(&token.id)
+@@ -1489,23 +1517,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         };
+         let total_len = (u.total_bo_bytes as usize).min(bo.size_bytes as usize);
+         let flag_len = (u.flag_total_bytes as usize).min(total_len);
+-        if !ptr.is_null() && flag_len > 0 {
+-            unsafe {
+-                core::ptr::write_bytes(
+-                    ptr,
+-                    metal_plan::ubwc_uncompressed_byte(),
+-                    flag_len,
+-                );
+-                if total_len > flag_len {
+-                    core::ptr::write_bytes(ptr.add(flag_len), 0, total_len - flag_len);
+-                }
+-            }
+-            if !self.owned_is_coherent() {
+-                arm64_clean_dcache_range(ptr, total_len);
+-                self.cpu_clean_count += 1;
+-            }
+-        }
+-        Ok(())
++        let clean = !self.owned_is_coherent();
++        let bo = self.bos.get_mut(&token.id).ok_or(XnuAdrenoError::InvalidBoHandle)?;
++        let writers = bo.writers.get_or_insert_default().clone();
++        writers.fetch_add(1, Ordering::Relaxed);
++        Ok(UbwcFreshContents { ptr, flag_len, total_len, clean, writers })
+     }
+ 
+     /// G4-1: 0-trap proactive retirement of GPU-completed `pending_ibs` via the RO shared status
+@@ -1602,39 +1618,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         cpu_ptr: Option<*mut u8>,
+         iova_range: Option<(u64, u64)>,
+     ) -> Option<(u32, *mut u8)> {
+-        if let Some(tok) = cpu_token.filter(|&t| t != 0) {
+-            if let Some(ptr) = cpu_ptr.filter(|p| !p.is_null()) {
+-                if self.transport.unmap_cpu_view(tok, ptr).is_err() {
+-                    return Some((tok, ptr));
+-                }
+-            }
+-            let unmap_req = NativeAdrenoAbiBoCpuUnmap {
+-                handle,
+-                token: tok,
+-                reserved: 0,
+-            };
+-            if self
+-                .transport
+-                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut [])
+-                .is_err()
+-            {
+-                return Some((tok, core::ptr::null_mut()));
+-            }
+-        }
+-        let free_req = NativeAdrenoAbiBoFree { handle };
+-        let free_res = self
+-            .transport
+-            .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
++        let left = close_raw_bo(&mut self.transport, handle, cpu_token, cpu_ptr);
+         // P1-2: Only recycle IOVA after kernel BO_FREE succeeds; otherwise quarantine IOVA so the
+         // SMMU mapping can never alias a newly allocated BO.
+-        if free_res.is_ok() {
++        if left.is_none() {
+             if let Some((va, sz)) = iova_range {
+                 self.iova_alloc.free(va, sz);
+             }
+-            None
+-        } else {
+-            Some((0, core::ptr::null_mut()))
+         }
++        left
+     }
+ 
+     /// Leak-free rollback helper for mid-call error paths and Drop (#179.3).
+@@ -1680,6 +1672,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     iova_range,
+                     cpu_token: rem_tok,
+                     cpu_ptr: rem_ptr,
++                    tracked: false,
+                 },
+             );
+             self.last_failed_rollback_token = Some(tok);
+@@ -1687,7 +1680,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     }
+ 
+     pub fn take_last_failed_rollback_token(&mut self) -> Option<NmResourceToken> {
+-        self.last_failed_rollback_token.take()
++        let token = self.last_failed_rollback_token.take()?;
++        if let Some(q) = self.quarantined_raw_bos.get_mut(&token.id) {
++            q.tracked = true;
++        }
++        Some(token)
+     }
+ 
+     pub fn retry_quarantined_raw_bos(&mut self) {
+@@ -1696,6 +1693,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         }
+         let entries = core::mem::take(&mut self.quarantined_raw_bos);
+         for (id, q) in entries {
++            if q.tracked {
++                self.quarantined_raw_bos.insert(id, q);
++                continue;
++            }
+             let tok = if q.cpu_token != 0 { Some(q.cpu_token) } else { None };
+             let ptr = if !q.cpu_ptr.is_null() { Some(q.cpu_ptr) } else { None };
+             if let Some((rem_tok, rem_ptr)) =
+@@ -1878,6 +1879,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 .get(&token.id)
+                 .filter(|b| b.token == token)
+                 .ok_or(XnuAdrenoError::InvalidBoHandle)?;
++            if bo.is_being_written() {
++                return Err(XnuAdrenoError::InvalidArgument("a thread is writing the buffer"));
++            }
+             (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
+         };
+         if let Some(tok) = cpu_token {
+@@ -2701,62 +2705,22 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+ }
+ 
+ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
++    /// Frees no buffer: the GPU may still use it, and what this side knows about the fences of two rings does not rule
++    /// that out. The transport closes the connection next. The kernel then waits for the newest submission of the client
++    /// on each ring (NativeAdrenoUserClient::takeDown), frees all its buffers and their hold on imported memory, and
++    /// drops the CPU views with the port.
+     fn drop(&mut self) {
+-        // Close the kernel queue BEFORE releasing BOs / pending IBs so any active GPU context
+-        // is torn down before its backing mappings are freed. If CLOSE_QUEUE fails while
+-        // fences/IBs remain unretired, skip freeing BOs/IBs rather than triggering DMA UAF.
+-        let mut queue_closed_ok = true;
+-        if self.queue_id != 0 {
+-            let q = NativeAdrenoAbiQueue {
+-                queue: self.queue_id,
+-            };
+-            if self
+-                .transport
+-                .call_tunnel(method::CLOSE_QUEUE, as_bytes(&q), &mut [])
+-                .is_ok()
+-            {
+-                self.queue_id = 0;
+-            } else {
+-                queue_closed_ok = false;
+-            }
+-        }
+-        if !queue_closed_ok && self.pending_ib_count() > 0 {
+-            if let Some(sp) = self.status_page.take() {
+-                self.transport.unmap_status_page(sp.0);
+-            }
+-            return;
+-        }
+-        let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
+-        for t in tokens {
+-            let _ = self.free_bo(t);
+-        }
+-        while let Some(ib) = self.pending_ibs.pop_front() {
+-            self.cleanup_raw_bo(ib.handle, ib.cpu_token, ib.cpu_ptr, Some((ib.iova, ib.size_bytes)));
+-        }
+-        self.purge_pm4_ring(true);
+-        self.purge_ib_pool();
+-        self.retry_quarantined_raw_bos();
+         if let Some(sp) = self.status_page.take() {
+             self.transport.unmap_status_page(sp.0);
+         }
+     }
+ }
+ 
+-impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+-    type Error = XnuAdrenoError;
+-
+-    fn backend_kind(&self) -> BackendKind {
+-        BackendKind::XnuAdreno
+-    }
+-
+-    fn address_space_generation(&self) -> u64 {
+-        self.address_space_generation
+-    }
+-
+-    fn allocate_or_import(
+-        &mut self,
+-        req: &ResourceAllocRequest,
+-    ) -> Result<NmResourceDescriptor, Self::Error> {
++impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
++    /// First of three steps of an allocation or import: checks the request and reserves its address range. The kernel
++    /// calls of the second step, [`open_bo`], need nothing of the backend, so the caller may give up its lock for them.
++    /// The result must reach `finish_alloc`, which takes the mapping over or gives the range back.
++    pub fn prepare_alloc(&mut self, req: &ResourceAllocRequest) -> Result<PreparedAlloc, XnuAdrenoError> {
+         self.last_failed_rollback_token = None;
+         let page_sz = u64::from(ADRENO740_PAGE_BYTES);
+         let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
+@@ -2764,268 +2728,171 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+             return Err(XnuAdrenoError::InvalidArgument("align_bytes not power of two"));
+         }
+         let aligned_sz = ((req.size_bytes.max(1) + page_sz - 1) / page_sz) * page_sz;
+-
+-        let (handle, cpu_ptr, cpu_token, is_imported, coherency, vis_flags) =
+-            if let Some(host_addr) = req.external_handle {
+-                if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
++        let mut ubwc_flag_bytes = 0usize;
++        if req.external_handle.is_some() {
++            if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
++                return Err(XnuAdrenoError::InvalidArgument(
++                    "UBWC 4.0 layout is not supported for external host-imported surfaces",
++                ));
++            }
++            if (self.params.flags & params_flags::HOST_IMPORT) == 0 {
++                return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
++            }
++        } else {
++            // Phase 3 Layer 3/5: Strictly validate owned UBWC 4.0 (1x/2x/4x MSAA) and TILE6_3 surfaces
++            // BEFORE allocating kernel BO (#228.2).
++            let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
++                let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
++                    metal_plan::compute_ubwc4_layout(
++                        req.width,
++                        req.height,
++                        req.pixel_format,
++                        s,
++                        1,
++                        1,
++                    )
++                    .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
++                }) else {
+                     return Err(XnuAdrenoError::InvalidArgument(
+-                        "UBWC 4.0 layout is not supported for external host-imported surfaces",
++                        "UBWC 4.0 surface dimensions/stride/size do not match A740 macrotile layout",
+                     ));
+-                }
+-                if (self.params.flags & params_flags::HOST_IMPORT) == 0 {
+-                    return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
+-                }
+-                let imp_req = NativeAdrenoAbiBoImport {
+-                    address: host_addr,
+-                    bytes: aligned_sz,
+                 };
+-                let mut imp_rep = NativeAdrenoAbiBoAllocReply::default();
+-                self.transport.call_tunnel(
+-                    method::BO_IMPORT,
+-                    as_bytes(&imp_req),
+-                    as_bytes_mut(&mut imp_rep),
+-                )?;
+-                // Phase 3 Layer 2: Approve GMEM on imported IOSurfaces ONLY when 64B-stride &
+-                // 16x4 fast-resolve padding are strictly satisfied (Mesa tu_clear_blit.cc:5765),
+-                // preventing OOB DMA on tight unpadded surfaces (e.g. 3048x2032 stride=12192)
+-                // while preserving explicit ARM64 dc cvac / dc civac coherency flags!
+-                // Block-compressed (BC1-BC7) surfaces are never scanout candidates.
+-                let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
+-                // X1E: bidirectional IO-coherency on imported BOs
+-                static FORCE_IMPORT_CACHE_OP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-                let force_cache_op = *FORCE_IMPORT_CACHE_OP
+-                    .get_or_init(|| std::env::var_os("X1E_FORCE_IMPORT_CACHE_OP").is_some());
+-                let mut imp_flags = visibility_flags::EXTERNAL_SHARED;
+-                if !is_compressed {
+-                    imp_flags |= visibility_flags::SCANOUT_COMPATIBLE;
+-                }
+-                if !self.owned_is_coherent() || force_cache_op {
+-                    imp_flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+-                        | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+-                }
+-                let bpp = metal_plan::bytes_per_pixel_gmem(req.pixel_format);
+-                if req.width > 0
++                Some(u)
++            } else {
++                if req.layout == native_metal_schema::ImageLayout::Tiled6_3 as u16
++                    && req.width > 0
+                     && req.height > 0
+-                    && bpp > 0
+-                    && req.stride_bytes > 0
+-                    && (req.stride_bytes & 63) == 0
+                 {
+-                    let aligned_w = ((req.width + 15) / 16) * 16;
+-                    let aligned_h = ((req.height + 3) / 4) * 4;
+-                    let req_row = u64::from(aligned_w).saturating_mul(u64::from(bpp));
+-                    let req_bytes = u64::from(req.stride_bytes).saturating_mul(u64::from(aligned_h));
+-                    if u64::from(req.stride_bytes) >= req_row && aligned_sz >= req_bytes {
+-                        imp_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+-                    }
+-                }
+-                (
+-                    imp_rep.handle,
+-                    Some(host_addr as *mut u8),
+-                    None,
+-                    true,
+-                    CoherencyMode::HostImportExplicitMaint,
+-                    imp_flags,
+-                )
+-            } else {
+-                // Phase 3 Layer 3/5: Strictly validate owned UBWC 4.0 (1x/2x/4x MSAA) and TILE6_3 surfaces
+-                // BEFORE allocating kernel BO (#228.2).
+-                let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+-                    let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
+-                        metal_plan::compute_ubwc4_layout(
++                    let ok = [1u32, 2u32, 4u32].into_iter().any(|s| {
++                        metal_plan::compute_tiled63_layout(
+                             req.width,
+                             req.height,
+                             req.pixel_format,
+                             s,
+                             1,
+-                            1,
+                         )
+-                        .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
+-                    }) else {
++                        .is_some_and(|t| {
++                            req.stride_bytes >= t.pixel_pitch
++                                && (req.stride_bytes % t.pitch_align_bytes) == 0
++                                && aligned_sz >= t.total_bo_bytes
++                        })
++                    });
++                    if !ok {
+                         return Err(XnuAdrenoError::InvalidArgument(
+-                            "UBWC 4.0 surface dimensions/stride/size do not match A740 macrotile layout",
++                            "TILE6_3 surface stride_bytes or size_bytes does not match A740 macrotile layout",
+                         ));
+-                    };
+-                    Some(u)
+-                } else {
+-                    if req.layout == native_metal_schema::ImageLayout::Tiled6_3 as u16
+-                        && req.width > 0
+-                        && req.height > 0
+-                    {
+-                        let ok = [1u32, 2u32, 4u32].into_iter().any(|s| {
+-                            metal_plan::compute_tiled63_layout(
+-                                req.width,
+-                                req.height,
+-                                req.pixel_format,
+-                                s,
+-                                1,
+-                            )
+-                            .is_some_and(|t| {
+-                                req.stride_bytes >= t.pixel_pitch
+-                                    && (req.stride_bytes % t.pitch_align_bytes) == 0
+-                                    && aligned_sz >= t.total_bo_bytes
+-                            })
+-                        });
+-                        if !ok {
+-                            return Err(XnuAdrenoError::InvalidArgument(
+-                                "TILE6_3 surface stride_bytes or size_bytes does not match A740 macrotile layout",
+-                            ));
+-                        }
+-                    }
+-                    None
+-                };
+-
+-                let align_log2 = align.trailing_zeros().clamp(12, 24);
+-                let alloc_req = NativeAdrenoAbiBoAlloc {
+-                    bytes: aligned_sz,
+-                    align_log2,
+-                    contiguous: 0,
+-                };
+-                let mut alloc_rep = NativeAdrenoAbiBoAllocReply::default();
+-                self.transport.call_tunnel(
+-                    method::BO_ALLOC,
+-                    as_bytes(&alloc_req),
+-                    as_bytes_mut(&mut alloc_rep),
+-                )?;
+-                let cmap_req = NativeAdrenoAbiBoCpuMap {
+-                    handle: alloc_rep.handle,
+-                };
+-                let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
+-                if let Err(e) = self.transport.call_tunnel(
+-                    method::BO_CPU_MAP,
+-                    as_bytes(&cmap_req),
+-                    as_bytes_mut(&mut cmap_rep),
+-                ) {
+-                    self.cleanup_or_quarantine_alloc_bo(req.kind, alloc_rep.handle, None, None, None);
+-                    return Err(e);
+-                }
+-                let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
+-                    Ok(v) => v,
+-                    Err(e) => {
+-                        self.cleanup_or_quarantine_alloc_bo(
+-                            req.kind,
+-                            alloc_rep.handle,
+-                            Some(cmap_rep.token),
+-                            None,
+-                            None,
+-                        );
+-                        return Err(e);
+-                    }
+-                };
+-                if ptr.is_null() || (mapped_len as u64) < aligned_sz {
+-                    self.cleanup_or_quarantine_alloc_bo(
+-                        req.kind,
+-                        alloc_rep.handle,
+-                        Some(cmap_rep.token),
+-                        if ptr.is_null() { None } else { Some(ptr) },
+-                        None,
+-                    );
+-                    return Err(XnuAdrenoError::InvalidArgument(
+-                        "map_cpu_view returned mapping smaller than BO size",
+-                    ));
+-                }
+-                if let Some(u) = ubwc_layout {
+-                    // Initialize UBWC 4.0 flag plane to say that no block is compressed so even an
+-                    // uncleared texture never decodes stale metadata garbage.
+-                    let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+-                    if !ptr.is_null() && flag_len > 0 {
+-                        unsafe {
+-                            core::ptr::write_bytes(
+-                                ptr,
+-                                metal_plan::ubwc_uncompressed_byte(),
+-                                flag_len,
+-                            );
+-                        }
+                     }
+                 }
+-                let coherent = self.owned_is_coherent();
+-                let mode = if coherent {
+-                    CoherencyMode::OwnedCoherent
+-                } else {
+-                    CoherencyMode::NonCoherent
+-                };
+-                // Block-compressed (BC1-BC7) surfaces are never render targets: no GMEM, no scanout.
+-                let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
+-                let mut flags = if is_compressed {
+-                    0
+-                } else {
+-                    visibility_flags::GMEM_APPROVED_BY_BACKEND
+-                };
+-                if ubwc_layout.is_some() {
+-                    // Owned GPU-private UBWC 4.0 surface: approved for UBWC, NOT directly scanout-compatible
+-                    // (GopFramebuffer scanout is linear BGRA8 and requires A2D UBWC_4 -> LINEAR decompress).
+-                    flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+-                } else if !is_compressed && req.layout == native_metal_schema::ImageLayout::Linear as u16 {
+-                    flags |= visibility_flags::SCANOUT_COMPATIBLE;
+-                }
+-                if !coherent {
+-                    flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+-                        | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+-                }
+-                (alloc_rep.handle, Some(ptr), Some(cmap_rep.token), false, mode, flags)
++                None
+             };
+ 
+-        let iova = match self.alloc_iova(aligned_sz, align) {
+-            Ok(va) => va,
+-            Err(e) => {
+-                self.cleanup_or_quarantine_alloc_bo(req.kind, handle, cpu_token, cpu_ptr, None);
+-                return Err(e);
++            if let Some(u) = ubwc_layout {
++                ubwc_flag_bytes = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+             }
+-        };
+-        let want_gpu_ro =
+-            is_imported && (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
++        }
++        let iova = self.alloc_iova(aligned_sz, align)?;
+         static FORCE_IMPORT_NC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         let force_import_nc = *FORCE_IMPORT_NC
+             .get_or_init(|| std::env::var_os("X1E_FORCE_IMPORT_CACHE_OP").is_some());
+-        let writeback = u32::from((!is_imported || !force_import_nc) && self.owned_is_coherent());
+-        let shareability = if writeback != 0 {
+-            map_perm::SHARE_INNER
+-        } else {
+-            map_perm::SHARE_OUTER
+-        };
+-        let mut mapped_permissions = if want_gpu_ro {
+-            map_perm::READ
+-        } else {
+-            map_perm::READ | map_perm::WRITE
+-        };
+-        let mut map_req = NativeAdrenoAbiBoMap {
+-            handle,
++        Ok(PreparedAlloc {
++            req: *req,
+             iova,
+-            permissions: mapped_permissions,
+-            writeback,
+-            shareability,
+-            reserved: 0,
+-        };
+-        let mut map_rep = NativeAdrenoAbiBoMapReply::default();
+-        const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+-        let mut map_res = self
+-            .transport
+-            .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+-        if matches!(
+-            map_res,
+-            Err(XnuAdrenoError::IoKitError {
+-                method: method::BO_MAP,
+-                status: K_IORETURN_BAD_ARGUMENT,
+-            })
+-        ) && want_gpu_ro
+-        {
+-            // Same-process `NativeAdrenoVm::preflight` aliasClass conflict (overlapping pages
+-            // already mapped RW non-coherent in this process's VM): automatically fall back to RW!
+-            mapped_permissions = map_perm::READ | map_perm::WRITE;
+-            map_req.permissions = mapped_permissions;
+-            map_res = self
+-                .transport
+-                .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+-        }
+-        if let Err(e) = map_res {
+-            self.cleanup_or_quarantine_alloc_bo(
+-                req.kind,
+-                handle,
+-                cpu_token,
+-                cpu_ptr,
+-                Some((iova, aligned_sz)),
+-            );
++            aligned_sz,
++            align,
++            as_generation: self.address_space_generation,
++            writeback: (req.external_handle.is_none() || !force_import_nc) && self.owned_is_coherent(),
++            ubwc_flag_bytes,
++        })
++    }
++
++    /// The last step of an allocation, see `prepare_alloc`.
++    pub fn finish_alloc(
++        &mut self,
++        prepared: PreparedAlloc,
++        opened: OpenedBo,
++    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
++        self.last_failed_rollback_token = None;
++        let PreparedAlloc { ref req, iova, aligned_sz, align, .. } = prepared;
++        let OpenedBo { handle, cpu_token, cpu_ptr, mapped_iova, mapped_permissions, error } = opened;
++        if let Some(e) = error {
++            if handle != 0 {
++                // The kernel would not take the buffer back. Its range stays reserved until it does.
++                self.cleanup_or_quarantine_alloc_bo(req.kind, handle, cpu_token, cpu_ptr, Some((iova, aligned_sz)));
++            } else {
++                self.iova_alloc.free(iova, aligned_sz);
++            }
+             return Err(e);
+         }
++        if prepared.as_generation != self.address_space_generation {
++            // The device was lost meanwhile. The buffer belongs to the time before; an allocation that starts now is fine.
++            let ptr = if req.external_handle.is_some() { None } else { cpu_ptr };
++            self.cleanup_or_quarantine_alloc_bo(req.kind, handle, cpu_token, ptr, Some((iova, aligned_sz)));
++            return Err(XnuAdrenoError::GpuFault { faults_before: self.last_faults, faults_after: self.last_faults });
++        }
++        let is_imported = req.external_handle.is_some();
++        let is_ubwc = req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16;
++        let (coherency, vis_flags) = if is_imported {
++            // Phase 3 Layer 2: Approve GMEM on imported IOSurfaces ONLY when 64B-stride &
++            // 16x4 fast-resolve padding are strictly satisfied (Mesa tu_clear_blit.cc:5765),
++            // preventing OOB DMA on tight unpadded surfaces (e.g. 3048x2032 stride=12192)
++            // while preserving explicit ARM64 dc cvac / dc civac coherency flags!
++            // Block-compressed (BC1-BC7) surfaces are never scanout candidates.
++            let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
++            // X1E: bidirectional IO-coherency on imported BOs
++            static FORCE_IMPORT_CACHE_OP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++            let force_cache_op = *FORCE_IMPORT_CACHE_OP
++                .get_or_init(|| std::env::var_os("X1E_FORCE_IMPORT_CACHE_OP").is_some());
++            let mut imp_flags = visibility_flags::EXTERNAL_SHARED;
++            if !is_compressed {
++                imp_flags |= visibility_flags::SCANOUT_COMPATIBLE;
++            }
++            if !self.owned_is_coherent() || force_cache_op {
++                imp_flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
++                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
++            }
++            let bpp = metal_plan::bytes_per_pixel_gmem(req.pixel_format);
++            if req.width > 0
++                && req.height > 0
++                && bpp > 0
++                && req.stride_bytes > 0
++                && (req.stride_bytes & 63) == 0
++            {
++                let aligned_w = ((req.width + 15) / 16) * 16;
++                let aligned_h = ((req.height + 3) / 4) * 4;
++                let req_row = u64::from(aligned_w).saturating_mul(u64::from(bpp));
++                let req_bytes = u64::from(req.stride_bytes).saturating_mul(u64::from(aligned_h));
++                if u64::from(req.stride_bytes) >= req_row && aligned_sz >= req_bytes {
++                    imp_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
++                }
++            }
++            (CoherencyMode::HostImportExplicitMaint, imp_flags)
++        } else {
++            let coherent = self.owned_is_coherent();
++            let mode = if coherent {
++                CoherencyMode::OwnedCoherent
++            } else {
++                CoherencyMode::NonCoherent
++            };
++            // Block-compressed (BC1-BC7) surfaces are never render targets: no GMEM, no scanout.
++            let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
++            let mut flags = if is_compressed {
++                0
++            } else {
++                visibility_flags::GMEM_APPROVED_BY_BACKEND
++            };
++            if is_ubwc {
++                // Owned GPU-private UBWC 4.0 surface: approved for UBWC, NOT directly scanout-compatible
++                // (GopFramebuffer scanout is linear BGRA8 and requires A2D UBWC_4 -> LINEAR decompress).
++                flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
++            } else if !is_compressed && req.layout == native_metal_schema::ImageLayout::Linear as u16 {
++                flags |= visibility_flags::SCANOUT_COMPATIBLE;
++            }
++            if !coherent {
++                flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
++                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
++            }
++            (mode, flags)
++        };
+ 
+         let ro_scanout_flag = if metal_plan::is_compressed_format(req.pixel_format) {
+             0
+@@ -3069,7 +2936,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+         let descriptor = NmResourceDescriptor {
+             token,
+             gpu_addr: NmGpuAddress {
+-                va: map_rep.iova,
++                va: mapped_iova,
+                 address_space_generation: self.address_space_generation,
+                 size_bytes: aligned_sz,
+                 align_bytes: align as u32,
+@@ -3093,18 +2960,273 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+             XnuBo {
+                 token,
+                 handle,
+-                iova: map_rep.iova,
++                iova: mapped_iova,
+                 size_bytes: aligned_sz,
+                 as_generation: self.address_space_generation,
+                 cpu_ptr,
+                 cpu_token,
+                 is_imported,
+                 descriptor,
++                writers: None,
+             },
+         );
+         Ok(descriptor)
+     }
+ 
++    /// Takes a buffer out of the backend to free it in three steps like `prepare_alloc`. Its address range stays
++    /// reserved until `finish_free`, so nothing can be mapped there before the kernel has removed the old mapping.
++    /// None if the buffer is unknown, smaller than `min_bytes`, being written, or an earlier attempt failed: `free_bo`
++    /// deals with these.
++    pub fn begin_free(&mut self, token: NmResourceToken, min_bytes: u64) -> Option<ClosingBo> {
++        let bo = self.bos.get(&token.id)?;
++        if bo.token != token || bo.size_bytes < min_bytes || bo.is_being_written() {
++            return None;
++        }
++        self.bos.remove(&token.id).map(ClosingBo)
++    }
++
++    /// Whether the kernel freed the buffer. If not, the backend has it again, and `free_bo` can try later.
++    pub fn finish_free(&mut self, mut closing: ClosingBo, freed: bool) -> bool {
++        if freed {
++            self.iova_alloc.free(closing.0.iova, closing.0.size_bytes);
++        } else {
++            // The CPU mapping is gone either way, as after `free_bo`.
++            closing.0.cpu_ptr = None;
++            closing.0.cpu_token = None;
++            self.bos.insert(closing.0.token.id, closing.0);
++        }
++        freed
++    }
++
++    /// Puts back a buffer that `begin_free` took out, untouched.
++    pub fn cancel_free(&mut self, closing: ClosingBo) {
++        self.bos.insert(closing.0.token.id, closing.0);
++    }
++}
++
++/// The memory of a compressed texture and what it holds when new: no block compressed, all pixels zero. The buffer is
++/// not freed as long as this exists.
++#[must_use]
++pub struct UbwcFreshContents {
++    ptr: *mut u8,
++    flag_len: usize,
++    total_len: usize,
++    clean: bool,
++    writers: std::sync::Arc<std::sync::atomic::AtomicU32>,
++}
++
++impl Drop for UbwcFreshContents {
++    fn drop(&mut self) {
++        self.writers.fetch_sub(1, Ordering::Release);
++    }
++}
++
++impl UbwcFreshContents {
++    /// Before the GPU or anyone else uses the texture.
++    pub fn write(self) {
++        if self.ptr.is_null() || self.flag_len == 0 {
++            return;
++        }
++        unsafe {
++            core::ptr::write_bytes(self.ptr, metal_plan::ubwc_uncompressed_byte(), self.flag_len);
++            core::ptr::write_bytes(self.ptr.add(self.flag_len), 0, self.total_len - self.flag_len);
++        }
++        if self.clean {
++            arm64_clean_dcache_range(self.ptr, self.total_len);
++        }
++    }
++}
++
++/// See `XnuAdrenoBackend::prepare_alloc`.
++pub struct PreparedAlloc {
++    req: ResourceAllocRequest,
++    iova: u64,
++    aligned_sz: u64,
++    align: u64,
++    as_generation: u64,
++    writeback: bool,
++    ubwc_flag_bytes: usize,
++}
++
++/// What the kernel made of a [`PreparedAlloc`]. After an error, `handle` is 0 unless the buffer could not be freed.
++pub struct OpenedBo {
++    handle: u64,
++    cpu_token: Option<u32>,
++    cpu_ptr: Option<*mut u8>,
++    mapped_iova: u64,
++    mapped_permissions: u32,
++    error: Option<XnuAdrenoError>,
++}
++
++/// A buffer between `begin_free` and `finish_free`.
++pub struct ClosingBo(XnuBo);
++
++impl ClosingBo {
++    pub fn token(&self) -> NmResourceToken {
++        self.0.token
++    }
++}
++
++/// Removes the CPU view, then frees the buffer. Returns the CPU token and pointer that are left if the kernel refuses.
++fn close_raw_bo<T: XnuAdrenoTransport>(
++    transport: &mut T,
++    handle: u64,
++    cpu_token: Option<u32>,
++    cpu_ptr: Option<*mut u8>,
++) -> Option<(u32, *mut u8)> {
++    if let Some(tok) = cpu_token.filter(|&t| t != 0) {
++        if let Some(ptr) = cpu_ptr.filter(|p| !p.is_null()) {
++            if transport.unmap_cpu_view(tok, ptr).is_err() {
++                return Some((tok, ptr));
++            }
++        }
++        let unmap_req = NativeAdrenoAbiBoCpuUnmap { handle, token: tok, reserved: 0 };
++        if transport.call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []).is_err() {
++            return Some((tok, core::ptr::null_mut()));
++        }
++    }
++    let free_req = NativeAdrenoAbiBoFree { handle };
++    match transport.call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []) {
++        Ok(_) => None,
++        Err(_) => Some((0, core::ptr::null_mut())),
++    }
++}
++
++/// The kernel calls that free a buffer, see `XnuAdrenoBackend::begin_free`. Failing to remove the CPU view does not stop
++/// it, as in `free_bo`.
++pub fn close_bo<T: XnuAdrenoTransport>(transport: &mut T, closing: &ClosingBo) -> bool {
++    let bo = &closing.0;
++    if let Some(token) = bo.cpu_token {
++        if let Some(ptr) = bo.cpu_ptr {
++            let _ = transport.unmap_cpu_view(token, ptr);
++        }
++        let unmap_req = NativeAdrenoAbiBoCpuUnmap { handle: bo.handle, token, reserved: 0 };
++        let _ = transport.call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
++    }
++    let free_req = NativeAdrenoAbiBoFree { handle: bo.handle };
++    transport.call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []).is_ok()
++}
++
++/// The kernel calls of an allocation or import, see `XnuAdrenoBackend::prepare_alloc`.
++pub fn open_bo<T: XnuAdrenoTransport>(transport: &mut T, prepared: &PreparedAlloc) -> OpenedBo {
++    let req = &prepared.req;
++    let mut opened = OpenedBo {
++        handle: 0,
++        cpu_token: None,
++        cpu_ptr: None,
++        mapped_iova: 0,
++        mapped_permissions: 0,
++        error: None,
++    };
++    let result = open_bo_steps(transport, prepared, &mut opened);
++    if let Err(e) = result {
++        opened.error = Some(e);
++        if opened.handle != 0 {
++            // The CPU address of an import belongs to its owner.
++            let ptr = if req.external_handle.is_some() { None } else { opened.cpu_ptr };
++            match close_raw_bo(transport, opened.handle, opened.cpu_token, ptr) {
++                None => opened.handle = 0,
++                Some((token, ptr)) => {
++                    opened.cpu_token = Some(token).filter(|&t| t != 0);
++                    opened.cpu_ptr = Some(ptr).filter(|p| !p.is_null());
++                }
++            }
++        }
++    }
++    opened
++}
++
++fn open_bo_steps<T: XnuAdrenoTransport>(
++    transport: &mut T,
++    prepared: &PreparedAlloc,
++    opened: &mut OpenedBo,
++) -> Result<(), XnuAdrenoError> {
++    let req = &prepared.req;
++    let aligned_sz = prepared.aligned_sz;
++    if let Some(host_addr) = req.external_handle {
++        let imp_req = NativeAdrenoAbiBoImport { address: host_addr, bytes: aligned_sz };
++        let mut imp_rep = NativeAdrenoAbiBoAllocReply::default();
++        transport.call_tunnel(method::BO_IMPORT, as_bytes(&imp_req), as_bytes_mut(&mut imp_rep))?;
++        opened.handle = imp_rep.handle;
++        opened.cpu_ptr = Some(host_addr as *mut u8);
++    } else {
++        let alloc_req = NativeAdrenoAbiBoAlloc {
++            bytes: aligned_sz,
++            align_log2: prepared.align.trailing_zeros().clamp(12, 24),
++            contiguous: 0,
++        };
++        let mut alloc_rep = NativeAdrenoAbiBoAllocReply::default();
++        transport.call_tunnel(method::BO_ALLOC, as_bytes(&alloc_req), as_bytes_mut(&mut alloc_rep))?;
++        opened.handle = alloc_rep.handle;
++        let cmap_req = NativeAdrenoAbiBoCpuMap { handle: alloc_rep.handle };
++        let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
++        transport.call_tunnel(method::BO_CPU_MAP, as_bytes(&cmap_req), as_bytes_mut(&mut cmap_rep))?;
++        opened.cpu_token = Some(cmap_rep.token);
++        let (ptr, mapped_len) = transport.map_cpu_view(cmap_rep.token)?;
++        opened.cpu_ptr = Some(ptr).filter(|p| !p.is_null());
++        if ptr.is_null() || (mapped_len as u64) < aligned_sz {
++            return Err(XnuAdrenoError::InvalidArgument(
++                "map_cpu_view returned mapping smaller than BO size",
++            ));
++        }
++        if prepared.ubwc_flag_bytes > 0 {
++            // Initialize UBWC 4.0 flag plane to say that no block is compressed so even an
++            // uncleared texture never decodes stale metadata garbage.
++            unsafe {
++                core::ptr::write_bytes(ptr, metal_plan::ubwc_uncompressed_byte(), prepared.ubwc_flag_bytes);
++            }
++        }
++    }
++
++    let want_gpu_ro = req.external_handle.is_some() && (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
++    let mut map_req = NativeAdrenoAbiBoMap {
++        handle: opened.handle,
++        iova: prepared.iova,
++        permissions: if want_gpu_ro { map_perm::READ } else { map_perm::READ | map_perm::WRITE },
++        writeback: u32::from(prepared.writeback),
++        shareability: if prepared.writeback { map_perm::SHARE_INNER } else { map_perm::SHARE_OUTER },
++        reserved: 0,
++    };
++    let mut map_rep = NativeAdrenoAbiBoMapReply::default();
++    const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
++    let mut map_res = transport.call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
++    if want_gpu_ro
++        && matches!(
++            map_res,
++            Err(XnuAdrenoError::IoKitError { method: method::BO_MAP, status: K_IORETURN_BAD_ARGUMENT })
++        )
++    {
++        // Same-process `NativeAdrenoVm::preflight` aliasClass conflict (overlapping pages
++        // already mapped RW non-coherent in this process's VM): automatically fall back to RW!
++        map_req.permissions = map_perm::READ | map_perm::WRITE;
++        map_res = transport.call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
++    }
++    map_res?;
++    opened.mapped_iova = map_rep.iova;
++    opened.mapped_permissions = map_req.permissions;
++    Ok(())
++}
++
++impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
++    type Error = XnuAdrenoError;
++
++    fn backend_kind(&self) -> BackendKind {
++        BackendKind::XnuAdreno
++    }
++
++    fn address_space_generation(&self) -> u64 {
++        self.address_space_generation
++    }
++
++    fn allocate_or_import(
++        &mut self,
++        req: &ResourceAllocRequest,
++    ) -> Result<NmResourceDescriptor, Self::Error> {
++        let prepared = self.prepare_alloc(req)?;
++        let opened = open_bo(&mut self.transport, &prepared);
++        self.finish_alloc(prepared, opened)
++    }
++
+     fn make_gpu_visible(&mut self, token: NmResourceToken) -> Result<(), Self::Error> {
+         self.make_gpu_visible_range(token, 0, u64::MAX)
+     }
+@@ -3458,6 +3580,200 @@ mod tests {
+         assert_eq!(backend.iova_alloc.free_interval_count(), 1);
+     }
+ 
++    fn plain_request(size: u64) -> ResourceAllocRequest {
++        ResourceAllocRequest {
++            kind: ResourceKind::Buffer as u16,
++            size_bytes: size,
++            align_bytes: 4096,
++            layout: ImageLayout::Linear as u16,
++            pixel_format: PixelFormat::None as u16,
++            width: size as u32,
++            height: 1,
++            stride_bytes: size as u32,
++            visibility: NmVisibilityContract {
++                coherency_mode: CoherencyMode::OwnedCoherent as u32,
++                cpu_access_mask: 3,
++                gpu_access_mask: 3,
++                capability_flags: 0,
++            },
++            external_handle: None,
++        }
++    }
++
++    #[test]
++    fn a_buffer_mapped_before_the_device_was_lost_is_not_taken_over() {
++        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        let free = backend.free_iova_bytes();
++        let prepared = backend.prepare_alloc(&plain_request(4096)).unwrap();
++        let opened = open_bo(backend.transport_mut(), &prepared);
++        backend.transport_mut().faults += 1; // another thread waits for its fence now
++        assert!(matches!(backend.poll_status(), Err(XnuAdrenoError::GpuFault { .. })));
++        assert!(matches!(backend.finish_alloc(prepared, opened), Err(XnuAdrenoError::GpuFault { .. })));
++        assert!(backend.take_last_failed_rollback_token().is_none());
++        assert_eq!(backend.transport().live_bo_count(), 0);
++        assert_eq!(backend.transport().live_cpu_token_count(), 0);
++        assert_eq!(backend.free_iova_bytes(), free);
++        let again = backend.allocate_or_import(&plain_request(4096)).unwrap();
++        assert_eq!(u64::from(again.token.generation), backend.address_space_generation());
++    }
++
++    #[test]
++    fn a_buffer_is_not_freed_while_its_first_contents_are_written() {
++        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        let (w, h, format) = (256, 256, PixelFormat::Bgra8Unorm as u16);
++        let u = metal_plan::compute_ubwc4_layout(w, h, format, 1, 1, 1).unwrap();
++        let mut request = plain_request(u.total_bo_bytes);
++        request.kind = ResourceKind::Texture2D as u16;
++        request.layout = ImageLayout::Ubwc4 as u16;
++        (request.pixel_format, request.width, request.height, request.stride_bytes) = (format, w, h, u.pixel_pitch);
++        let token = backend.allocate_or_import(&request).unwrap().token;
++        let fresh = backend.ubwc_fresh_contents(token, w, h, format, 1, u.pixel_pitch).unwrap();
++        assert!(backend.begin_free(token, 0).is_none());
++        assert!(backend.free_bo(token).is_err());
++        assert_eq!(backend.transport().live_bo_count(), 1);
++        fresh.write();
++        // One that is not used does not keep the buffer either.
++        drop(backend.ubwc_fresh_contents(token, w, h, format, 1, u.pixel_pitch).unwrap());
++        backend.free_bo(token).unwrap();
++        assert_eq!(backend.transport().live_bo_count(), 0);
++    }
++
++    #[test]
++    fn a_failed_rollback_is_retried_only_by_the_owner_of_its_token() {
++        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        let free = backend.free_iova_bytes();
++        backend.transport_mut().fail_too = vec![method::BO_MAP, method::BO_FREE];
++        assert!(backend.allocate_or_import(&plain_request(4096)).is_err());
++        let token = backend.take_last_failed_rollback_token().unwrap();
++        backend.transport_mut().fail_too.clear();
++        backend.retry_quarantined_raw_bos(); // as before every other retry
++        backend.free_bo(token).expect("the owner learns that the buffer is free");
++        assert_eq!(backend.transport().live_bo_count(), 0);
++        assert_eq!(backend.free_iova_bytes(), free);
++    }
++
++    /// Allocations and frees whose three steps are interleaved, as by several threads, while kernel calls fail at
++    /// random. No two buffers may share addresses at any time, and in the end nothing is left in the kernel.
++    #[test]
++    fn interleaved_steps_leak_nothing_and_never_share_addresses() {
++        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
++        let mut next = move |n: u64| {
++            rng ^= rng << 13;
++            rng ^= rng >> 7;
++            rng ^= rng << 17;
++            rng % n
++        };
++        let mut transport = MockXnuTransport::default();
++        transport.va_size_override = Some(256 * 1024);
++        let mut backend = XnuAdrenoBackend::new(transport, 1).unwrap();
++        let mut memory = vec![0u8; 64 * 1024];
++        let host = (memory.as_mut_ptr() as u64 + 4095) & !4095;
++        let (mut opening, mut opened, mut live, mut closing) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
++        let mut retry: Vec<NmResourceToken> = Vec::new();
++        for _ in 0..20_000 {
++            backend.transport_mut().fail_method = match next(12) {
++                0 => Some(method::BO_ALLOC),
++                1 => Some(method::BO_IMPORT),
++                2 => Some(method::BO_CPU_MAP),
++                3 => Some(method::BO_MAP),
++                4 => Some(method::BO_FREE),
++                5 => Some(method::BO_CPU_UNMAP),
++                _ => None,
++            };
++            backend.transport_mut().fail_too = if next(8) == 0 { vec![method::BO_FREE] } else { Vec::new() };
++            if next(200) == 0 {
++                backend.transport_mut().faults += 1;
++                assert!(backend.poll_status().is_err());
++            }
++            backend.retry_quarantined_raw_bos();
++            match next(6) {
++                0 => {
++                    let size = 4096 * (1 + next(6));
++                    let req = ResourceAllocRequest {
++                        kind: ResourceKind::Buffer as u16,
++                        size_bytes: size,
++                        align_bytes: 4096,
++                        layout: ImageLayout::Linear as u16,
++                        pixel_format: PixelFormat::None as u16,
++                        width: size as u32,
++                        height: 1,
++                        stride_bytes: size as u32,
++                        visibility: NmVisibilityContract {
++                            coherency_mode: CoherencyMode::OwnedCoherent as u32,
++                            cpu_access_mask: 3,
++                            gpu_access_mask: 3,
++                            capability_flags: 0,
++                        },
++                        external_handle: (next(3) == 0).then_some(host),
++                    };
++                    if let Ok(p) = backend.prepare_alloc(&req) {
++                        opening.push(p);
++                    }
++                }
++                1 if !opening.is_empty() => {
++                    let p = opening.swap_remove(next(opening.len() as u64) as usize);
++                    let o = open_bo(backend.transport_mut(), &p);
++                    opened.push((p, o));
++                }
++                2 if !opened.is_empty() => {
++                    let (p, o) = opened.swap_remove(next(opened.len() as u64) as usize);
++                    match backend.finish_alloc(p, o) {
++                        Ok(d) => {
++                            let end = |d: &NmResourceDescriptor| d.gpu_addr.va + d.gpu_addr.size_bytes;
++                            assert_eq!(u64::from(d.token.generation), backend.address_space_generation());
++                            assert!(live.iter().all(|l: &NmResourceDescriptor| end(l) <= d.gpu_addr.va || end(&d) <= l.gpu_addr.va));
++                            live.push(d);
++                        }
++                        Err(_) => retry.extend(backend.take_last_failed_rollback_token()),
++                    }
++                }
++                3 if !live.is_empty() => {
++                    let d = live.swap_remove(next(live.len() as u64) as usize);
++                    let c = backend.begin_free(d.token, 0).unwrap();
++                    assert!(backend.begin_free(d.token, 0).is_none());
++                    if next(8) == 0 {
++                        backend.cancel_free(c);
++                        live.push(d);
++                    } else {
++                        closing.push((d, c));
++                    }
++                }
++                4 if !closing.is_empty() => {
++                    let (d, c) = closing.swap_remove(next(closing.len() as u64) as usize);
++                    let freed = close_bo(backend.transport_mut(), &c);
++                    if !backend.finish_free(c, freed) {
++                        retry.push(d.token);
++                    }
++                }
++                5 => retry.retain(|t| backend.free_bo(*t).is_err()),
++                _ => {}
++            }
++        }
++        backend.transport_mut().fail_method = None;
++        backend.transport_mut().fail_too.clear();
++        for p in opening {
++            let o = open_bo(backend.transport_mut(), &p);
++            opened.push((p, o));
++        }
++        for (p, o) in opened {
++            match backend.finish_alloc(p, o) {
++                Ok(d) => live.push(d),
++                Err(_) => retry.extend(backend.take_last_failed_rollback_token()),
++            }
++        }
++        for (_, c) in closing {
++            let freed = close_bo(backend.transport_mut(), &c);
++            assert!(backend.finish_free(c, freed));
++        }
++        for t in live.iter().map(|d| d.token).chain(retry) {
++            backend.free_bo(t).unwrap();
++        }
++        assert_eq!(backend.transport().live_bo_count(), 0);
++        assert_eq!(backend.transport().live_cpu_token_count(), 0);
++        assert_eq!(backend.free_iova_bytes(), 256 * 1024);
++        assert_eq!(backend.iova_alloc.free_interval_count(), 1);
++    }
++
+     #[test]
+     fn p1_2_quarantines_iova_when_bo_free_fails() {
+         let mut transport = MockXnuTransport::default();
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -80,6 +80,44 @@ pub trait XnuAdrenoTransport: Send {
+     fn unmap_status_page(&mut self, _ptr: *const NativeAdrenoSharedStatus) {}
+ }
+ 
++/// Stands in for `iokit::RawTunnel` in builds without IOKit: calls the mock kernel of a backend past its owner. A test
++/// sets `before` to act at the moment of a call as another thread would. One thread only.
++#[derive(Clone, Copy)]
++pub struct MockTunnel(pub *mut MockXnuTransport);
++
++// SAFETY: see above, tests make one and use it in one thread.
++unsafe impl Send for MockTunnel {}
++unsafe impl Sync for MockTunnel {}
++
++type MockHook = Box<dyn FnMut(u32)>;
++
++thread_local! {
++    static BEFORE_CALL: core::cell::RefCell<Option<MockHook>> = const { core::cell::RefCell::new(None) };
++}
++
++impl MockTunnel {
++    pub fn before(hook: Option<MockHook>) {
++        BEFORE_CALL.with(|h| *h.borrow_mut() = hook);
++    }
++}
++
++impl XnuAdrenoTransport for MockTunnel {
++    fn call_tunnel(&mut self, abi_method: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
++        // The hook may come here again through the device, so it is not in place meanwhile.
++        if let Some(mut hook) = BEFORE_CALL.with(|h| h.borrow_mut().take()) {
++            hook(abi_method);
++            BEFORE_CALL.with(|h| *h.borrow_mut() = Some(hook));
++        }
++        unsafe { &mut *self.0 }.call_tunnel(abi_method, input, output)
++    }
++    fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
++        unsafe { &mut *self.0 }.map_cpu_view(token)
++    }
++    fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
++        unsafe { &mut *self.0 }.unmap_cpu_view(token, addr)
++    }
++}
++
+ // ============================================================================
+ // Real macOS / XNU IOKit Transport (`AGXAccelerator` open type 0x4147)
+ // ============================================================================
+@@ -393,65 +431,62 @@ pub mod iokit {
+         }
+     }
+ 
+-    impl XnuAdrenoTransport for IoKitAdrenoTransport {
+-        fn supports_submit(&self) -> bool {
+-            !self.is_mailbox()
+-        }
++    /// A connection in `Tunnel` mode without the state of its owner. The kernel client accepts calls from several
++    /// threads, so this can allocate, map and free while another thread submits. The owner must outlive it.
++    #[derive(Clone, Copy)]
++    pub struct RawTunnel {
++        pub connect: IoConnect,
++        pub selector: u32,
++    }
+ 
++    impl XnuAdrenoTransport for RawTunnel {
+         fn call_tunnel(
+             &mut self,
+             abi_method: u32,
+             input: &[u8],
+             output: &mut [u8],
+         ) -> Result<usize, XnuAdrenoError> {
+-            match &mut self.channel {
+-                TransportChannel::Mailbox { base, seq, poisoned } => {
+-                    Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
++            let total_len = 8 + input.len();
++            let mut stack_buf = [0u8; 4096];
++            let mut heap_buf: Vec<u8>;
++            let send_slice: &[u8] = if total_len <= stack_buf.len() {
++                stack_buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
++                stack_buf[4..8].copy_from_slice(&abi_method.to_le_bytes());
++                if !input.is_empty() {
++                    stack_buf[8..total_len].copy_from_slice(input);
+                 }
+-                TransportChannel::Tunnel { selector } => {
+-                    let total_len = 8 + input.len();
+-                    let mut stack_buf = [0u8; 4096];
+-                    let mut heap_buf: Vec<u8>;
+-                    let send_slice: &[u8] = if total_len <= stack_buf.len() {
+-                        stack_buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+-                        stack_buf[4..8].copy_from_slice(&abi_method.to_le_bytes());
+-                        if !input.is_empty() {
+-                            stack_buf[8..total_len].copy_from_slice(input);
+-                        }
+-                        &stack_buf[..total_len]
+-                    } else {
+-                        heap_buf = Vec::with_capacity(total_len);
+-                        heap_buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+-                        heap_buf.extend_from_slice(&abi_method.to_le_bytes());
+-                        heap_buf.extend_from_slice(input);
+-                        &heap_buf
+-                    };
++                &stack_buf[..total_len]
++            } else {
++                heap_buf = Vec::with_capacity(total_len);
++                heap_buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
++                heap_buf.extend_from_slice(&abi_method.to_le_bytes());
++                heap_buf.extend_from_slice(input);
++                &heap_buf
++            };
+ 
+-                    let mut out_len = output.len();
+-                    let (out_ptr, out_len_ptr) = if out_len == 0 {
+-                        (core::ptr::null_mut(), core::ptr::null_mut())
+-                    } else {
+-                        (output.as_mut_ptr(), &mut out_len as *mut usize)
+-                    };
+-                    let kr: IoReturn = unsafe {
+-                        IOConnectCallStructMethod(
+-                            self.connect,
+-                            *selector,
+-                            send_slice.as_ptr(),
+-                            send_slice.len(),
+-                            out_ptr,
+-                            out_len_ptr,
+-                        )
+-                    };
+-                    if kr != KERN_SUCCESS {
+-                        return Err(XnuAdrenoError::IoKitError {
+-                            method: abi_method,
+-                            status: kr,
+-                        });
+-                    }
+-                    Ok(out_len)
+-                }
++            let mut out_len = output.len();
++            let (out_ptr, out_len_ptr) = if out_len == 0 {
++                (core::ptr::null_mut(), core::ptr::null_mut())
++            } else {
++                (output.as_mut_ptr(), &mut out_len as *mut usize)
++            };
++            let kr: IoReturn = unsafe {
++                IOConnectCallStructMethod(
++                    self.connect,
++                    self.selector,
++                    send_slice.as_ptr(),
++                    send_slice.len(),
++                    out_ptr,
++                    out_len_ptr,
++                )
++            };
++            if kr != KERN_SUCCESS {
++                return Err(XnuAdrenoError::IoKitError {
++                    method: abi_method,
++                    status: kr,
++                });
+             }
++            Ok(out_len)
+         }
+ 
+         fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+@@ -488,6 +523,36 @@ pub mod iokit {
+             }
+             Ok(())
+         }
++    }
++
++    impl XnuAdrenoTransport for IoKitAdrenoTransport {
++        fn supports_submit(&self) -> bool {
++            !self.is_mailbox()
++        }
++
++        fn call_tunnel(
++            &mut self,
++            abi_method: u32,
++            input: &[u8],
++            output: &mut [u8],
++        ) -> Result<usize, XnuAdrenoError> {
++            match &mut self.channel {
++                TransportChannel::Mailbox { base, seq, poisoned } => {
++                    Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
++                }
++                TransportChannel::Tunnel { selector } => {
++                    RawTunnel { connect: self.connect, selector: *selector }.call_tunnel(abi_method, input, output)
++                }
++            }
++        }
++
++        fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
++            RawTunnel { connect: self.connect, selector: 0 }.map_cpu_view(token)
++        }
++
++        fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
++            RawTunnel { connect: self.connect, selector: 0 }.unmap_cpu_view(token, addr)
++        }
+ 
+         fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
+             let mut addr: MachVmAddress = 0;
+@@ -572,6 +637,12 @@ pub struct MockXnuTransport {
+     pub params_flags: u32,
+     pub va_size_override: Option<u64>,
+     pub fail_method: Option<u32>,
++    /// Fail as well, for a cleanup that fails after the call that made it necessary.
++    pub fail_too: Vec<u32>,
++    /// Every method called, readable after the transport is gone.
++    pub calls: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
++    /// How many `WAIT_FENCE` calls run out before the GPU is done.
++    pub busy_waits: u32,
+     pub fail_map_cpu_view: bool,
+     /// When true, mirrors UniXNU `NativeAdrenoVm::preflight` (`aliasClass` check): rejects
+     /// `BO_MAP` with `kIOReturnBadArgument` (`-536_870_206`) if another live imported BO covers
+@@ -626,6 +697,9 @@ impl Default for MockXnuTransport {
+             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+             va_size_override: None,
+             fail_method: None,
++            fail_too: Vec::new(),
++            calls: Default::default(),
++            busy_waits: 0,
+             fail_map_cpu_view: false,
+             enforce_import_alias_class: false,
+             last_mapped_permissions: None,
+@@ -698,7 +772,8 @@ impl XnuAdrenoTransport for MockXnuTransport {
+         input: &[u8],
+         output: &mut [u8],
+     ) -> Result<usize, XnuAdrenoError> {
+-        if self.fail_method == Some(abi_method) {
++        self.calls.lock().unwrap().push(abi_method);
++        if self.fail_method == Some(abi_method) || self.fail_too.contains(&abi_method) {
+             return Err(XnuAdrenoError::IoKitError {
+                 method: abi_method,
+                 status: -536_870_212, // kIOReturnError
+@@ -1199,6 +1274,13 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                 if req.fence >= self.next_fence {
+                     return Err(XnuAdrenoError::InvalidArgument("unknown future fence"));
+                 }
++                if self.busy_waits > 0 {
++                    self.busy_waits -= 1;
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: -536_870_186, // kIOReturnTimeout
++                    });
++                }
+                 Ok(0)
+             }
+             method::GET_TIMESTAMP => {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -105,10 +105,8 @@ const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
+ #[allow(dead_code)]
+ const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+ const NM_PM4_LRZ_MAX_SLOTS: usize = 4;
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+ #[repr(C)]
+ #[derive(Debug, Clone, Copy, Default)]
+ struct NmPm4LrzSlot {
+@@ -126,7 +124,6 @@ struct NmPm4LrzSlot {
+     reserved: u32,
+ }
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+ #[repr(C)]
+ #[derive(Debug, Clone, Copy, Default)]
+ struct NmPm4LrzTracker {
+@@ -136,7 +133,6 @@ struct NmPm4LrzTracker {
+     slots: [NmPm4LrzSlot; NM_PM4_LRZ_MAX_SLOTS],
+ }
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+ #[repr(C)]
+ struct NmPm4EmitConfig {
+     max_dwords_per_ib: u32,
+@@ -183,7 +179,6 @@ struct NmPm4Ib2Patch {
+     ib2_word_count: u32,
+ }
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+ #[repr(C)]
+ struct NmPm4SegmentedResult {
+     words: *mut u32,
+@@ -263,7 +258,6 @@ fn emit_failure_detail(rc: i32, batch: &[u8], as_gen: u64, cfg: &NmPm4EmitConfig
+     out
+ }
+ 
+-#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+ /// `NmA740UbwcMipLayout` in `ubwc_a740.h`.
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug, Default)]
+@@ -508,6 +502,16 @@ struct DeviceInner {
+     /// Root BOs destroyed while fences were in flight, freed once `.0` completes. Shaders can reach
+     /// them through `gpuAddress` / `gpuResourceID` without any lease.
+     pending_fence_bo_frees: std::collections::VecDeque<(u64, NmResourceToken)>,
++    /// Buffers that nothing uses any more and that the kernel has yet to free, see `NmV2Device::close_released`.
++    closing: Vec<backend_xnu_adreno::ClosingBo>,
++    /// Those and the ones that a thread is freeing right now without this lock.
++    closing_tokens: Vec<NmResourceToken>,
++    /// Allocate and free without holding this lock. Shared with the device: true while `closing` has entries.
++    unlocked: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
++    /// Shared with the device: true while the kernel has refused to free something and nobody has tried again.
++    has_retries: std::sync::Arc<std::sync::atomic::AtomicBool>,
++    /// A query is retiring: what has to be freed is only written down.
++    only_register: bool,
+     start_time: std::time::Instant,
+     telemetry: DeviceTelemetry,
+     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
+@@ -653,15 +657,6 @@ impl DeviceInner {
+     }
+ }
+ 
+-impl Drop for DeviceInner {
+-    fn drop(&mut self) {
+-        self.drain_fence_bo_frees(u64::MAX);
+-        if let Some((_, tok, _, _)) = self.lrz_scratch_bo.take() {
+-            let _ = self.backend.free_bo(tok);
+-        }
+-    }
+-}
+-
+ impl DeviceInner {
+     fn root_bo_token(&self, tok: NmResourceToken) -> NmResourceToken {
+         self.view_to_root.get(&tok.id).copied().unwrap_or(tok)
+@@ -675,6 +670,40 @@ impl DeviceInner {
+         if !self.pending_bo_free_retries.contains(&tok) {
+             self.pending_bo_free_retries.push(tok);
+         }
++        self.has_retries.store(true, Ordering::Release);
++    }
++
++    /// Frees a buffer that the GPU has finished with, or leaves it to `NmV2Device::close_released`: this runs under
++    /// the lock, also while submitting. False if the kernel refused.
++    fn release_bo(&mut self, tok: NmResourceToken) -> bool {
++        if let Some(has_closing) = &self.unlocked {
++            let min_bytes = if self.only_register { 0 } else { UNLOCKED_MIN_BYTES };
++            if let Some(closing) = self.backend.begin_free(tok, min_bytes) {
++                self.closing.push(closing);
++                self.closing_tokens.push(tok);
++                has_closing.store(true, Ordering::Release);
++                return true;
++            }
++        }
++        self.backend.free_bo(tok).is_ok()
++    }
++
++    /// The receipt that a caller of `nm_v2_resource_destroy_ex` polls for before it lets go of imported memory.
++    fn note_freed(&mut self, tok: NmResourceToken) {
++        let key = ex_root_key(tok);
++        if !self.closing_tokens.contains(&tok) && self.pending_ex_roots.remove(&key) {
++            self.retired_freed_ex_roots.insert(key);
++        }
++    }
++
++    fn finish_closing(&mut self, closing: backend_xnu_adreno::ClosingBo, freed: bool) {
++        let tok = closing.token();
++        self.closing_tokens.retain(|t| *t != tok);
++        if self.backend.finish_free(closing, freed) {
++            self.note_freed(tok);
++        } else {
++            self.queue_failed_bo_free(tok);
++        }
+     }
+ 
+     fn retry_pending_bo_frees(&mut self) {
+@@ -719,7 +748,7 @@ impl DeviceInner {
+             }
+             self.pending_fence_bo_frees.pop_front();
+             self.note_lrz_bo_freed(tok);
+-            if self.backend.free_bo(tok).is_ok() {
++            if self.release_bo(tok) {
+                 self.tiled_sample_counts.remove(&tok.id);
+                 self.ubwc_mips.remove(&tok.id);
+                 self.root_cpu_write_gen.remove(&tok.id);
+@@ -754,8 +783,12 @@ impl DeviceInner {
+     }
+ 
+     fn finish_retired_tokens(&mut self, retired_tokens: Vec<NmResourceToken>) {
+-        self.retry_pending_bo_frees();
+-        self.drain_pending_lrz_bo_frees();
++        if !self.only_register {
++            self.retry_pending_bo_frees();
++            self.drain_pending_lrz_bo_frees();
++        } else if !self.pending_bo_free_retries.is_empty() || !self.pending_lrz_bo_frees.is_empty() {
++            self.has_retries.store(true, Ordering::Release);
++        }
+         for tok in retired_tokens {
+             if self.is_view_token(tok.id) {
+                 self.view_to_root.remove(&tok.id);
+@@ -774,7 +807,7 @@ impl DeviceInner {
+                 } else {
+                     None
+                 };
+-                if self.backend.free_bo(tok).is_ok() {
++                if self.release_bo(tok) {
+                     if let Some((va, sz)) = freed_va {
+                         if va != 0 && sz > 0 {
+                             self.pending_lrz_invalidations.push((va, sz));
+@@ -786,10 +819,7 @@ impl DeviceInner {
+                 self.root_cleaned_cpu_gen.remove(&tok.id);
+                 self.root_dirty_byte_range.remove(&tok.id);
+                     self.cache.remove(tok);
+-                    let key = ex_root_key(tok);
+-                    if self.pending_ex_roots.remove(&key) {
+-                        self.retired_freed_ex_roots.insert(key);
+-                    }
++                    self.note_freed(tok);
+                 } else {
+                     self.queue_failed_bo_free(tok);
+                 }
+@@ -817,6 +847,13 @@ impl DeviceInner {
+         }
+     }
+ 
++    /// `poll_status_page_retire` for a query, which must not wait for the kernel. `ask_for_sweep` has to follow.
++    fn poll_status_page_register(&mut self) {
++        self.only_register = true;
++        self.poll_status_page_retire();
++        self.only_register = false;
++    }
++
+     fn retire_completed_fences_up_to(&mut self, fence_value: u64, fallback_fence: NmFenceToken) {
+         let mut max_per_gen: BTreeMap<(u32, u32, u64), NmFenceToken> = BTreeMap::new();
+         let keys_to_drain: Vec<u64> = self
+@@ -889,13 +926,195 @@ pub struct NmV2Device {
+     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
+     /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
+     pending_cpu_writes: Mutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
++    /// For kernel calls that allocate and free without `inner`. None keeps them inside.
++    tunnel: Option<ActiveTunnel>,
++    has_closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
++    /// What the sweep has freed, and whether that worked, when it could not get `inner` afterwards. A leaf lock like
++    /// `pending_cpu_writes`; the next one with `inner` enters it in the tables.
++    closed: Mutex<Vec<(backend_xnu_adreno::ClosingBo, bool)>>,
++    has_retries: std::sync::Arc<std::sync::atomic::AtomicBool>,
++    /// Asks the owner to call `nm_v2_device_sweep_idle_pools` soon, once until it does.
++    sweep_handler: Mutex<Option<SweepHandler>>,
++    sweep_asked: std::sync::atomic::AtomicBool,
+     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
+     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+     lrz_tracker: Mutex<NmPm4LrzTracker>,
+     inner: Mutex<DeviceInner>,
+ }
+ 
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++type ActiveTunnel = backend_xnu_adreno::transport::iokit::RawTunnel;
++#[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++type ActiveTunnel = backend_xnu_adreno::transport::MockTunnel;
++
++/// None in mailbox mode, where all calls share one page, and with NATIVE_METAL_DISABLE_UNLOCKED_ALLOC=1.
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++fn active_tunnel(backend: &XnuAdrenoBackend<ActiveTransport>) -> Option<ActiveTunnel> {
++    if std::env::var("NATIVE_METAL_DISABLE_UNLOCKED_ALLOC").is_ok_and(|v| !v.is_empty() && v != "0") {
++        return None;
++    }
++    let (connect, selector) = backend.transport().wait_fence_handle()?;
++    Some(ActiveTunnel { connect, selector })
++}
++/// The mock kernel belongs to the backend.
++#[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++fn active_tunnel(_: &XnuAdrenoBackend<ActiveTransport>) -> Option<ActiveTunnel> {
++    None
++}
++
++/// The kernel calls for a smaller buffer take a few microseconds, less than giving the lock up and taking it again
++/// costs when several threads want it.
++const UNLOCKED_MIN_BYTES: u64 = 256 * 1024;
++
++/// How much of the work of others a call may take on: freeing one large buffer can take a millisecond.
++#[derive(Clone, Copy)]
++struct CloseLimit {
++    time: std::time::Duration,
++    buffers: usize,
++}
++
++/// For a thread of the application that allocates or destroys.
++const CLOSE_SOME: CloseLimit = CloseLimit { time: std::time::Duration::from_millis(4), buffers: 16 };
++/// For a thread that has waited for the GPU, and for the sweep.
++const CLOSE_MOST: CloseLimit = CloseLimit { time: std::time::Duration::from_millis(16), buffers: 256 };
++/// To get memory back for an allocation that has just failed.
++const SETTLE_FOR_ALLOC: std::time::Duration = std::time::Duration::from_millis(100);
++/// For calls that promise to have freed everything.
++const SETTLE_ALL: std::time::Duration = std::time::Duration::from_millis(500);
++
++/// A function of the owner and its argument.
++type SweepHandler = (extern "C" fn(*mut c_void), usize);
++
++type InnerGuard<'a> = std::sync::MutexGuard<'a, DeviceInner>;
++
+ impl NmV2Device {
++    /// Allocates like `allocate_or_import`, but gives the lock up during the kernel calls. These take milliseconds for
++    /// a large texture, and every thread that submits needs the lock. None if the lock is poisoned.
++    fn allocate_unlocked<'a>(
++        &'a self,
++        mut g: InnerGuard<'a>,
++        req: &ResourceAllocRequest,
++    ) -> Option<(InnerGuard<'a>, Result<NmResourceDescriptor, backend_xnu_adreno::XnuAdrenoError>)> {
++        let Some(mut tunnel) = self.tunnel.filter(|_| req.size_bytes >= UNLOCKED_MIN_BYTES) else {
++            let result = g.backend.allocate_or_import(req);
++            return Some((g, result));
++        };
++        let prepared = match g.backend.prepare_alloc(req) {
++            Ok(p) => p,
++            Err(e) => return Some((g, Err(e))),
++        };
++        drop(g);
++        let opened = backend_xnu_adreno::open_bo(&mut tunnel, &prepared);
++        let mut g = self.inner.lock().ok()?;
++        let result = g.backend.finish_alloc(prepared, opened);
++        Some((g, result))
++    }
++
++    /// Frees a buffer like `free_bo`, but gives the lock up during the kernel calls.
++    fn free_unlocked<'a>(&'a self, mut g: InnerGuard<'a>, tok: NmResourceToken) -> Option<(InnerGuard<'a>, bool)> {
++        let closing = match self.tunnel {
++            Some(_) => g.backend.begin_free(tok, UNLOCKED_MIN_BYTES),
++            None => None,
++        };
++        let (Some(closing), Some(mut tunnel)) = (closing, self.tunnel) else {
++            let ok = g.backend.free_bo(tok).is_ok();
++            return Some((g, ok));
++        };
++        g.closing_tokens.push(tok);
++        drop(g);
++        let freed = backend_xnu_adreno::close_bo(&mut tunnel, &closing);
++        let mut g = self.inner.lock().ok()?;
++        g.closing_tokens.retain(|t| *t != tok);
++        let ok = g.backend.finish_free(closing, freed);
++        Some((g, ok))
++    }
++
++    /// Frees what `DeviceInner::release_bo` left, one buffer at a time, so that several threads share the work. Called
++    /// without the lock at the end of calls that may take a while: allocating, destroying, waiting for the GPU and the
++    /// idle sweep. Never by a submission or a query.
++    fn close_released(&self, limit: CloseLimit) {
++        self.close_released_with(limit, || self.inner.lock().ok());
++    }
++
++    /// The same, but gives up when `lock` does.
++    fn close_released_with<'a>(&'a self, limit: CloseLimit, lock: impl Fn() -> Option<InnerGuard<'a>>) {
++        let Some(mut tunnel) = self.tunnel else { return };
++        let deadline = std::time::Instant::now() + limit.time;
++        for _ in 0..limit.buffers {
++            if !self.has_closing.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
++                return;
++            }
++            let closing = {
++                let Some(mut g) = lock() else { return };
++                let closing = g.closing.pop();
++                self.has_closing.store(!g.closing.is_empty(), Ordering::Release);
++                closing
++            };
++            let Some(closing) = closing else { return };
++            let freed = backend_xnu_adreno::close_bo(&mut tunnel, &closing);
++            match lock() {
++                Some(mut g) => g.finish_closing(closing, freed),
++                None => {
++                    if let Ok(mut closed) = self.closed.lock() {
++                        closed.push((closing, freed));
++                    }
++                    return;
++                }
++            }
++        }
++    }
++
++    /// Enters what a sweep has freed without `inner`.
++    fn finish_closed(&self, g: &mut DeviceInner) {
++        let closed = match self.closed.lock() {
++            Ok(mut closed) => core::mem::take(&mut *closed),
++            Err(_) => return,
++        };
++        for (closing, freed) in closed {
++            g.finish_closing(closing, freed);
++        }
++    }
++
++    /// If something is left to free, or to try again, makes sure that somebody comes back for it.
++    fn ask_for_sweep(&self) {
++        if !self.has_closing.load(Ordering::Acquire) && !self.has_retries.load(Ordering::Acquire) {
++            return;
++        }
++        if self.sweep_asked.swap(true, Ordering::AcqRel) {
++            return;
++        }
++        let handler = self.sweep_handler.lock().ok().and_then(|h| *h);
++        match handler {
++            Some((call, context)) => call(context as *mut c_void),
++            None => self.sweep_asked.store(false, Ordering::Release),
++        }
++    }
++
++    /// Waits until everything released has really been freed, or the kernel has refused, but no longer than `time`.
++    fn settle_closing<'a>(&'a self, mut g: InnerGuard<'a>, time: std::time::Duration) -> Option<InnerGuard<'a>> {
++        let deadline = std::time::Instant::now() + time;
++        loop {
++            self.finish_closed(&mut g);
++            if g.closing_tokens.is_empty() {
++                break;
++            }
++            let left = deadline.saturating_duration_since(std::time::Instant::now());
++            if left.is_zero() {
++                break;
++            }
++            let idle = g.closing.is_empty();
++            drop(g);
++            if idle {
++                // Another thread has the last ones.
++                std::thread::sleep(left.min(std::time::Duration::from_millis(1)));
++            } else {
++                self.close_released(CloseLimit { time: left, buffers: usize::MAX });
++            }
++            g = self.inner.lock().ok()?;
++        }
++        Some(g)
++    }
++
+     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
+         let toks = {
+             let Ok(mut pw) = self.pending_cpu_writes.lock() else {
+@@ -1012,6 +1231,9 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+     let queue_id = backend.queue_id() as u32;
+     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+     let status_page_ptr = backend.status_page_raw_ptr();
++    let has_closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let has_retries = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let tunnel = active_tunnel(&backend);
+     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
+     let dev = Box::new(NmV2Device {
+         device_id,
+@@ -1025,6 +1247,12 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         status_page_ptr,
+         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
++        tunnel,
++        has_closing: has_closing.clone(),
++        closed: Mutex::new(Vec::new()),
++        has_retries: has_retries.clone(),
++        sweep_handler: Mutex::new(None),
++        sweep_asked: std::sync::atomic::AtomicBool::new(false),
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+         inner: Mutex::new(DeviceInner {
+@@ -1036,6 +1264,11 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             last_submitted_fence: 0,
+             last_completed_fence: 0,
+             pending_fence_bo_frees: std::collections::VecDeque::new(),
++            closing: Vec::new(),
++            closing_tokens: Vec::new(),
++            unlocked: tunnel.map(|_| has_closing.clone()),
++            has_retries: has_retries.clone(),
++            only_register: false,
+             start_time: std::time::Instant::now(),
+             telemetry: DeviceTelemetry::default(),
+             view_to_root: metal_plan::FxHashMap::default(),
+@@ -1297,10 +1530,18 @@ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64)
+                 g.last_submitted_fence
+             }
+         };
+-        if target_fence == 0 {
+-            return NM_V2_OK;
++        let rc = if target_fence == 0 { NM_V2_OK } else { nm_v2_wait_fence(dev, target_fence, timeout_ns) };
++        // The callers want the memory back, or go on to something that needs it unmapped.
++        if rc == NM_V2_OK {
++            let d = unsafe { &*dev };
++            let Ok(g) = d.inner.lock() else {
++                return NM_V2_ERR_FAULT;
++            };
++            let time = SETTLE_ALL.min(std::time::Duration::from_nanos(timeout_ns));
++            drop(d.settle_closing(g, time));
++            d.ask_for_sweep();
+         }
+-        nm_v2_wait_fence(dev, target_fence, timeout_ns)
++        rc
+     })
+ }
+ 
+@@ -1329,7 +1570,7 @@ pub extern "C" fn nm_v2_device_set_priority(
+ /// pool (e.g. on macOS memory pressure or `-[unloadShaderCaches]`).
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+-    guard_ffi(|| {
++    let rc = guard_ffi(|| {
+         if dev.is_null() {
+             return NM_V2_ERR_INVALID_ARG;
+         }
+@@ -1338,6 +1579,9 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+             return NM_V2_ERR_FAULT;
+         };
+         g.poll_status_page_retire();
++        let Some(mut g) = d.settle_closing(g, SETTLE_ALL) else {
++            return NM_V2_ERR_FAULT;
++        };
+         g.backend.purge_ib_pool();
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         {
+@@ -1356,6 +1600,28 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+         }
+         g.plan_pool = Vec::new();
+         NM_V2_OK
++    });
++    close_released(dev, CLOSE_SOME);
++    rc
++}
++
++/// `handler(context)` is called, at most once between two sweeps and on any thread but never under a lock of the device,
++/// when memory is left to free and no other call may come. It must return at once and have the device swept soon.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_set_sweep_handler(
++    dev: *mut NmV2Device,
++    handler: Option<extern "C" fn(*mut c_void)>,
++    context: *mut c_void,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let Ok(mut h) = unsafe { &*dev }.sweep_handler.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        *h = handler.map(|f| (f, context as usize));
++        NM_V2_OK
+     })
+ }
+ 
+@@ -1376,24 +1642,50 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let d = unsafe { &*dev };
+-        let mut g = if max_idle_ms == 0 {
+-            match d.inner.lock() {
+-                Ok(guard) => guard,
+-                Err(_) => return NM_V2_ERR_FAULT,
++        d.sweep_asked.store(false, Ordering::Release);
++        let lock = || {
++            if max_idle_ms == 0 {
++                return d.inner.lock().map(Some).map_err(|_| NM_V2_ERR_FAULT);
+             }
+-        } else {
+             match d.inner.try_lock() {
+-                Ok(guard) => guard,
++                Ok(guard) => Ok(Some(guard)),
+                 Err(std::sync::TryLockError::WouldBlock) => {
+                     if !out_next_retry_ms.is_null() {
+-                        unsafe { *out_next_retry_ms = 500 };
++                        // Soon if there is something to free.
++                        let soon = d.has_closing.load(Ordering::Acquire)
++                            || d.has_retries.load(Ordering::Acquire)
++                            || d.closed.lock().is_ok_and(|c| !c.is_empty());
++                        unsafe { *out_next_retry_ms = if soon { 100 } else { 500 } };
+                     }
+-                    return NM_V2_OK;
++                    Ok(None)
+                 }
+-                Err(std::sync::TryLockError::Poisoned(_)) => return NM_V2_ERR_FAULT,
++                Err(std::sync::TryLockError::Poisoned(_)) => Err(NM_V2_ERR_FAULT),
+             }
+         };
++        let mut g = match lock() {
++            Ok(Some(guard)) => guard,
++            Ok(None) => return NM_V2_OK,
++            Err(rc) => return rc,
++        };
++        d.finish_closed(&mut g);
+         g.poll_status_page_retire();
++        g.backend.retry_quarantined_raw_bos();
++        g.retry_pending_bo_frees();
++        // Before the time of the next sweep is worked out: what fails here has to be tried again.
++        if !g.closing.is_empty() {
++            drop(g);
++            if max_idle_ms == 0 {
++                d.close_released(CloseLimit { time: SETTLE_ALL, buffers: usize::MAX });
++            } else {
++                d.close_released_with(CLOSE_MOST, || d.inner.try_lock().ok());
++            }
++            g = match lock() {
++                Ok(Some(guard)) => guard,
++                Ok(None) => return NM_V2_OK,
++                Err(rc) => return rc,
++            };
++            d.finish_closed(&mut g);
++        }
+         let ttl = if max_idle_ms == 0 {
+             std::time::Duration::ZERO
+         } else {
+@@ -1416,12 +1708,15 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+         }
+         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+         let _ = ttl;
+-        g.backend.retry_quarantined_raw_bos();
+-        g.retry_pending_bo_frees();
+         g.drain_pending_lrz_bo_frees();
++        let left = !g.pending_bo_free_retries.is_empty() || !g.pending_lrz_bo_frees.is_empty();
++        g.has_retries.store(left, Ordering::Release);
+         if !g.pending_bo_free_retries.is_empty() || !g.pending_lrz_bo_frees.is_empty() {
+             fold_ms(500);
+         }
++        if !g.closing_tokens.is_empty() {
++            fold_ms(100);
++        }
+         if g.lrz_scratch_bo.is_some() {
+             if g.submitted_fences.is_empty() && g.lrz_commit_pins == 0 {
+                 let lrz_ttl = if max_idle_ms == 0 {
+@@ -1492,6 +1787,28 @@ pub extern "C" fn nm_v2_device_trim_on_pressure(
+     })
+ }
+ 
++/// See `NmV2Device::ask_for_sweep`.
++fn ask_for_sweep(dev: *mut NmV2Device) {
++    if !dev.is_null() {
++        let _ = guard_ffi(|| {
++            unsafe { &*dev }.ask_for_sweep();
++            NM_V2_OK
++        });
++    }
++}
++
++/// See `NmV2Device::close_released`.
++fn close_released(dev: *mut NmV2Device, limit: CloseLimit) {
++    if !dev.is_null() {
++        let _ = guard_ffi(|| {
++            let d = unsafe { &*dev };
++            d.close_released(limit);
++            d.ask_for_sweep();
++            NM_V2_OK
++        });
++    }
++}
++
+ fn resource_alloc_impl(
+     dev: *mut NmV2Device,
+     kind: u16,
+@@ -1581,7 +1898,11 @@ fn resource_alloc_impl(
+             return NM_V2_ERR_FAULT;
+         };
+         g.last_error.clear();
+-        let alloc_res = match g.backend.allocate_or_import(&req) {
++        let Some((locked, first)) = d.allocate_unlocked(g, &req) else {
++            return NM_V2_ERR_FAULT;
++        };
++        g = locked;
++        let alloc_res = match first {
+             Ok(desc) => Ok(desc),
+             Err(e) => {
+                 if let Some(tok) = g.backend.take_last_failed_rollback_token() {
+@@ -1605,6 +1926,10 @@ fn resource_alloc_impl(
+                 // 0-trap reclaim: retire GPU-completed fences, free PendingDestroy BOs, purge IB
+                 // pool, and retry quarantined frees before giving up or blocking on in-flight work.
+                 g.poll_status_page_retire();
++                let Some(settled) = d.settle_closing(g, SETTLE_FOR_ALLOC) else {
++                    return NM_V2_ERR_FAULT;
++                };
++                g = settled;
+                 g.backend.purge_ib_pool();
+                 g.backend.retry_quarantined_raw_bos();
+                 g.retry_pending_bo_frees();
+@@ -1681,6 +2006,9 @@ fn resource_alloc_impl(
+                     );
+                     return wrc;
+                 }
++                let Some(mut g2) = d.settle_closing(g2, SETTLE_FOR_ALLOC) else {
++                    return NM_V2_ERR_FAULT;
++                };
+                 g2.backend.purge_ib_pool();
+                 g2.backend.retry_quarantined_raw_bos();
+                 g2.retry_pending_bo_frees();
+@@ -1808,7 +2136,7 @@ pub extern "C" fn nm_v2_resource_alloc(
+     out_res: *mut NmV2ResourceInfo,
+ ) -> i32 {
+     guard_ffi(|| {
+-        resource_alloc_impl(
++        let rc = resource_alloc_impl(
+             dev,
+             kind,
+             size_bytes,
+@@ -1822,7 +2150,9 @@ pub extern "C" fn nm_v2_resource_alloc(
+             3,
+             core::ptr::null_mut(),
+             out_res,
+-        )
++        );
++        close_released(dev, CLOSE_SOME);
++        rc
+     })
+ }
+ 
+@@ -1843,7 +2173,7 @@ pub extern "C" fn nm_v2_resource_alloc_with_layout(
+     out_res: *mut NmV2ResourceInfo,
+ ) -> i32 {
+     guard_ffi(|| {
+-        resource_alloc_impl(
++        let rc = resource_alloc_impl(
+             dev,
+             kind,
+             size_bytes,
+@@ -1857,7 +2187,9 @@ pub extern "C" fn nm_v2_resource_alloc_with_layout(
+             3,
+             core::ptr::null_mut(),
+             out_res,
+-        )
++        );
++        close_released(dev, CLOSE_SOME);
++        rc
+     })
+ }
+ 
+@@ -1882,7 +2214,7 @@ pub extern "C" fn nm_v2_resource_alloc_ex(
+     out_res: *mut NmV2ResourceInfo,
+ ) -> i32 {
+     guard_ffi(|| {
+-        resource_alloc_impl(
++        let rc = resource_alloc_impl(
+             dev,
+             kind,
+             size_bytes,
+@@ -1896,7 +2228,9 @@ pub extern "C" fn nm_v2_resource_alloc_ex(
+             gpu_access_mask,
+             out_gpu_access_mask,
+             out_res,
+-        )
++        );
++        close_released(dev, CLOSE_SOME);
++        rc
+     })
+ }
+ 
+@@ -2671,6 +3005,13 @@ fn resource_destroy_impl(
+         return (NM_V2_OK, NM_V2_DESTROY_FREED);
+     }
+ 
++    if g.closing_tokens.contains(&tok) {
++        if track_ex_status {
++            g.pending_ex_roots.insert(key);
++        }
++        return (NM_V2_OK, NM_V2_DESTROY_PENDING);
++    }
++
+     // `_ex` callers need an immediate receipt, and IOSurface pages must be unmapped at once.
+     let can_wait_for_fence = !track_ex_status && tok.kind != ResourceKind::ExternalIoSurface as u16;
+ 
+@@ -2697,7 +3038,11 @@ fn resource_destroy_impl(
+                     return (NM_V2_OK, NM_V2_DESTROY_FREED);
+                 }
+                 g.note_lrz_bo_freed(tok);
+-                if g.backend.free_bo(tok).is_err() {
++                let Some((locked, freed)) = d.free_unlocked(g, tok) else {
++                    return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
++                };
++                g = locked;
++                if !freed {
+                     // C2-P0.4: Retain token in retry queue and propagate kernel BO_FREE failure.
+                     g.queue_failed_bo_free(tok);
+                     if track_ex_status {
+@@ -2766,7 +3111,7 @@ pub extern "C" fn nm_v2_resource_destroy(
+     token_kind: u16,
+     token_flags: u16,
+ ) -> i32 {
+-    guard_ffi(|| {
++    let rc = guard_ffi(|| {
+         let (rc, _) = resource_destroy_impl(
+             dev,
+             token_id,
+@@ -2776,7 +3121,9 @@ pub extern "C" fn nm_v2_resource_destroy(
+             false,
+         );
+         rc
+-    })
++    });
++    close_released(dev, CLOSE_SOME);
++    rc
+ }
+ 
+ /// Phase 5 P0: Destroy a root BO resource (or poll/retry a deferred/failed root BO destroy) with
+@@ -2793,7 +3140,7 @@ pub extern "C" fn nm_v2_resource_destroy_ex(
+     token_flags: u16,
+     out_status: *mut u32,
+ ) -> i32 {
+-    guard_ffi(|| {
++    let rc = guard_ffi(|| {
+         if out_status.is_null() {
+             return NM_V2_ERR_INVALID_ARG;
+         }
+@@ -2812,7 +3159,9 @@ pub extern "C" fn nm_v2_resource_destroy_ex(
+             *out_status = status;
+         }
+         rc
+-    })
++    });
++    close_released(dev, CLOSE_SOME);
++    rc
+ }
+ 
+ /// 0-trap reuse gate for `nm04a` bounded `64K..2M` owned BO pool:
+@@ -2828,7 +3177,7 @@ pub extern "C" fn nm_v2_resource_try_retire_for_reuse(
+     token_flags: u16,
+     out_reusable: *mut u32,
+ ) -> i32 {
+-    guard_ffi(|| {
++    let rc = guard_ffi(|| {
+         if dev.is_null() || out_reusable.is_null() || token_id == 0 {
+             return NM_V2_ERR_INVALID_ARG;
+         }
+@@ -2839,7 +3188,7 @@ pub extern "C" fn nm_v2_resource_try_retire_for_reuse(
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
+-        g.poll_status_page_retire();
++        g.poll_status_page_register();
+         if g.is_view_token(token_id) {
+             return NM_V2_OK;
+         }
+@@ -2860,7 +3209,9 @@ pub extern "C" fn nm_v2_resource_try_retire_for_reuse(
+             *out_reusable = u32::from(reusable);
+         }
+         NM_V2_OK
+-    })
++    });
++    ask_for_sweep(dev);
++    rc
+ }
+ 
+ #[unsafe(no_mangle)]
+@@ -2873,7 +3224,7 @@ pub extern "C" fn nm_v2_resources_try_retire_for_reuse_batch(
+     count: u32,
+     out_reusable: *mut u32,
+ ) -> i32 {
+-    guard_ffi(|| {
++    let rc = guard_ffi(|| {
+         if dev.is_null() {
+             return NM_V2_ERR_INVALID_ARG;
+         }
+@@ -2892,7 +3243,7 @@ pub extern "C" fn nm_v2_resources_try_retire_for_reuse_batch(
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
+-        g.poll_status_page_retire();
++        g.poll_status_page_register();
+         let cur_gen = g.backend.address_space_generation();
+         let n = count as usize;
+         // Per-entry status: 0 = still busy (active leases), 1 = reusable, 2 = stale/dead (destroy now).
+@@ -2929,7 +3280,9 @@ pub extern "C" fn nm_v2_resources_try_retire_for_reuse_batch(
+             }
+         }
+         NM_V2_OK
+-    })
++    });
++    ask_for_sweep(dev);
++    rc
+ }
+ 
+ /// Pre-compile immutable A740 PSO state (`CP_SET_DRAW_STATE` group 0) at PSO creation time
+@@ -3175,7 +3528,7 @@ pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
+         };
+         let tok = token_from_raw(token_id, token_gen, token_kind, token_flags);
+         let root_tok = g.root_bo_token(tok);
+-        if let Err(e) = g.backend.reset_ubwc_flag_plane(
++        let fresh = match g.backend.ubwc_fresh_contents(
+             root_tok,
+             width,
+             height,
+@@ -3183,8 +3536,21 @@ pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
+             sample_count,
+             stride_bytes,
+         ) {
+-            g.last_error = format!("reset_ubwc_flag_plane(tok={}) failed: {:?}", root_tok.id, e);
+-            return NM_V2_ERR_BACKEND;
++            Ok(fresh) => fresh,
++            Err(e) => {
++                g.last_error = format!("reset_ubwc_flag_plane(tok={}) failed: {:?}", root_tok.id, e);
++                return NM_V2_ERR_BACKEND;
++            }
++        };
++        if d.tunnel.is_some() {
++            drop(g);
++            fresh.write();
++            let Ok(locked) = d.inner.lock() else {
++                return NM_V2_ERR_FAULT;
++            };
++            g = locked;
++        } else {
++            fresh.write();
+         }
+         g.cache.mark_cpu_written(tok);
+         if root_tok != tok {
+@@ -9186,7 +9552,7 @@ pub extern "C" fn nm_v2_wait_fence(
+     fence_value: u64,
+     timeout_ns: u64,
+ ) -> i32 {
+-    guard_ffi(|| {
++    let rc = guard_ffi(|| {
+         if dev.is_null() {
+             return NM_V2_ERR_INVALID_ARG;
+         }
+@@ -9328,10 +9694,14 @@ pub extern "C" fn nm_v2_wait_fence(
+                     as_gen,
+                     retire_to,
+                 );
++                g.only_register = timeout_ns == 0;
+                 g.retire_completed_fences_up_to(retire_to, fence);
++                g.only_register = false;
+                 g.last_completed_fence = g.last_completed_fence.max(retire_to);
+                 if poll_err {
++                    g.only_register = timeout_ns == 0;
+                     g.sync_registry_generation();
++                    g.only_register = false;
+                     d.retired_fence.store(0, Ordering::Release);
+                     return NM_V2_ERR_FAULT;
+                 }
+@@ -9358,7 +9728,9 @@ pub extern "C" fn nm_v2_wait_fence(
+                 let slice_ns = (remaining.as_nanos().min(2_000_000)) as u64;
+                 match g.backend.wait(fence, slice_ns) {
+                     Ok(true) => {
++                        g.only_register = timeout_ns == 0;
+                         g.retire_completed_fences_up_to(fence_value, fence);
++                        g.only_register = false;
+                         g.last_completed_fence = g.last_completed_fence.max(fence.value);
+                         g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+                         g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+@@ -9388,9 +9760,13 @@ pub extern "C" fn nm_v2_wait_fence(
+                     ) => {
+                         // `backend.wait()` only returns GpuFault/GpuSuspended AFTER kernel WAIT_FENCE
+                         // succeeded and subsequent poll_status() observed the fault/suspend.
++                        g.only_register = timeout_ns == 0;
+                         g.retire_completed_fences_up_to(fence_value, fence);
++                        g.only_register = false;
+                         g.last_completed_fence = g.last_completed_fence.max(fence.value);
++                        g.only_register = timeout_ns == 0;
+                         g.sync_registry_generation();
++                        g.only_register = false;
+                         return NM_V2_ERR_FAULT;
+                     }
+                     Err(_) => {
+@@ -9424,19 +9800,30 @@ pub extern "C" fn nm_v2_wait_fence(
+                     backend_xnu_adreno::XnuAdrenoError::GpuFault { .. }
+                     | backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. },
+                 ) => {
++                    g.only_register = timeout_ns == 0;
+                     g.retire_completed_fences_up_to(fence_value, fence);
++                    g.only_register = false;
+                     g.last_completed_fence = g.last_completed_fence.max(fence.value);
+                     return NM_V2_ERR_FAULT;
+                 }
+                 Err(_) => return NM_V2_ERR_FAULT,
+             }
++            g.only_register = timeout_ns == 0;
+             g.retire_completed_fences_up_to(fence_value, fence);
++            g.only_register = false;
+             g.last_completed_fence = g.last_completed_fence.max(fence.value);
+             g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+             g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+             NM_V2_OK
+         }
+-    })
++    });
++    // A query must not take on work, and after a timeout the time is up.
++    if timeout_ns != 0 && rc != NM_V2_ERR_TIMEOUT {
++        close_released(dev, CLOSE_MOST);
++    } else {
++        ask_for_sweep(dev);
++    }
++    rc
+ }
+ 
+ /// Required linear row alignment for `requiredLinearTextureBytesPerRowForDescriptor:` SPI.
+@@ -16518,3 +16905,288 @@ pub extern "C" fn nm_v2_compute_tiled63_mip_layout(
+         NM_V2_OK
+     })
+ }
++
++/// Buffers that are allocated and freed without the device lock, on a kernel whose calls fail or meet other threads.
++#[cfg(test)]
++mod closing_tests {
++    use super::*;
++    use backend_xnu_adreno::abi::method;
++    use backend_xnu_adreno::transport::{MockTunnel, MockXnuTransport};
++    use std::sync::atomic::AtomicU32;
++    use std::time::{Duration, Instant};
++
++    const BIG: u64 = 1024 * 1024;
++
++    fn device() -> *mut NmV2Device {
++        with_tunnel(device_create_with_backend(XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap()))
++    }
++    fn with_tunnel(dev: *mut NmV2Device) -> *mut NmV2Device {
++        let d = unsafe { &mut *dev };
++        d.tunnel = Some(MockTunnel(mock(dev)));
++        d.inner.lock().unwrap().unlocked = Some(d.has_closing.clone());
++        dev
++    }
++    fn mock(dev: *mut NmV2Device) -> *mut MockXnuTransport {
++        unsafe { &*dev }.inner.lock().unwrap().backend.transport_mut()
++    }
++    fn kernel(dev: *mut NmV2Device) -> &'static mut MockXnuTransport {
++        unsafe { &mut *mock(dev) }
++    }
++    fn alloc(dev: *mut NmV2Device) -> NmV2ResourceInfo {
++        let mut out = NmV2ResourceInfo::default();
++        let rc = nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, BIG, 4096, 0, BIG as u32, 1, BIG as u32, 0, &mut out);
++        assert_eq!(rc, NM_V2_OK);
++        out
++    }
++    /// Leaves `n` buffers to `close_released`, as retiring a fence under the lock does.
++    fn release(dev: *mut NmV2Device, n: usize) {
++        let all: Vec<_> = (0..n).map(|_| alloc(dev)).collect();
++        let mut g = unsafe { &*dev }.inner.lock().unwrap();
++        for r in all {
++            let tok = token_from_raw(r.token_id, r.token_generation, r.token_kind, r.token_flags);
++            assert!(g.registry.request_destroy(tok).unwrap());
++            assert!(g.release_bo(tok));
++        }
++    }
++
++    #[test]
++    fn purging_and_waiting_for_idle_free_everything() {
++        let dev = device();
++        release(dev, 100);
++        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
++        assert_eq!(kernel(dev).live_bo_count(), 0);
++        release(dev, 100);
++        assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);
++        assert_eq!(kernel(dev).live_bo_count(), 0);
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn a_free_that_fails_in_the_sweep_is_retried_by_the_next() {
++        let dev = device();
++        release(dev, 1);
++        kernel(dev).fail_too = vec![method::BO_FREE];
++        let mut next = 0u64;
++        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut next), NM_V2_OK);
++        assert_eq!(kernel(dev).live_bo_count(), 1);
++        assert!(next > 0, "nobody would come back for the buffer");
++        kernel(dev).fail_too.clear();
++        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut next), NM_V2_OK);
++        assert_eq!(kernel(dev).live_bo_count(), 0);
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn a_sweep_does_not_wait_for_the_lock() {
++        let dev = device();
++        release(dev, 1);
++        let (locked, is_locked) = std::sync::mpsc::channel();
++        let address = dev as usize;
++        let holder = std::thread::spawn(move || {
++            let _g = unsafe { &*(address as *mut NmV2Device) }.inner.lock().unwrap();
++            locked.send(()).unwrap();
++            std::thread::sleep(Duration::from_millis(300));
++        });
++        is_locked.recv().unwrap();
++        let begin = Instant::now();
++        let mut next = 0u64;
++        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut next), NM_V2_OK);
++        assert!(begin.elapsed() < Duration::from_millis(100));
++        assert!(next > 0);
++        holder.join().unwrap();
++        nm_v2_device_destroy(dev);
++    }
++
++    static ASKED: AtomicU32 = AtomicU32::new(0);
++    extern "C" fn asked(context: *mut c_void) {
++        unsafe { &*(context as *const AtomicU32) }.fetch_add(1, Ordering::Relaxed);
++    }
++
++    #[test]
++    fn a_call_frees_only_so_much_for_others_and_asks_for_a_sweep() {
++        let dev = device();
++        nm_v2_device_set_sweep_handler(dev, Some(asked), &raw const ASKED as *mut c_void);
++        let own = alloc(dev);
++        release(dev, 200);
++        ASKED.store(0, Ordering::Relaxed);
++        MockTunnel::before(Some(Box::new(|m| {
++            if m == method::BO_FREE {
++                std::thread::sleep(Duration::from_millis(1));
++            }
++        })));
++        let begin = Instant::now();
++        assert_eq!(nm_v2_resource_destroy(dev, own.token_id, own.token_generation, own.token_kind, own.token_flags), NM_V2_OK);
++        assert!(begin.elapsed() < Duration::from_millis(40));
++        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
++        assert!(kernel(dev).live_bo_count() > 100);
++        let mut next = 1u64;
++        for _ in 0..100 {
++            if next == 0 {
++                break;
++            }
++            assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut next), NM_V2_OK);
++        }
++        MockTunnel::before(None);
++        assert_eq!(kernel(dev).live_bo_count(), 0);
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn a_free_that_fails_after_a_wait_asks_for_a_sweep() {
++        static ASKED: AtomicU32 = AtomicU32::new(0);
++        let dev = device();
++        nm_v2_device_set_sweep_handler(dev, Some(asked), &raw const ASKED as *mut c_void);
++        release(dev, 1);
++        kernel(dev).fail_too = vec![method::BO_FREE];
++        assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);
++        assert_eq!(kernel(dev).live_bo_count(), 1);
++        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
++        kernel(dev).fail_too.clear();
++        let mut next = 1u64;
++        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut next), NM_V2_OK);
++        assert_eq!((kernel(dev).live_bo_count(), next), (0, 0));
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn an_allocation_across_a_lost_device_gets_a_buffer_of_the_new_one() {
++        let dev = device();
++        let mut lost = false;
++        let address = dev as usize;
++        MockTunnel::before(Some(Box::new(move |m| {
++            if m == method::BO_MAP && !std::mem::replace(&mut lost, true) {
++                let dev = address as *mut NmV2Device;
++                kernel(dev).faults += 1;
++                let mut g = unsafe { &*dev }.inner.lock().unwrap();
++                assert!(g.backend.poll_status().is_err());
++                g.sync_registry_generation();
++            }
++        })));
++        let r = alloc(dev);
++        MockTunnel::before(None);
++        assert_eq!(u64::from(r.token_generation), unsafe { &*dev }.inner.lock().unwrap().backend.address_space_generation());
++        let maps = kernel(dev).calls.lock().unwrap().iter().filter(|m| **m == method::BO_MAP).count();
++        assert_eq!((maps, kernel(dev).live_bo_count()), (2, 1), "the old mapping is undone and made anew");
++        nm_v2_device_destroy(dev);
++    }
++
++    /// A submission, and a destroyed buffer that waits for it.
++    fn submit_and_destroy(dev: *mut NmV2Device, bytes: u64) -> u64 {
++        let mut r = NmV2ResourceInfo::default();
++        let rc = nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, bytes, 4096, 0, bytes as u32, 1, bytes as u32, 0, &mut r);
++        assert_eq!(rc, NM_V2_OK);
++        let fence = {
++            let mut g = unsafe { &*dev }.inner.lock().unwrap();
++            let fence = g.backend.submit_ibs(&[&[0x7010_0001u32, 0]], None, 0).unwrap();
++            g.submitted_fences.insert(fence.value, fence);
++            g.last_submitted_fence = fence.value;
++            fence.value
++        };
++        assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
++        fence
++    }
++
++    /// Queries that find the GPU finished with a buffer: they call the kernel for nothing, but somebody has to.
++    #[test]
++    fn a_query_that_retires_a_buffer_asks_for_a_sweep() {
++        static ASKED: AtomicU32 = AtomicU32::new(0);
++        for bytes in [BIG, 4096] {
++            for query in 0..3 {
++                let mut kernel_with_page = MockXnuTransport::default();
++                kernel_with_page.params_flags |= backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
++                kernel_with_page.auto_retire_status_page = false;
++                let dev = with_tunnel(device_create_with_backend(XnuAdrenoBackend::new(kernel_with_page, 1).unwrap()));
++                nm_v2_device_set_sweep_handler(dev, Some(asked), &raw const ASKED as *mut c_void);
++                let other = alloc(dev);
++                // One that the kernel has refused before: a query must not try again either.
++                release(dev, 1);
++                kernel(dev).fail_too = vec![method::BO_FREE];
++                assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);
++                kernel(dev).fail_too.clear();
++                unsafe { &*dev }.sweep_asked.store(false, Ordering::Relaxed);
++                unsafe { &*dev }.has_retries.store(false, Ordering::Relaxed);
++                let fence = submit_and_destroy(dev, bytes);
++                unsafe { &*dev }.sweep_asked.store(false, Ordering::Relaxed);
++                unsafe { &*dev }.has_retries.store(false, Ordering::Relaxed);
++                kernel(dev).status_page_box.submitted = fence as u32;
++                kernel(dev).status_page_box.global_retired = fence as u32;
++                kernel(dev).status_page_box.ring_retired = [fence as u32; 2];
++                kernel(dev).calls.lock().unwrap().clear();
++                ASKED.store(0, Ordering::Relaxed);
++                let mut reusable = 0u32;
++                let rc = match query {
++                    0 => nm_v2_wait_fence(dev, fence, 0),
++                    1 => nm_v2_resource_try_retire_for_reuse(dev, other.token_id, other.token_generation, other.token_kind, other.token_flags, &mut reusable),
++                    _ => nm_v2_resources_try_retire_for_reuse_batch(dev, &other.token_id, &other.token_generation, &other.token_kind, &other.token_flags, 1, &mut reusable),
++                };
++                assert_eq!(rc, NM_V2_OK);
++                assert!(!kernel(dev).calls.lock().unwrap().contains(&method::BO_FREE), "query {query}, {bytes} bytes");
++                assert_eq!(ASKED.load(Ordering::Relaxed), 1, "query {query}, {bytes} bytes");
++                let mut next = 1u64;
++                assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut next), NM_V2_OK);
++                let freed = kernel(dev).calls.lock().unwrap().iter().filter(|m| **m == method::BO_FREE).count();
++                assert_eq!(freed, 2, "query {query}, {bytes} bytes");
++                nm_v2_device_destroy(dev);
++            }
++        }
++    }
++
++    /// Somebody holds the lock at every kernel call of the sweep. It has to return, and nothing may get lost.
++    #[test]
++    fn a_sweep_never_waits_for_the_lock() {
++        let dev = device();
++        release(dev, 3);
++        let address = dev as usize;
++        let holder: std::rc::Rc<core::cell::RefCell<Option<std::thread::JoinHandle<()>>>> = Default::default();
++        let hold = holder.clone();
++        MockTunnel::before(Some(Box::new(move |m| {
++            if m != method::BO_FREE || hold.borrow().is_some() {
++                return;
++            }
++            let (locked, is_locked) = std::sync::mpsc::channel();
++            *hold.borrow_mut() = Some(std::thread::spawn(move || {
++                let _g = unsafe { &*(address as *mut NmV2Device) }.inner.lock().unwrap();
++                locked.send(()).unwrap();
++                std::thread::sleep(Duration::from_millis(300));
++            }));
++            is_locked.recv().unwrap();
++        })));
++        let begin = Instant::now();
++        let mut next = 0u64;
++        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut next), NM_V2_OK);
++        assert!(begin.elapsed() < Duration::from_millis(150));
++        assert_eq!(next, 100);
++        MockTunnel::before(None);
++        holder.borrow_mut().take().unwrap().join().unwrap();
++        let free = unsafe { &*dev }.inner.lock().unwrap().backend.free_iova_bytes();
++        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut next), NM_V2_OK);
++        assert_eq!((kernel(dev).live_bo_count(), next), (0, 0));
++        let g = unsafe { &*dev }.inner.lock().unwrap();
++        assert!(g.closing_tokens.is_empty());
++        assert_eq!(g.backend.free_iova_bytes() - free, 3 * BIG);
++        drop(g);
++        nm_v2_device_destroy(dev);
++    }
++
++    /// The GPU may still use any buffer, on either ring. Only closing the connection waits for that.
++    #[test]
++    fn closing_a_device_leaves_its_buffers_to_the_kernel() {
++        let dev = device();
++        alloc(dev);
++        release(dev, 1);
++        submit_and_destroy(dev, BIG);
++        let calls = kernel(dev).calls.clone();
++        calls.lock().unwrap().clear();
++        nm_v2_device_destroy(dev);
++        assert!(calls.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn a_fence_query_frees_nothing() {
++        let dev = device();
++        release(dev, 1);
++        let _ = nm_v2_wait_fence(dev, 1, 0);
++        assert_eq!(kernel(dev).live_bo_count(), 1);
++        nm_v2_device_destroy(dev);
++    }
++}

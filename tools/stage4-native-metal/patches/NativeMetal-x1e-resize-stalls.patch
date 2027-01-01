@@ -1,0 +1,175 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir/air_cache_cabi.h"
+ #include "air_to_nir/mtlb_parser.hpp"
++#include "air_to_nir/X1EStageInput.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -15,6 +16,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <sys/mman.h>
++#include <type_traits>
+ #ifdef __APPLE__
+ #include <sys/param.h>
+ #include <sys/mount.h>
+@@ -570,6 +572,13 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+             put_u32(buf, x.o);
+             put_u32(buf, x.v);
+         }
++        put_u32(buf, 1u); // only divisors use the values; before, all code did
++    }
++    // Keys without a layout stay as they were.
++    if (const x1e_stage::Layout *layout = x1e_stage::current()) {
++        static_assert(std::has_unique_object_representations_v<x1e_stage::Layout>);
++        put_lstr(buf, "stage layout");
++        put_bytes(buf, layout, sizeof(*layout));
+     }
+     put_u8(buf, is_standalone_stitch ? 1u : 0u);
+     put_lstr(buf, target_fn);
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -747,55 +747,93 @@ void apply_and_reflect_ubo_div_specs(nir_shader *nir,
+     };
+ 
+     if (!opts.ubo_specs.empty()) {
++        // Only divisors take the known values. A kernel changes to this code while it runs, once the compiler is done, so
++        // the results must stay the same bit for bit. Integers do. But a float that depends on nothing else than these
++        // values would be computed here instead of on the GPU, whose reciprocals and roots are rounded differently.
++        std::unordered_map<const nir_def *, nir_def *> known;
++        const std::function<nir_def *(nir_def *, int)> with_values = [&](nir_def *def, int depth) -> nir_def * {
++            if (depth > 8 || def->bit_size != 32u) return nullptr;
++            if (const auto it = known.find(def); it != known.end()) return it->second;
++            nir_def *rep = nullptr;
++            nir_instr *instr = nir_def_instr(def);
++            if (instr->type == nir_instr_type_intrinsic) {
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                const bool is_ubo = (intr->intrinsic == nir_intrinsic_load_ubo);
++                const bool is_ro_ssbo = (intr->intrinsic == nir_intrinsic_load_ssbo) &&
++                                        ((nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE) != 0);
++                uint32_t slot = 0u;
++                if ((is_ubo || is_ro_ssbo) && def->num_components <= 4u &&
++                    extract_const_ssbo_slot(intr->src[0], slot) && slot < 31u &&
++                    nir_src_is_const(intr->src[1]) && nir_src_as_uint(intr->src[1]) <= 4096ULL) {
++                    const uint32_t base_off = static_cast<uint32_t>(nir_src_as_uint(intr->src[1]));
++                    nir_builder b = nir_builder_at(nir_after_instr(instr));
++                    nir_def *lanes[4];
++                    bool any_hit = false;
++                    for (uint32_t c = 0; c < def->num_components; ++c) {
++                        uint32_t value = 0u;
++                        const bool hit = find_spec_val(slot, base_off + c * 4u, value);
++                        lanes[c] = hit ? nir_imm_int(&b, static_cast<int>(value)) : nir_channel(&b, def, c);
++                        any_hit |= hit;
++                    }
++                    if (any_hit) rep = nir_vec(&b, lanes, def->num_components);
++                }
++            } else if (instr->type == nir_instr_type_alu) {
++                nir_alu_instr *alu = nir_instr_as_alu(instr);
++                nir_def *srcs[NIR_ALU_MAX_INPUTS]{};
++                bool any = false;
++                const unsigned count = nir_op_infos[alu->op].num_inputs;
++                for (unsigned s = 0; s < count; ++s) {
++                    srcs[s] = with_values(alu->src[s].src.ssa, depth + 1);
++                    any |= srcs[s] != nullptr;
++                }
++                if (any) {
++                    nir_alu_instr *copy = nir_alu_instr_clone(nir, alu);
++                    nir_instr_insert_after(instr, &copy->instr);
++                    for (unsigned s = 0; s < count; ++s) {
++                        if (srcs[s]) nir_src_rewrite(&copy->src[s].src, srcs[s]);
++                    }
++                    rep = &copy->def;
++                }
++            }
++            known[def] = rep;
++            return rep;
++        };
++        // Whether a value can never become a constant, not even after a loop is unrolled.
++        const auto varies = [](nir_def *def) {
++            std::vector<nir_def *> open{def};
++            std::unordered_set<const nir_def *> seen;
++            for (size_t i = 0; i < open.size() && i < 64u; ++i) {
++                if (!seen.insert(open[i]).second) continue;
++                nir_instr *instr = nir_def_instr(open[i]);
++                if (instr->type == nir_instr_type_intrinsic || instr->type == nir_instr_type_tex) return true;
++                if (instr->type == nir_instr_type_alu) {
++                    const nir_alu_instr *alu = nir_instr_as_alu(instr);
++                    for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) open.push_back(alu->src[s].src.ssa);
++                } else if (instr->type == nir_instr_type_phi) {
++                    nir_foreach_phi_src(src, nir_instr_as_phi(instr)) open.push_back(src->src.ssa);
++                }
++            }
++            return false;
++        };
+         bool progress = false;
+         nir_foreach_function_impl(impl, nir) {
+-            bool impl_prog = false;
++            std::vector<nir_alu_instr *> divisions;
+             nir_foreach_block(block, impl) {
+-                nir_foreach_instr_safe(instr, block) {
+-                    if (instr->type != nir_instr_type_intrinsic) continue;
+-                    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-                    const bool is_ubo = (intr->intrinsic == nir_intrinsic_load_ubo);
+-                    const bool is_ro_ssbo = (intr->intrinsic == nir_intrinsic_load_ssbo) &&
+-                                            ((nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE) != 0);
+-                    if (!is_ubo && !is_ro_ssbo) continue;
+-                    if (intr->def.bit_size != 32u || intr->def.num_components > 4u) continue;
+-                    uint32_t slot = 0u;
+-                    if (!extract_const_ssbo_slot(intr->src[0], slot) || slot >= 31u) continue;
+-                    if (!nir_src_is_const(intr->src[1])) continue;
+-                    const uint64_t base_off = nir_src_as_uint(intr->src[1]);
+-                    if (base_off > 4096ULL) continue;
+-                    const uint32_t nc = intr->def.num_components;
+-                    bool any_hit = false;
+-                    uint32_t vals[4]{};
+-                    bool hit[4]{};
+-                    for (uint32_t c = 0; c < nc; ++c) {
+-                        if (find_spec_val(slot, static_cast<uint32_t>(base_off + c * 4ULL), vals[c])) {
+-                            hit[c] = true;
+-                            any_hit = true;
+-                        }
+-                    }
+-                    if (!any_hit) continue;
+-                    nir_builder b = nir_builder_at(nir_before_instr(instr));
+-                    if (nc == 1u) {
+-                        nir_def *imm = nir_imm_int(&b, static_cast<int>(vals[0]));
+-                        nir_def_rewrite_uses(&intr->def, imm);
+-                        nir_instr_remove(instr);
+-                    } else {
+-                        b.cursor = nir_after_instr(instr);
+-                        nir_def *lanes[4];
+-                        bool all_hit = true;
+-                        for (uint32_t c = 0; c < nc; ++c) {
+-                            if (hit[c]) {
+-                                lanes[c] = nir_imm_int(&b, static_cast<int>(vals[c]));
+-                            } else {
+-                                lanes[c] = nir_channel(&b, &intr->def, c);
+-                                all_hit = false;
+-                            }
+-                        }
+-                        nir_def *rep = nir_vec(&b, lanes, nc);
+-                        nir_def_rewrite_uses_after(&intr->def, rep);
+-                        if (all_hit) nir_instr_remove(instr);
++                nir_foreach_instr(instr, block) {
++                    if (instr->type != nir_instr_type_alu) continue;
++                    nir_alu_instr *alu = nir_instr_as_alu(instr);
++                    if ((alu->op == nir_op_idiv || alu->op == nir_op_irem || alu->op == nir_op_imod ||
++                         alu->op == nir_op_udiv || alu->op == nir_op_umod) &&
++                        alu->def.bit_size == 32u && !nir_src_is_const(alu->src[1].src)) {
++                        divisions.push_back(alu);
+                     }
++                }
++            }
++            bool impl_prog = false;
++            for (nir_alu_instr *alu : divisions) {
++                if (!varies(alu->src[0].src.ssa)) continue;
++                if (nir_def *rep = with_values(alu->src[1].src.ssa, 0)) {
++                    nir_src_rewrite(&alu->src[1].src, rep);
+                     impl_prog = true;
+                 }
+             }
