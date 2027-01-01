@@ -167,4 +167,4 @@ macOS 27.3（26C62），日常内核 m722，备用 m713（启动菜单的 Side k
 
 还需要在日常使用中观察两件事：连续用几天后的内存走势；12 月 31 日 11:19 锁屏空闲时的一次自动重启，没有留下记录，原因不明。
 
-[上一期上游更新及三批验收记录](https://github.com/nwjq/Snapdragon-Hackintosh/blob/f156f0ceeb6d4f5c21179b8193b39462a447e44e/GOAL.md)
+[上一期上游更新及三批验收记录](https://github.com/nwjq/Acer-SFA14-Hackintosh/blob/f156f0ceeb6d4f5c21179b8193b39462a447e44e/GOAL.md)

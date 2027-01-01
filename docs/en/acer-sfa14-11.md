@@ -4,7 +4,7 @@ Measured on 2026-12-19 on one X1E-78-100 with 32 GB RAM and a 1 TB internal NVMe
 
 ## Independent development
 
-The [Acer fork](https://github.com/nwjq/Snapdragon-Hackintosh) aims to make the SFA14-11 usable every day without external peripherals. Development takes place on `acer/sfa14-11` from the tested baseline `7e496e6`. Board-specific differences can remain indefinitely. Select upstream fixes individually and verify them on the Acer. Release parity and contributing every change upstream are optional.
+The [Acer fork](https://github.com/nwjq/Acer-SFA14-Hackintosh) aims to make the SFA14-11 usable every day without external peripherals. Development takes place on `dev` from the tested baseline `7e496e6`. Board-specific differences can remain indefinitely. Select upstream fixes individually and verify them on the Acer. Release parity and contributing every change upstream are optional.
 
 The following acceptance goals remain open.
 

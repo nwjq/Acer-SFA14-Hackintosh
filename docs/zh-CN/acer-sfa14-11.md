@@ -6,7 +6,7 @@
 
 在一台 X1E-78-100、32 GB、1 TB 机器上实测，内置 NVMe 可启动 macOS 27.3（26C62）。保留 Adreno 加速，采用 GOP 时序和 sRGB，修正了只有指针可见时的主帧行跨度。经 USB 集线器接入的 ESP32 键鼠可操作桌面。WCN7850 连接 5 GHz 后，IPv4 和 IPv6 的 HTTPS 测试均返回 200。重启登录后自动重新联网。菜单睡眠后可用电源键唤醒。内置键盘和触控板已完成日常操作实测。启动观感、USB-C 外显和长时间待机仍待验证。
 
-[产品里程碑](../../MILESTONES.md) · [上游能力探索仓库](upstream-capabilities.md) · 本页记录 `acer/sfa14-11` 的分项实测。
+[产品里程碑](../../MILESTONES.md) · [上游能力探索仓库](upstream-capabilities.md) · 本页记录 `dev` 的分项实测。
 
 ## 本期体验进度
 
@@ -2113,7 +2113,7 @@ Metal 默认每瓦得分最高。800、925、1000 MHz 上限下，平均功耗�
 
 CPU 调度已取消省电模式 62.5、72.5 °C 和正常模式 86、91 °C 的提前限频。此前任一受监测区域达到 72.5 °C 就能把省电模式的所有 CPU 簇压到 1920 MHz，单核提速窗口也会被覆盖。现在按负载和持续时间选档，省电模式多核持续约 300 毫秒后最高 2188.8 MHz。温度采样周期不变。GPU 为超频预留的温控档不影响本机最高 1250 MHz 的配置。
 
-两种模式共用的 `debug.x1e_thermal_limit_c` 默认 95 °C，沿用 [上游 Yoga Slim 7x 驱动](https://github.com/nwjq/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/tools/stage1-kc/native-display/X1EGopDisplay.cpp#L1473)。它取 CPU、GPU 和 NSP 传感器的最高温度。按默认值，达到 95 °C 时 CPU 和 GPU 上限分别为 2515.2 和 1100 MHz，达到 100 °C 时分别为 998.4 和 390 MHz。更低的调度上限仍然生效。该软件设置无法说明宏碁固件或芯片的硬件保护点。
+两种模式共用的 `debug.x1e_thermal_limit_c` 默认 95 °C，沿用 [上游 Yoga Slim 7x 驱动](https://github.com/nwjq/Acer-SFA14-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/tools/stage1-kc/native-display/X1EGopDisplay.cpp#L1473)。它取 CPU、GPU 和 NSP 传感器的最高温度。按默认值，达到 95 °C 时 CPU 和 GPU 上限分别为 2515.2 和 1100 MHz，达到 100 °C 时分别为 998.4 和 390 MHz。更低的调度上限仍然生效。该软件设置无法说明宏碁固件或芯片的硬件保护点。
 
 离线检查覆盖不同采样间隔下的升降频和暂停后恢复。移除提前限频后，实机登录期间一次采样读到三簇使用率分别为 99%、100%、100%，频率均为 2188.8 MHz，温控状态为 0，软限频阈值为 95 °C。没有刻意升温验证保护点。安装后在电池供电下读回省电模式，CPU 逐簇调频已开启，GPU 未锁频，两者均无额外手动上限。GPU 开机曲线 `0x8876554` 的请求和硬件确认一致。没有重新跑分。
 
