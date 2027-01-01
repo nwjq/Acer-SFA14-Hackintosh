@@ -292,7 +292,7 @@ def syntax(lane):
 def compile_probe(source, target):
     flags = ['-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface']
     text = source.read_text()
-    for header in ('CoreVideo', 'MetalPerformanceShaders', 'AppKit', 'SceneKit', 'QuartzCore', 'CoreGraphics', 'MetalKit', 'ImageIO',
+    for header in ('CoreVideo', 'MetalPerformanceShaders', 'MetalPerformanceShadersGraph', 'AppKit', 'SceneKit', 'QuartzCore', 'CoreGraphics', 'MetalKit', 'ImageIO',
                    'VideoToolbox', 'CoreMedia', 'AVFoundation'):
         if f'<{header}/' in text:
             flags += ['-framework', header]

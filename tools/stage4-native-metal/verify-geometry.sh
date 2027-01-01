@@ -11,7 +11,7 @@ set -euo pipefail
 all_probes=(geometry stage_input strides tessellation mesh tile counters icb copybuf gpuicb gpu_indexed gpu_bindings gpu_pipelines gpu_patches gpu_compute gpu_kernels group_sizes bf16_buffers simd_matrix mps_matrix visible_functions dynamic_libraries archives amplification depth_bounds barycentric interpolants multisample msaa_arrays sample_positions no_targets framebuffer_fetch raster_order mip_stores cubes bounds pairs mip_writes_threadgroup
             argument_buffers mutable_arguments large_arguments shader_results command_buffers
             bulk_copy astc_textures srgb packed video420 video422 bc3d edges lod query gather avatars
-            mps_reduce math_intrinsics compiler_cases library_loading argument_table short_loops large_surface_reuse
+            mps_reduce mps_convolutions math_intrinsics compiler_cases library_loading argument_table short_loops large_surface_reuse
             two_plane_formats memoryless framebuffer_fetch_order transient_sizes gl_compat
             metal3 linear_subrect list_restart srgb_resolve compute_texture_sync mip_chain_blur sampler_bias
             rate_map format_views transient_attachments backdrop_vibrancy surface_memory webkit_icb
@@ -100,7 +100,7 @@ for probe in "${probes[@]}"; do
         astc_textures) reference "$probe" astc.bin hdr.bin etc.bin ;;
     esac
     flags=(-framework Foundation -framework Metal -framework IOSurface)
-    for framework in CoreVideo MetalPerformanceShaders AppKit SceneKit CoreGraphics QuartzCore; do
+    for framework in CoreVideo MetalPerformanceShaders MetalPerformanceShadersGraph AppKit SceneKit CoreGraphics QuartzCore; do
         if grep -q "<$framework/" "$sources/$probe.mm"; then flags+=(-framework "$framework"); fi
     done
     flags+=(-Wno-deprecated-declarations)
@@ -353,7 +353,7 @@ run gather 64 "$1" gather.bin
 if [ "$1" = check ] && selected gather; then
     grep '^Cube corners 10944 components checked by CPU' gather.log
 fi
-for probe in mps_reduce compiler_cases library_loading argument_table large_surface_reuse two_plane_formats memoryless \
+for probe in mps_reduce mps_convolutions compiler_cases library_loading argument_table large_surface_reuse two_plane_formats memoryless \
              framebuffer_fetch_order transient_sizes rate_map format_views transient_attachments backdrop_vibrancy \
              surface_memory raytracing_core raytracing_trace raytracing_functions raytracing_shapes raytracing_mps \
              reflection_identity barrier_limit depth_views depth_copies declared_writes view_swizzle \
