@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build on the control Mac. Install AcerCapture.app in /Applications/AcerDiagnostics/ on the Acer.
+# Build on the control Mac. Install AcerCapture.app in /usr/local/libexec/acer-dev/ on the Acer.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 app=build/acer-sfa14-11/AcerCapture.app

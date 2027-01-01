@@ -8,7 +8,6 @@
 #include <unistd.h>
 
 static const uint64_t kStoreSize = 1006344601600ULL;
-static const uint64_t kImageSize = 94107000832ULL;
 
 static NSDictionary *diskInfo(NSArray<NSString *> *args) {
     NSTask *task = [NSTask new];
@@ -82,8 +81,8 @@ int main(int argc, const char **argv) {
         }
         printf("Root container %llu / %llu bytes\n", size, kStoreSize);
         if (argc == 1 || size == kStoreSize) return 0;
-        if (size != kImageSize || geteuid() != 0) {
-            fprintf(stderr, "Requires root and the original 94.1 GB image\n");
+        if (size > kStoreSize || geteuid() != 0) {
+            fprintf(stderr, "Requires root and a container smaller than the partition\n");
             return 1;
         }
         io_iterator_t iter = IO_OBJECT_NULL;

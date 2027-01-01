@@ -40,9 +40,9 @@
 
 | 内容 | 什么时候运行 |
 |---|---|
-| `/Applications/AcerDiagnostics/` | 手动启动。`AcerCapture` 检查相机，`AcerShot` 截屏，`AcerLoop` 检查音频回环，`AcerTone` 发测试音，`AcerPermission` 检查权限，`DragReference` 测量窗口拖动。六个工具均未注册开机或登录启动项 |
+| `/usr/local/libexec/acer-dev/AcerShot.app` | 截屏用。其余诊断应用 1 月 1 日已从宏碁移除，需要时从源码构建 |
 | `check-*`、`test-*`、[efficiency/](../../tools/acer-sfa14-11/efficiency/)、`tools/perf-suite/`、`tools/frame-pacing/` | 开发者按需调用。测试程序不会随控制台启动 |
 | `ff84ba9` 功耗实验和 USB-C 记录 | 相关驱动代码由 `X1E_POWER_LAB` 控制，默认关闭。核对时日用内核没有注册 `debug.x1e_lab` |
 | `7497664` 原生指纹认证实验 | `ec34158` 已将其封存为[独立补丁](../../tools/acer-sfa14-11/experiments/native-touchid.patch.disabled)。日常构建不应用，现用的读头和锁屏服务独立工作 |
 
-宏碁用户目录的 `~/acer-test/` 放测试材料与采集结果。`archive/2026-12-net7/` 保存旧的睡眠联网记录。`archive/2026-12-staging-apps/` 保存 11 份旧测试应用（包括四份旧控制台）、原路径清单和校验值，避免 Spotlight 搜出多个控制台。Geekbench 仍在 `gb144/`，只在手动测试时使用。
+1 月 1 日清理了宏碁上的测试材料、旧驱动备份和旧内核。`~/acer-test/` 只留 Geekbench，在 `gb144/`，手动测试时用。启动菜单只有 macOS、备用内核和 Ubuntu 救援三项，启动镜像只留 `acer-core.macho` 和 `acer-side.macho`。Windows 测试分区已删，macOS 扩到 1.0 TB。

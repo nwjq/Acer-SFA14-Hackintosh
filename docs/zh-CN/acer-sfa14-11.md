@@ -1463,7 +1463,7 @@ xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation
   tools/acer-sfa14-11/grow-apfs.m -o build/acer-sfa14-11/grow-apfs
 ```
 
-将可执行文件传到宏碁。在宏碁运行 `./grow-apfs` 查看容量。仅原镜像未扩容时执行 `sudo ./grow-apfs --grow`。已扩满时直接返回。首次扩容使用同一请求的诊断版，整理后的工具已在扩满的实机上复验查询和重复执行。
+将可执行文件传到宏碁。在宏碁运行 `./grow-apfs` 查看容量。容器小于分区时执行 `sudo ./grow-apfs --grow`。1 月 1 日删掉 Windows 测试分区后，用它从 850 GB 在线扩到 1.0 TB。已扩满时直接返回。首次扩容使用同一请求的诊断版，整理后的工具已在扩满的实机上复验查询和重复执行。
 
 ### E01 Safari 浏览
 
