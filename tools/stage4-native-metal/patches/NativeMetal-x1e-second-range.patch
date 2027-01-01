@@ -1,0 +1,54 @@
+diff --git a/rust/backend-xnu-adreno/src/abi.rs b/rust/backend-xnu-adreno/src/abi.rs
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -49,6 +49,7 @@ pub mod method {
+     pub const BIND_SCANOUT_UBWC: u32 = 22;
+     pub const FRAME_HOLD: u32 = 23;
+     pub const BIND_SURFACE: u32 = 24;
++    pub const GROW_VA: u32 = 25;
+ }
+ 
+ pub mod params_flags {
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -1588,6 +1588,22 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     }
+ 
+     fn alloc_iova(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
++        match self.alloc_iova_in_ranges(size, align) {
++            Err(XnuAdrenoError::VaSpaceExhausted) => {
++                // The process filled its part of the address space. Kernels that can give it a second one do so once.
++                let mut more = [0u8; 16];
++                let got = self.transport.call_tunnel(method::GROW_VA, &[], &mut more);
++                if got.ok() != Some(16) { return Err(XnuAdrenoError::VaSpaceExhausted); }
++                let word = |i: usize| u64::from_ne_bytes(more[i..i + 8].try_into().unwrap());
++                if word(8) == 0 { return Err(XnuAdrenoError::VaSpaceExhausted); }
++                self.iova_alloc.free(word(0), word(8));
++                self.alloc_iova_in_ranges(size, align)
++            }
++            r => r,
++        }
++    }
++
++    fn alloc_iova_in_ranges(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
+         if size >= 0x20_0000 && align < 0x20_0000 {
+             if let Ok(va) = self.iova_alloc.alloc(size, 0x20_0000) {
+                 return Ok(va);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -45,11 +45,11 @@ const DESKTOP_MAX_SEGMENTS: u32 = 128;
+ 
+ /// Desktop macOS resident memory quota for `ResourceRegistry` (tracks driver-owned wired GPU BOs
+ /// only, excluding host-imported memory). Scales dynamically with unified RAM on macOS
+-/// (`48%` at <= 10 GiB visible RAM, `55%` above 10 GiB, clamped to `[4 GiB, 8 GiB]`), with an
++/// (`48%` at <= 10 GiB visible RAM, `55%` above 10 GiB, clamped to `[4 GiB, 20 GiB]`), with an
+ /// optional `NATIVE_METAL_MAX_RESIDENT_MIB` override.
+ const DESKTOP_MIN_RESIDENT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+ #[allow(dead_code)]
+-const DESKTOP_MAX_RESIDENT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
++const DESKTOP_MAX_RESIDENT_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB
+ 
+ fn desktop_resident_quota_bytes() -> u64 {
+     if let Ok(val) = std::env::var("NATIVE_METAL_MAX_RESIDENT_MIB") {

@@ -1,0 +1,143 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -12,6 +12,8 @@
+ #include <cstring>
+ #include <fcntl.h>
+ #include <map>
++#include "air_to_nir/X1EMipWrite.hpp"
++
+ #include <string>
+ #include <memory>
+ #include <mutex>
+@@ -1031,6 +1033,11 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+         }
+     }
++    // Entries of older builds that took the access mode of a texture_buffer store for a level and dropped the store.
++    for (uint32_t i = 0; i < n_bind; ++i)
++        for (uint32_t k = 0; r.bindings[i].kind == x1e_mip::binding && k < n_bind; ++k)
++            if (r.bindings[k].kind == NM_AIR_BIND_TEXTURE && r.bindings[k].tex_dim == 5u /* texture_buffer */ &&
++                r.bindings[k].metal_index == r.bindings[i].metal_index) return fail_load(NM_AIR_CACHE_ERR_MISMATCH);
+ 
+     if ((ast = alloc_arr(r.inputs, n_in, 1024u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+     r.input_count = n_in;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6058,6 +6058,8 @@ private:
+                     else lod = as_u32(args[3].ssa);
+                 }
+             }
++            // The last argument for a texture_buffer is the access mode. It has no levels.
++            if (dim == GLSL_SAMPLER_DIM_BUF) lod = nir_imm_int(&b_, 0);
+             if (coord->num_components < 4) coord = resize_vec(coord, 4);
+             if (color->num_components < 4) color = resize_vec(color, 4);
+             if (lod->num_components != 1) lod = nir_channel(&b_, lod, 0);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1064,6 +1064,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint32_t oq_mode = NM_VISIBILITY_RESULT_DISABLED;
+         uint64_t oq_offset = 0ULL;
+         int32_t oq_slot_idx = -1;
++        size_t oq_next_slot = 0; // where the next query most likely is
+         bool oq_hw_open = false;
+     };
+     struct PassOqState {
+@@ -1071,7 +1072,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint64_t vis_buf_size = 0ULL;
+         bool vis_accumulate = false;
+         std::vector<NmOqSlotDesc> slots;
++        uint64_t highest = 0ULL;
+         int32_t find_slot(uint64_t off) const {
++            if (slots.empty() || off > highest) return -1; // queries mostly come in rising order
+             for (size_t i = 0; i < slots.size(); ++i) {
+                 if (slots[i].offset == off) return static_cast<int32_t>(i);
+             }
+@@ -1921,9 +1924,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 int32_t new_slot_idx = -1;
+                 if (new_mode != NM_VISIBILITY_RESULT_DISABLED) {
+                     if (!pstate.oq_slots) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+-                    for (size_t si = 0; si < pstate.oq_slots->size(); ++si) {
++                    const size_t n_slots = pstate.oq_slots->size();
++                    for (size_t k = 0, si = pstate.oq_next_slot; k < n_slots; ++k, ++si) {
++                        if (si >= n_slots) si = 0;
+                         if ((*pstate.oq_slots)[si].offset == new_offset) {
+                             new_slot_idx = static_cast<int32_t>(si);
++                            pstate.oq_next_slot = si + 1u;
+                             break;
+                         }
+                     }
+@@ -2801,6 +2807,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         sd.offset = ooff;
+                                         sd.mode = om;
+                                         cur_pass_oq.slots.push_back(sd);
++                                        cur_pass_oq.highest = std::max(cur_pass_oq.highest, ooff);
+                                     }
+                                 }
+                             }
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -7549,6 +7549,11 @@ impl PreparedInProcessBatch {
+         Ok(frozen)
+     }
+ 
++    /// Commands, resources, relocations, fences and payload bytes, for the message when one is over its limit.
++    pub fn counts(&self) -> [usize; 5] {
++        [self.commands.len(), self.resources.len(), self.relocs.len(), self.fences.len(), self.payload.len()]
++    }
++
+     pub fn serialize_inprocess_into(
+         self,
+         mut batch_bytes: Vec<u8>,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -8922,11 +8922,12 @@ fn batch_commit_impl(
+         // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
+         // `pm4-a740` completely outside `d.inner.lock()` so concurrent worker threads
+         // (`resource_alloc`, `wait_fence`, `prepare_cpu_read`) are never stalled!
++        let counts = prepared.counts();
+         let (mut frozen, recycled_vecs) = match prepared.serialize_inprocess_into(wire_buf) {
+             Ok(pair) => pair,
+             Err(e) => {
+                 if let Ok(mut g) = d.inner.lock() {
+-                    g.last_error = format!("serialize_inprocess failed: {:?}", e);
++                    g.last_error = format!("serialize_inprocess failed: {e:?}, commands, resources, relocs, fences, payload = {counts:?}");
+                 }
+                 return NM_V2_ERR_PLAN;
+             }
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -19,9 +19,9 @@ extern "C" {
+ #define NM_COMMAND_BATCH_ABI_MINOR     UINT16_C(2)
+ #define NM_COMMAND_BATCH_MAX_BYTES     UINT32_C(268435456)  /* 256 MiB */
+ #define NM_COMMAND_BATCH_MAX_COMMANDS  UINT32_C(1048576)
+-#define NM_COMMAND_BATCH_MAX_RESOURCES UINT32_C(65536)
+-#define NM_COMMAND_BATCH_MAX_RELOCS    UINT32_C(1048576)
+-#define NM_COMMAND_BATCH_MAX_FENCES    UINT32_C(4096)
++#define NM_COMMAND_BATCH_MAX_RESOURCES UINT32_C(1048576)
++#define NM_COMMAND_BATCH_MAX_RELOCS    UINT32_C(4194304)
++#define NM_COMMAND_BATCH_MAX_FENCES    UINT32_C(65536)
+ #define NM_MAX_IB_SEGMENTS_PER_SUBMIT  UINT32_C(128)
+ 
+ enum NmCommandOpcode {
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -9,9 +9,9 @@ pub const NM_COMMAND_BATCH_ABI_MAJOR: u16 = 1;
+ pub const NM_COMMAND_BATCH_ABI_MINOR: u16 = 2;
+ pub const NM_COMMAND_BATCH_MAX_BYTES: u32 = 256 * 1024 * 1024;
+ pub const NM_COMMAND_BATCH_MAX_COMMANDS: u32 = 1_048_576;
+-pub const NM_COMMAND_BATCH_MAX_RESOURCES: u32 = 65_536;
+-pub const NM_COMMAND_BATCH_MAX_RELOCS: u32 = 1_048_576;
+-pub const NM_COMMAND_BATCH_MAX_FENCES: u32 = 4_096;
++pub const NM_COMMAND_BATCH_MAX_RESOURCES: u32 = 1_048_576;
++pub const NM_COMMAND_BATCH_MAX_RELOCS: u32 = 4_194_304;
++pub const NM_COMMAND_BATCH_MAX_FENCES: u32 = 65_536;
+ pub const NM_MAX_IB_SEGMENTS_PER_SUBMIT: u32 = 128;
+ 
+ #[repr(u16)]

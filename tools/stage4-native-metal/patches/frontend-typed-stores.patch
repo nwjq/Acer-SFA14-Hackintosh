@@ -1,0 +1,30 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10477,6 +10477,8 @@ - (void)dealloc {
+ @end
+ 
+ static constexpr uint32_t kNMV2MaxTextureSlots = 128;
++// 32 bytes for each query of a pass. Apple allows a visibility result buffer of 256 KiB, which is 32768 queries.
++static constexpr uint32_t kNMV2OqScratchBytes = 1024u * 1024u;
+ static_assert(kNMV2MaxTextureSlots == x1e_mip::textures);
+ static_assert(NM_A740_BINDLESS_SLOT_COUNT == x1e_mip::slot(2));
+ static_assert(NM_A740_SLOT_TEXTURE_BASE == 32);
+@@ -21392,7 +21394,7 @@ - (NMV2TransientBO *)_takeQueueOqScratchBo {
+     // Allocate outside queue lock; non-poolable so CB retirement returns it exclusively via
+     // `_returnQueueOqScratchBo:` only after its GPU fence retires cleanly (never shared between
+     // concurrently in-flight CBs, so a timed-out/quarantined CB can never poison a sibling CB).
+-    NMV2TransientBO *fresh = nm_v2_alloc_transient_bo_ex(_device, NM_RES_BUFFER, nullptr, 0, 64u * 1024u, NO);
++    NMV2TransientBO *fresh = nm_v2_alloc_transient_bo_ex(_device, NM_RES_BUFFER, nullptr, 0, kNMV2OqScratchBytes, NO);
+     if (!fresh || fresh->_res.token_id == 0 || fresh->_res.gpu_va == 0ULL || (fresh->_res.gpu_va & 31ULL) != 0ULL) {
+         return nil;
+     }
+@@ -23114,7 +23116,7 @@ - (NMV2TransientBO *)_ensureOqScratchBo {
+     }
+     NMV2TransientBO *bo = _queue
+         ? [_queue _takeQueueOqScratchBo]
+-        : nm_v2_alloc_pooled_staging_bo(_device, nullptr, 0, 64u * 1024u, NO);
++        : nm_v2_alloc_pooled_staging_bo(_device, nullptr, 0, kNMV2OqScratchBytes, NO);
+     if (!bo || bo->_res.token_id == 0 || bo->_res.gpu_va == 0ULL || (bo->_res.gpu_va & 31ULL) != 0ULL) {
+         return nil;
+     }
