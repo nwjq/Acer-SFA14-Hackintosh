@@ -1,0 +1,522 @@
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -181,6 +181,7 @@ fn check_bindless_slice(slot: u32, offset: u64, slice_bytes: u64) -> Result<(),
+ /// Render-pipeline bind payload, kept out of line so `PlannedOp` stays small and `Copy`.
+ #[derive(Debug, Clone, Copy)]
+ struct PlannedRenderPipeline {
++    source: usize, // Optional identity of an immutable pipeline retained by this batch.
+     pso: RenderPipelineState,
+     mrt_ext: Option<RenderPipelineMrtExt>,
+     linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+@@ -1304,6 +1305,48 @@ impl CommandPlan {
+         sds_va: u64,
+         sds_dwords: u32,
+         sds_bo: Option<NmResourceToken>,
++    ) -> Result<(), PlanError> {
++        self.bind_render_pipeline_from_source(
++            0, pso, mrt_ext, linkage_ext, ext2, ext2_bos, fill_mode, sds_va, sds_dwords, sds_bo,
++        )
++    }
++
++    /// The source identifies immutable shader state, extensions and private BOs for the
++    /// lifetime of this plan. Dynamic raster state and the optional SDS are checked separately.
++    /// A rollback truncates the arena, so no index can survive its corresponding leases.
++    #[allow(clippy::too_many_arguments)]
++    pub fn try_rebind_render_pipeline(
++        &mut self, source: usize, cull: native_metal_schema::CullMode, clockwise: bool,
++        fill_mode: u32, sds_va: u64, sds_dwords: u32, sds_bo: Option<NmResourceToken>,
++    ) -> bool {
++        if source == 0 || self.active_pass_id == 0 {
++            return false;
++        }
++        for (index, prev) in self.arenas.render_pipelines.iter().enumerate().rev().take(4) {
++            if prev.source == source && prev.pso.cull_mode == cull && prev.pso.front_facing_cw == clockwise
++                && prev.fill_mode == fill_mode && prev.sds_va == sds_va
++                && prev.sds_dwords == sds_dwords && prev.sds_bo == sds_bo
++            {
++                self.ops.push(PlannedOp::BindRenderPipeline { pipeline: index as u32 });
++                return true;
++            }
++        }
++        false
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub fn bind_render_pipeline_from_source(
++        &mut self,
++        source: usize,
++        pso: RenderPipelineState,
++        mrt_ext: Option<RenderPipelineMrtExt>,
++        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
++        ext2: Option<NmRenderPipelineExt2Payload>,
++        ext2_bos: &[NmResourceToken],
++        fill_mode: u32,
++        sds_va: u64,
++        sds_dwords: u32,
++        sds_bo: Option<NmResourceToken>,
+     ) -> Result<(), PlanError> {
+         if self.active_pass_id == 0 {
+             return Err(PlanError::PassNotOpen);
+@@ -1328,6 +1371,7 @@ impl CommandPlan {
+         let ext2_bos = push_range(&mut self.arenas.tokens, ext2_bos);
+         let pipeline = self.arenas.render_pipelines.len() as u32;
+         self.arenas.render_pipelines.push(PlannedRenderPipeline {
++            source,
+             pso,
+             mrt_ext,
+             linkage_ext,
+@@ -2240,6 +2284,31 @@ impl CommandPlan {
+         Ok(())
+     }
+ 
++    /// Common setBytes + direct draw, optionally preceded by one viewport/scissor.
++    /// Validate every fallible input before the first append. The active pass cannot
++    /// change between appends under the caller's plan lock, so no undo log is needed.
++    #[allow(clippy::too_many_arguments)]
++    pub fn draw_primitives_with_bindless<I>(
++        &mut self,
++        viewport: Option<(ViewportRect, ScissorRect, u32, u32)>,
++        slot: u32, pool: NmResourceToken, offset: u64, slice_bytes: u64, refs: I,
++        prim_type: PrimitiveType, vertex_start: u32, vertex_count: u32,
++        instance_count: u32, base_instance: u32,
++    ) -> Result<(), PlanError>
++    where
++        I: IntoIterator<Item = (NmResourceToken, u32)>,
++    {
++        if self.active_pass_id == 0 {
++            return Err(PlanError::PassNotOpen);
++        }
++        check_bindless_slice(slot, offset, slice_bytes)?;
++        if let Some((vp, sc, idx, flags)) = viewport {
++            self.set_viewport_and_scissor_with_flags(vp, sc, idx, flags)?;
++        }
++        self.push_bindless(true, slot, pool, offset, slice_bytes, refs);
++        self.draw_primitives(prim_type, vertex_start, vertex_count, instance_count, base_instance)
++    }
++
+     pub fn draw_primitives(
+         &mut self,
+         prim_type: PrimitiveType,
+@@ -4704,6 +4773,7 @@ impl CommandPlan {
+                 }
+                 PlannedOp::BindRenderPipeline { pipeline } => {
+                     let PlannedRenderPipeline {
++                        source: _,
+                         pso,
+                         mrt_ext,
+                         linkage_ext,
+@@ -9888,6 +9958,49 @@ mod plan_arena_tests {
+         );
+     }
+ 
++    #[test]
++    fn direct_table_draw_matches_transaction_and_rejects_bad_offsets_before_append() {
++        let (reg, t) = setup();
++        let encode = |fast| {
++            let mut plan = new_plan();
++            let color = [RenderPassAttachment {
++                texture: t.rt, resolve_texture: None, load_action: LoadAction::Clear,
++                store_action: StoreAction::Store, clear_value: [0; 4],
++            }];
++            plan.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Sysmem, 0, 0, false, 0).unwrap();
++            plan.bind_render_pipeline(pso(&t)).unwrap();
++            let vp = (ViewportRect { origin_x: 0., origin_y: 0., width: 256., height: 256., znear: 0., zfar: 1. },
++                      ScissorRect { x: 7, y: 9, width: 64, height: 64 }, 0, 0);
++            let pt = PrimitiveType::TriangleList;
++            if fast {
++                let count = plan.ops.len();
++                assert!(plan.draw_primitives_with_bindless(Some(vp), 0, t.pool, 32, 64,
++                        [(t.vb, ACCESS_WRITE)], pt, 0, 3, 1, 0).is_err());
++                assert_eq!(plan.ops.len(), count);
++                assert!(!plan.explicit_leases.iter().any(|(tok, _)| tok == t.vb || tok == t.pool));
++            }
++            for i in 0..16 {
++                let viewport = (i % 2 == 0).then_some(vp);
++                let refs = [(t.ubo, ACCESS_READ), (t.tex, ACCESS_READ)];
++                let off = u64::from(i) * 128;
++                if fast {
++                    plan.draw_primitives_with_bindless(viewport, 0, t.pool, off, 128, refs, pt, i, 3, 2, 1).unwrap();
++                } else {
++                    plan.run_transactional(|p| {
++                        if let Some((v, sc, idx, flags)) = viewport {
++                            p.set_viewport_and_scissor_with_flags(v, sc, idx, flags)?;
++                        }
++                        p.set_graphics_bindless_at_iter(0, t.pool, off, 128, refs)?;
++                        p.draw_primitives(pt, i, 3, 2, 1)
++                    }).unwrap();
++                }
++            }
++            plan.end_render_pass().unwrap();
++            plan.freeze_to_batch_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap().batch_bytes
++        };
++        assert_eq!(encode(true), encode(false));
++    }
++
+     #[test]
+     fn rolled_back_transaction_drops_its_arena_payloads() {
+         let (reg, t) = setup();
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -293,10 +293,9 @@ pub struct ResourceLeaseSet {
+     leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
+     tx_active: bool,
+     tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
+-    /// R5: 4-slot MRU `(key, mask)` skip avoiding redundant FxHashMap lookups on repeated compute/draw buffers.
+-    /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
+-    recent: [((u64, u32), u32); 4],
+-    recent_next: usize,
++    /// Direct-mapped (id, generation, mask). Collisions go back to the authoritative
++    /// map, and clearing or rolling back invalidates all cached permissions.
++    recent: [(u64, u32, u32); 16],
+ }
+ 
+ impl ResourceLeaseSet {
+@@ -305,27 +304,10 @@ impl ResourceLeaseSet {
+             leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
+             tx_active: false,
+             tx_undo: Vec::with_capacity(undo_cap),
+-            recent: [((0, 0), 0); 4],
+-            recent_next: 0,
++            recent: Default::default(),
+         }
+     }
+ 
+-    #[inline]
+-    fn record_recent(&mut self, key: (u64, u32), mask: u32) {
+-        if key.0 == 0 {
+-            return;
+-        }
+-        for slot in &mut self.recent {
+-            if slot.0 == key {
+-                slot.1 |= mask;
+-                return;
+-            }
+-        }
+-        let idx = self.recent_next;
+-        self.recent[idx] = (key, mask);
+-        self.recent_next = (idx + 1) & 3;
+-    }
+-
+     #[inline]
+     pub fn capacity(&self) -> usize {
+         self.leases.capacity()
+@@ -351,15 +333,18 @@ impl ResourceLeaseSet {
+             .or_insert((token, access_mask));
+     }
+ 
++    #[inline]
+     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
+-        let key = (token.id, token.generation);
+-        if key.0 != 0 {
+-            for &(rk, rmask) in &self.recent {
+-                if rk == key && (rmask & access_mask) == access_mask {
+-                    return;
+-                }
+-            }
++        let slot = token.id as usize & (self.recent.len() - 1);
++        let (id, generation, mask) = self.recent[slot];
++        if id == token.id && id != 0 && generation == token.generation && mask & access_mask == access_mask {
++            return;
+         }
++        self.add_uncached(token, access_mask, slot);
++    }
++
++    fn add_uncached(&mut self, token: NmResourceToken, access_mask: u32, slot: usize) {
++        let key = (token.id, token.generation);
+         let final_mask = match self.leases.entry(key) {
+             std::collections::hash_map::Entry::Occupied(mut occ) => {
+                 let prev = *occ.get();
+@@ -382,7 +367,7 @@ impl ResourceLeaseSet {
+                 access_mask
+             }
+         };
+-        self.record_recent(key, final_mask);
++        self.recent[slot] = (token.id, token.generation, final_mask);
+     }
+ 
+     /// Drops every lease and any open transaction, keeping the undo log's capacity.
+@@ -390,8 +375,7 @@ impl ResourceLeaseSet {
+         self.leases.clear();
+         self.tx_active = false;
+         self.tx_undo.clear();
+-        self.recent = [((0, 0), 0); 4];
+-        self.recent_next = 0;
++        self.recent = Default::default();
+     }
+ 
+     pub fn begin_tx(&mut self) {
+@@ -406,8 +390,7 @@ impl ResourceLeaseSet {
+ 
+     pub fn rollback_tx(&mut self) {
+         self.tx_active = false;
+-        self.recent = [((0, 0), 0); 4];
+-        self.recent_next = 0;
++        self.recent = Default::default();
+         for (key, prev) in self.tx_undo.drain(..).rev() {
+             match prev {
+                 Some(v) => {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -4290,6 +4290,29 @@ pub struct NmV2ViewportScissorEntry {
+     pub flags: u32,
+ }
+ 
++impl NmV2ViewportScissorEntry {
++    fn mapped(&self) -> (ViewportRect, ScissorRect, u32, u32) {
++        (
++            ViewportRect {
++                origin_x: self.origin_x,
++                origin_y: self.origin_y,
++                width: self.width,
++                height: self.height,
++                znear: self.znear,
++                zfar: self.zfar,
++            },
++            ScissorRect {
++                x: self.scissor_x,
++                y: self.scissor_y,
++                width: self.scissor_w,
++                height: self.scissor_h,
++            },
++            self.viewport_index,
++            self.flags,
++        )
++    }
++}
++
+ fn map_cull_mode(v: u32) -> CullMode {
+     match v {
+         1 => CullMode::Front,
+@@ -7954,7 +7977,18 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
+     batch: *mut NmV2CommandBatch,
+     bundle: *const NmV2DrawBundle,
+ ) -> i32 {
+-    commit_draw_bundle(batch, bundle, None)
++    commit_draw_bundle(batch, bundle, None, 0)
++}
++
++// Private frontend entry point. The CB retains the immutable PSO, including its
++// private BOs, until completion. The address is compared only, never dereferenced.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_commit_draw_bundle_for_pso(
++    batch: *mut NmV2CommandBatch,
++    bundle: *const NmV2DrawBundle,
++    source: usize,
++) -> i32 {
++    commit_draw_bundle(batch, bundle, None, source)
+ }
+ 
+ #[unsafe(no_mangle)]
+@@ -7967,13 +8001,14 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle_with_bounds(
+     if !(0.0 <= lo && lo <= hi && hi <= 1.0) {
+         return NM_V2_ERR_INVALID_ARG;
+     }
+-    commit_draw_bundle(batch, bundle, Some([lo, hi]))
++    commit_draw_bundle(batch, bundle, Some([lo, hi]), 0)
+ }
+ 
+ fn commit_draw_bundle(
+     batch: *mut NmV2CommandBatch,
+     bundle: *const NmV2DrawBundle,
+     depth_bounds: Option<[f32; 2]>,
++    source: usize,
+ ) -> i32 {
+     guard_ffi(|| {
+         if batch.is_null() || bundle.is_null() {
+@@ -8036,22 +8071,58 @@ fn commit_draw_bundle(
+             };
+         }
+ 
+-        // Pre-validate & unpack all optional sections BEFORE acquiring `b.plan` lock.
+-        let pipe_args = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 {
+-            match build_render_pipeline_args(
+-                bnd.pipe_desc,
+-                bnd.mrt_ext,
+-                bnd.linkage_ext,
+-                bnd.ext2,
+-                bnd.vs_pvt_id,
+-                bnd.vs_pvt_gen,
+-                bnd.vs_pvt_kind,
+-                bnd.vs_pvt_flags,
+-                bnd.fs_pvt_id,
+-                bnd.fs_pvt_gen,
+-                bnd.fs_pvt_kind,
+-                bnd.fs_pvt_flags,
++        const DIRECT_TABLE: u32 = NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_BINDLESS_0;
++        if f == DIRECT_TABLE || (f == (DIRECT_TABLE | NM_V2_DRAW_BUNDLE_VIEWPORTS) && bnd.viewport_count == 1) {
++            let viewport = if f == DIRECT_TABLE {
++                None
++            } else {
++                let Some(v) = (unsafe { bnd.viewports.as_ref() }) else {
++                    return NM_V2_ERR_INVALID_ARG;
++                };
++                if v.viewport_index >= 16 {
++                    return NM_V2_ERR_INVALID_ARG;
++                }
++                Some(v.mapped())
++            };
++            let (slot, pool, offset, bytes, refs) = match parse_bindless_slot(&bnd.bindless[0]) {
++                Ok(v) => v,
++                Err(rc) => return rc,
++            };
++            let Some(pt) = map_prim_type(bnd.draw_prim_type) else {
++                return NM_V2_ERR_INVALID_ARG;
++            };
++            let b = unsafe { &*batch };
++            let Ok(mut p) = b.plan.lock() else {
++                return NM_V2_ERR_FAULT;
++            };
++            return match p.draw_primitives_with_bindless(
++                viewport, slot, pool, offset, bytes, refs.iter(), pt, bnd.draw_vertex_start,
++                bnd.draw_count, bnd.draw_instance_count, bnd.draw_base_instance,
+             ) {
++                Ok(()) => NM_V2_OK,
++                Err(_) => NM_V2_ERR_PLAN,
++            };
++        }
++
++        // External callers still validate the entire pipeline up front. The frontend
++        // supplies a stable PSO identity, so defer conversion until a plan cache miss.
++        let build_pipe = || build_render_pipeline_args(
++            bnd.pipe_desc,
++            bnd.mrt_ext,
++            bnd.linkage_ext,
++            bnd.ext2,
++            bnd.vs_pvt_id,
++            bnd.vs_pvt_gen,
++            bnd.vs_pvt_kind,
++            bnd.vs_pvt_flags,
++            bnd.fs_pvt_id,
++            bnd.fs_pvt_gen,
++            bnd.fs_pvt_kind,
++            bnd.fs_pvt_flags,
++        );
++        let bind_pipe = f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE != 0;
++        let pipe_args = if bind_pipe && source == 0 {
++            match build_pipe() {
+                 Ok(v) => Some(v),
+                 Err(rc) => return rc,
+             }
+@@ -8110,24 +8181,7 @@ fn commit_draw_bundle(
+                 if e.viewport_index >= 16 {
+                     return NM_V2_ERR_INVALID_ARG;
+                 }
+-                *dst = (
+-                    ViewportRect {
+-                        origin_x: e.origin_x,
+-                        origin_y: e.origin_y,
+-                        width: e.width,
+-                        height: e.height,
+-                        znear: e.znear,
+-                        zfar: e.zfar,
+-                    },
+-                    ScissorRect {
+-                        x: e.scissor_x,
+-                        y: e.scissor_y,
+-                        width: e.scissor_w,
+-                        height: e.scissor_h,
+-                    },
+-                    e.viewport_index,
+-                    e.flags,
+-                );
++                *dst = e.mapped();
+             }
+             Some((mapped, slice.len()))
+         } else {
+@@ -8229,7 +8283,7 @@ fn commit_draw_bundle(
+         };
+ 
+         let tx_res: Result<(), i32> = p.run_transactional(|p| {
+-            if let Some((pso, ext, link, ext2_opt, ext2_bos)) = pipe_args {
++            if bind_pipe {
+                 let sds_bo = if bnd.sds_bo_id != 0 {
+                     Some(token_from_raw(
+                         bnd.sds_bo_id,
+@@ -8240,20 +8294,22 @@ fn commit_draw_bundle(
+                 } else {
+                     None
+                 };
+-                if p.bind_render_pipeline_sds_slice(
+-                    pso,
+-                    ext,
+-                    link,
+-                    ext2_opt,
+-                    ext2_bos.as_slice(),
+-                    bnd.fill_mode,
+-                    bnd.sds_va,
+-                    bnd.sds_dwords,
+-                    sds_bo,
+-                )
+-                .is_err()
+-                {
+-                    return Err(NM_V2_ERR_PLAN);
++                let reused = source != 0 && !bnd.pipe_desc.is_null() && {
++                    let desc = unsafe { &*bnd.pipe_desc };
++                    p.try_rebind_render_pipeline(
++                        source, map_cull_mode(desc.cull_mode), desc.front_facing_cw != 0,
++                        bnd.fill_mode, bnd.sds_va, bnd.sds_dwords, sds_bo,
++                    )
++                };
++                if !reused {
++                    let (pso, ext, link, ext2_opt, ext2_bos) = match pipe_args {
++                        Some(args) => args,
++                        None => build_pipe()?,
++                    };
++                    p.bind_render_pipeline_from_source(
++                        source, pso, ext, link, ext2_opt, ext2_bos.as_slice(),
++                        bnd.fill_mode, bnd.sds_va, bnd.sds_dwords, sds_bo,
++                    ).map_err(|_| NM_V2_ERR_PLAN)?;
+                 }
+             }
+             if let Some(pf) = prefetch_pl {
+@@ -15063,6 +15119,47 @@ mod tests {
+         }
+         nm_v2_batch_destroy(b_tx);
+ 
++        // Alternate two retained PSOs, vary dynamic raster state and invalidate SDS.
++        // A failed first bind must not leave a reusable pipeline or its leases behind.
++        let switches = |cached: bool| {
++            let mut batch = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++            assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(batch, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
++            let bind = |bnd: &NmV2DrawBundle, source| {
++                if cached {
++                    nm_v2_batch_commit_draw_bundle_for_pso(batch, bnd, source)
++                } else {
++                    nm_v2_batch_commit_draw_bundle(batch, bnd)
++                }
++            };
++            assert_eq!(bind(&bad_bundle, 1), NM_V2_ERR_PLAN);
++            for i in 0..12 {
++                let mut desc = pso;
++                desc.blend_enable = i & 1;
++                desc.cull_mode = u32::from(i >= 4);
++                desc.front_facing_cw = u32::from(i >= 6);
++                let mut draw = bundle;
++                draw.pipe_desc = &desc;
++                draw.fill_mode = u32::from(i >= 8);
++                if i >= 10 {
++                    draw.sds_va = 0;
++                    draw.sds_dwords = 0;
++                    draw.sds_bo_id = 0;
++                }
++                assert_eq!(bind(&draw, 1 + (i & 1) as usize), NM_V2_OK);
++            }
++            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
++            let plan = core::mem::replace(&mut *unsafe { &*batch }.plan.lock().unwrap(),
++                                          CommandPlan::new(99, BackendKind::XnuAdreno, 0, 0));
++            nm_v2_batch_destroy(batch);
++            let g = unsafe { &*dev }.inner.lock().unwrap();
++            plan.freeze_to_batch_inprocess(&g.registry, &mut CacheOwnershipTracker::default(),
++                                           g.backend.address_space_generation()).unwrap().batch_bytes
++        };
++        let (plain, cached) = (switches(false), switches(true));
++        assert_eq!(&plain[..40], &cached[..40]);
++        assert_eq!(&plain[48..], &cached[48..]); // only batch_id differs
++
+         // 5. Commit a bundled batch and verify 0-trap `nm_v2_resource_try_retire_for_reuse` + `reset_ubwc_flags`!
+         let mut b_commit: *mut NmV2CommandBatch = core::ptr::null_mut();
+         assert_eq!(nm_v2_batch_create(dev, &mut b_commit), NM_V2_OK);

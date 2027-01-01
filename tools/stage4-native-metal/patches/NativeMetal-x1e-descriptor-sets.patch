@@ -1,0 +1,321 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -664,8 +664,9 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t
+                                      const uint8_t *data, uint32_t byte_len);
+ NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
+                                     bool emit_update_cntl = true);
+-NmEmitStatus emit_graphics_bindless_update(IbWriter &writer);
+-NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va);
++NmEmitStatus emit_graphics_bindless_update(IbWriter &writer, uint8_t mask = 0xffu);
++NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
++                                   bool per_set = false);
+ NmEmitStatus emit_shader_ubo_state(IbWriter &writer, uint32_t stage, uint32_t ubo_idx,
+                                    uint64_t va, uint64_t size_bytes);
+ NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload &pl);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -947,6 +947,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     for (uint32_t fi = 0; fi < hdr.fence_count; ++fi) {
+         writer.add_fence(fences[fi]);
+     }
++    static const bool per_set_updates = [] {
++        const char *e = std::getenv("NM_DISABLE_BINDLESS_MASK");
++        return !e || e[0] != '1';
++    }();
+     struct PassInnerState {
+         bool pipe_bound = false;
+         bool lrz_in_gmem = false;
+@@ -1001,7 +1005,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint32_t fb_tex_count = 0u;
+         std::vector<uint32_t> *fb_load_offsets = nullptr;
+         const RasterRateView *rate = nullptr; // rate map pass: scale of the viewports
+-        bool gfx_bindless_dirty = false;
++        // Each pass, fused span and binning body starts fresh. The first full
++        // update is part of the recorded body, so it executes on every tile.
++        uint8_t gfx_bindless_dirty = 0;
++        // A boundary widens the next real update, including a pending one.
++        // It never creates an update for inherited, unchanged bases.
++        bool gfx_bindless_full = true;
+         bool last_pr_valid = false;
+         bool last_pr_en = false;
+         uint32_t last_pr_idx = 0u;
+@@ -1384,6 +1393,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         const uint32_t n_new_bo = record_only ? 0u : count_new_bos_for(dst_writer, idx);
+         NmEmitStatus rs = NM_EMIT_OK;
+ 
++        // A7xx SP_UPDATE_CNTL has one SS6_BINDLESS bit per base (a6xx.xml).
++        // Pool slices stay immutable while referenced. Only base writes since
++        // the previous draw need invalidation, independent of draw opcode.
++        auto flush_bindless = [&]() -> NmEmitStatus {
++            if (!pstate.gfx_bindless_dirty) return NM_EMIT_OK;
++            const uint8_t mask = !per_set_updates || pstate.gfx_bindless_full
++                ? 0xffu : pstate.gfx_bindless_dirty;
++            const auto status = emit_graphics_bindless_update(dst_writer, mask);
++            if (status == NM_EMIT_OK) {
++                pstate.gfx_bindless_dirty = 0;
++                pstate.gfx_bindless_full = false;
++            }
++            return status;
++        };
++
+         auto ensure_oq_open_for_draw = [&](IbWriter &w) -> NmEmitStatus {
+             if (pstate.oq_slot_idx < 0 || pstate.oq_hw_open || !pstate.oq_slots) return NM_EMIT_OK;
+             auto &slot = (*pstate.oq_slots)[static_cast<size_t>(pstate.oq_slot_idx)];
+@@ -1606,6 +1630,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 pstate.multisample = rp_pl.sample_count > 1u;
+                 pstate.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
+                 pstate.vs_dp_dwords = ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u;
++                // No separate layout identity in the batch. Treat every
++                // non-deduplicated pipeline bind as a possible layout change.
++                pstate.gfx_bindless_full = true;
+                 pstate.last_pipe_valid = true;
+                 pstate.last_pipe_off = c.payload_offset;
+                 pstate.last_pipe_len = c.payload_bytes;
+@@ -1922,7 +1949,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (rs == NM_EMIT_OK && slot < 8u) {
+                     pstate.last_bl_valid[slot] = true;
+                     pstate.last_bl_va[slot] = bl_va;
+-                    pstate.gfx_bindless_dirty = true;
++                    pstate.gfx_bindless_dirty |= 1u << slot;
+                 }
+                 return rs;
+             }
+@@ -1985,11 +2012,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                if (pstate.gfx_bindless_dirty) {
+-                    rs = emit_graphics_bindless_update(dst_writer);
+-                    if (rs != NM_EMIT_OK) return rs;
+-                    pstate.gfx_bindless_dirty = false;
+-                }
++                rs = flush_bindless();
++                if (rs != NM_EMIT_OK) return rs;
+                 rs = emit_depth_mode_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+                 if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) {
+@@ -2037,11 +2061,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                if (pstate.gfx_bindless_dirty) {
+-                    rs = emit_graphics_bindless_update(dst_writer);
+-                    if (rs != NM_EMIT_OK) return rs;
+-                    pstate.gfx_bindless_dirty = false;
+-                }
++                rs = flush_bindless();
++                if (rs != NM_EMIT_OK) return rs;
+                 rs = emit_depth_mode_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+                 if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) {
+@@ -2080,11 +2101,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                if (pstate.gfx_bindless_dirty) {
+-                    rs = emit_graphics_bindless_update(dst_writer);
+-                    if (rs != NM_EMIT_OK) return rs;
+-                    pstate.gfx_bindless_dirty = false;
+-                }
++                rs = flush_bindless();
++                if (rs != NM_EMIT_OK) return rs;
+                 rs = emit_depth_mode_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+                 if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) {
+@@ -2133,11 +2151,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                if (pstate.gfx_bindless_dirty) {
+-                    rs = emit_graphics_bindless_update(dst_writer);
+-                    if (rs != NM_EMIT_OK) return rs;
+-                    pstate.gfx_bindless_dirty = false;
+-                }
++                rs = flush_bindless();
++                if (rs != NM_EMIT_OK) return rs;
+                 rs = emit_depth_mode_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+                 if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) {
+@@ -2168,6 +2183,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_WAIT_FENCE:
+             case NM_CMD_SIGNAL_FENCE: {
+                 pstate.indirect_wfm_done = false;
++                pstate.gfx_bindless_full = true;
+                 // In-pass MTLFence updateFence:/waitForFence: synchronization (safe in Sysmem & GMEM replay).
+                 if (!record_only) {
+                     rs = dst_writer.ensure_budget(24, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+@@ -2181,6 +2197,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
+                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL);
++                if (!fb_fetch_only) pstate.gfx_bindless_full = true;
+                 if (!record_only) {
+                     if (fb_fetch_only) {
+                         // X1E_B4_SKIP_DRAW0_FBF: if no draw in this pass has written RB yet and
+@@ -2494,8 +2511,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         return NM_EMIT_OK;
+     };
+ 
++    // Only carry CS state across consecutive binds/dispatches. A pipeline
++    // change, barrier or other work ends the run. Check the segment *after*
++    // ensure_budget: continuation IBs also restore all live sets in open_segment.
++    uint32_t cs_bindless_segment = 0;
+     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
+         const auto &cmd = commands[ci];
++        if (cmd.opcode != NM_CMD_SET_COMPUTE_BINDLESS && cmd.opcode != NM_CMD_DISPATCH_COMPUTE &&
++            cmd.opcode != NM_CMD_DISPATCH_COMPUTE_INDIRECT) {
++            cs_bindless_segment = 0;
++        }
+         emit_set_current_command(ci, cmd.opcode);
+         g_pm4_last_ci = ci;
+         g_pm4_last_op = cmd.opcode;
+@@ -2574,6 +2599,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             return attach_refs_for(ci);
+         };
+ 
++        auto bind_compute_set = [&](uint32_t slot, uint64_t va) -> NmEmitStatus {
++            const bool partial = per_set_updates && cs_bindless_segment == writer.segment_count() &&
++                slot < 8u && writer.compute_state().bindless_va[slot] != va;
++            const auto status = emit_compute_bindless(writer, slot, va, partial);
++            if (status != NM_EMIT_OK) return status;
++            writer.set_compute_bindless(slot, va, find_token_for_va(ci, va));
++            cs_bindless_segment = writer.segment_count();
++            return NM_EMIT_OK;
++        };
++
+         switch (cmd.opcode) {
+             case NM_CMD_NOP: {
+                 st = writer.ensure_budget(2, 0, 0, 0);
+@@ -5724,9 +5759,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (st != NM_EMIT_OK) return st;
+                 st = attach_cmd_refs();
+                 if (st != NM_EMIT_OK) return st;
+-                st = emit_compute_bindless(writer, slot, bl_va);
++                st = bind_compute_set(slot, bl_va);
+                 if (st != NM_EMIT_OK) return st;
+-                writer.set_compute_bindless(slot, bl_va, find_token_for_va(ci, bl_va));
+                 break;
+             }
+ 
+@@ -5914,18 +5948,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+ 
+                 if (bindless_va != 0) {
+-                    const auto bl_desc = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+-                        0, {
+-                               .desc_size = BINDLESS_DESCRIPTOR_64B,
+-                               .qword = bindless_va,
+-                           });
+-                    st = writer.emit_reg64(bl_desc, 0);
++                    st = bind_compute_set(0u, bindless_va);
+                     if (st != NM_EMIT_OK) return st;
+-
+-                    const auto upd = SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu);
+-                    st = writer.emit_reg32(upd);
+-                    if (st != NM_EMIT_OK) return st;
+-                    writer.set_compute_bindless(0u, bindless_va, find_token_for_va(ci, bindless_va));
+                 }
+ 
+                 // A-P0.4 (Mesa tu_cmd_buffer.cc:9661-9691,9925): A740 instr_cache_size=127 errata.
+@@ -6165,16 +6189,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+ 
+                 if (bindless_va != 0) {
+-                    const auto bl_desc = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+-                        0, {
+-                               .desc_size = BINDLESS_DESCRIPTOR_64B,
+-                               .qword = bindless_va,
+-                           });
+-                    st = writer.emit_reg64(bl_desc, 0);
+-                    if (st != NM_EMIT_OK) return st;
+-                    st = writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
++                    st = bind_compute_set(0u, bindless_va);
+                     if (st != NM_EMIT_OK) return st;
+-                    writer.set_compute_bindless(0u, bindless_va, find_token_for_va(ci, bindless_va));
+                 }
+ 
+                 const auto ev_dbg_label = CP_EVENT_WRITE7_0(
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3905,14 +3905,15 @@ NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bi
+     NmEmitStatus st = writer.emit_reg64(bl, 0);
+     if (st != NM_EMIT_OK) return st;
+     if (!emit_update_cntl) return NM_EMIT_OK;
+-    return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = 0xFFu));
++    return emit_graphics_bindless_update(writer);
+ }
+ 
+-NmEmitStatus emit_graphics_bindless_update(IbWriter &writer) {
+-    return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = 0xFFu));
++NmEmitStatus emit_graphics_bindless_update(IbWriter &writer, uint8_t mask) {
++    return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = mask));
+ }
+ 
+-NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va) {
++NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
++                                   bool per_set) {
+     if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
+@@ -3920,7 +3921,7 @@ NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bin
+         slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
+     NmEmitStatus st = writer.emit_reg64(bl, 0);
+     if (st != NM_EMIT_OK) return st;
+-    return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
++    return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = per_set ? (1u << slot) : 0xffu));
+ }
+ 
+ NmEmitStatus emit_shader_ubo_state(IbWriter &writer, uint32_t stage, uint32_t ubo_idx,
+diff --git a/cpp/pm4-a740/tests/gmem_binning_test.cpp b/cpp/pm4-a740/tests/gmem_binning_test.cpp
+--- a/cpp/pm4-a740/tests/gmem_binning_test.cpp
++++ b/cpp/pm4-a740/tests/gmem_binning_test.cpp
+@@ -40,6 +40,7 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+     ress[2] = make_res(3, NM_RES_TEXTURE_2D, 0x120000000ULL, sizes[2], as_gen, NM_FMT_BGRA8_UNORM, W, H,
+                        ((W + 15u) & ~15u) * 4u, NM_LAYOUT_LINEAR);
+     ress[3] = make_res(4, NM_RES_TEXTURE_2D, 0x140000000ULL, uint64_t(stride) * rows, as_gen, NM_FMT_BGRA8_UNORM, W, H, stride, NM_LAYOUT_LINEAR);
++    ress.push_back(make_res(5, NM_RES_DESCRIPTOR_POOL, 0x180000000ULL, 4096, as_gen));
+     NmRenderPassBeginPayload rp{};
+     rp.render_mode = NM_RENDER_MODE_GMEM;
+     rp.color_count = 1;
+@@ -120,6 +121,12 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+             append_pod(pl, v);
+             cmds.push_back(k);
+         }
++        auto pool = command(NM_CMD_SET_GRAPHICS_BINDLESS);
++        pool.resource_start = 4;
++        pool.resource_count = 1;
++        pool.inline_args[0] = d % 2;
++        pool.inline_args[1] = ress[4].gpu_addr.va + d * 64u;
++        cmds.push_back(pool);
+         auto draw = command(NM_CMD_DRAW_PRIMITIVES);
+         draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST; draw.inline_args[1] = 3ULL << 32; draw.inline_args[2] = 1ULL;
+         cmds.push_back(draw);
+@@ -172,9 +179,16 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+     std::map<uint32_t, uint32_t> pipe_tiles;
+     std::set<std::pair<uint32_t, uint32_t>> bins;
+     auto body = [&](uint32_t offset, uint32_t count, bool binning) {
+-        uint32_t draws = 0;
++        uint32_t draws = 0, updates = 0;
++        const char *env = std::getenv("NM_DISABLE_BINDLESS_MASK");
++        const bool full = env && env[0] == '1';
+         decode(b.ib2_words, offset, count, [&](bool reg, uint32_t id, const uint32_t *v, uint32_t n, size_t) {
+             if (reg) {
++                if (id == SP_UPDATE_CNTL(A7XX, .vs_state = true).reg && (v[0] >> 17)) {
++                    const bool first = draws == 0 || (between && draws == 4);
++                    assert((v[0] >> 17) == (full || first ? 255u : 1u << (draws % 2)));
++                    ++updates;
++                }
+                 for (uint32_t k = 0; k < n; ++k) assert(!binning || (id + k != REG_A6XX_SP_PS_BASE && id + k != REG_A6XX_SP_PS_CNTL_0));
+                 return;
+             }
+@@ -188,6 +202,7 @@ static void check(uint32_t W, uint32_t H, bool overflow_check, uint64_t scratch,
+             assert(!binning || (id != CP_LOAD_STATE6_FRAG && id != CP_SET_DRAW_STATE));
+             if (id == CP_DRAW_INDX_OFFSET) {
+                 ++draws;
++                assert(updates == draws);
+                 assert((v[0] & CP_DRAW_INDX_OFFSET_0_VIS_CULL__MASK) == CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY));
+             }
+         });

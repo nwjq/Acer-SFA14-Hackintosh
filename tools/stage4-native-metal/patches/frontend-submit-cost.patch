@@ -1,0 +1,122 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -1968,10 +1968,15 @@ - (void)dealloc {
+ static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
+ // CoreAnimation names the surfaces it swaps to a display.
+ static BOOL nm_v2_is_framebuffer_surface(IOSurfaceRef surface) {
++    // Cache only the classification on this wrapper. No extra surface retain
++    // (the idle policy observes owners), and a recycled ID starts uncached.
++    static char key;
++    id obj = (__bridge id)surface;
++    if (NSNumber *cached = objc_getAssociatedObject(obj, &key)) return cached.boolValue;
+     CFTypeRef name = IOSurfaceCopyValue(surface, kIOSurfaceName);
+-    if (!name) return NO;
+-    const BOOL match = CFEqual(name, CFSTR("CA Framebuffer"));
+-    CFRelease(name);
++    const BOOL match = name && CFEqual(name, CFSTR("CA Framebuffer"));
++    if (name) CFRelease(name);
++    objc_setAssociatedObject(obj, &key, @(match), OBJC_ASSOCIATION_RETAIN);
+     return match;
+ }
+ 
+@@ -2900,7 +2905,13 @@ static inline uint64_t nm_v2_iosurface_root_idle_ttl_ns(NMV2IoSurfaceRoot *r) {
+     return nm_v2_iosurface_has_external_owner(r->_iosurface) ? ttl : std::min(ttl, nm_v2_iosurface_idle_unowned_ttl_ns());
+ }
+ static inline BOOL nm_v2_iosurface_root_expired(NMV2IoSurfaceRoot *r, uint64_t nowNs) {
+-    return !r || (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_idle_ttl_ns(r));
++    if (!r) return YES;
++    if (nowNs < r->_idleSinceNs) return NO;
++    // Ownership is mutable. Query it only in the interval where it can
++    // change the result (250..1500 ms for ordinary WindowServer surfaces).
++    const uint64_t age = nowNs - r->_idleSinceNs;
++    if (age >= nm_v2_iosurface_root_owned_ttl_ns(r)) return YES;
++    return age >= nm_v2_iosurface_idle_unowned_ttl_ns() && !nm_v2_iosurface_has_external_owner(r->_iosurface);
+ }
+ 
+ // The device has memory left to free, or the kernel refused to, and no other call may come. Only sets a timer.
+@@ -3721,8 +3732,9 @@ - (void)_sweepExpiredIoSurfaceRoots {
+     if (!_ioSurfaceCacheClosing) {
+         for (NMV2IoSurfaceRoot *r in _idleIoSurfaceLru) {
+             if (!r) continue;
+-            const uint64_t d = (r->_idleSinceNs <= UINT64_MAX - nm_v2_iosurface_root_idle_ttl_ns(r))
+-                ? (r->_idleSinceNs + nm_v2_iosurface_root_idle_ttl_ns(r))
++            const uint64_t ttl = nm_v2_iosurface_root_idle_ttl_ns(r);
++            const uint64_t d = (r->_idleSinceNs <= UINT64_MAX - ttl)
++                ? (r->_idleSinceNs + ttl)
+                 : UINT64_MAX;
+             if (d < nextDeadline) nextDeadline = d;
+         }
+@@ -5522,21 +5534,6 @@ - (NMV2IoSurfaceRoot *)_acquireIoSurfaceRootForDevice:(id<MTLDevice>)device
+         }
+         const uint64_t nowNs = nm_v2_uptime_ns();
+         effWantRo = policyWantRo;
+-        // Pass 1: determine whether any overlapping Active entry forces RW before classifying Idle entries.
+-        if (effWantRo) {
+-            for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+-                if (!r || r->_state != NMV2IoSurfaceRootStateActive) continue;
+-                const uint64_t rEnd = r->_pageAlignedBase + r->_totalPinBytes;
+-                const BOOL overlaps = (r->_pageAlignedBase < reqEnd && pageAlignedBase < rEnd) ||
+-                                      (iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId);
+-                if (overlaps && ((r->_gpuAccessMask & 2u) != 0u)) {
+-                    effWantRo = NO;
+-                    break;
+-                }
+-            }
+-        }
+-
+-        // Pass 2: full conflict/expiry scan before accepting any Active or Idle hit.
+         NSMutableArray<NMV2IoSurfaceRoot *> *toEvict = nil;
+         NSMutableArray<NMV2IoSurfaceRoot *> *toEvictAsync = nil;
+         NMV2IoSurfaceRoot *activeHit = nil;
+@@ -5601,6 +5598,8 @@ - (NMV2IoSurfaceRoot *)_acquireIoSurfaceRootForDevice:(id<MTLDevice>)device
+                 continue;
+             }
+             if (!overlaps) continue;
++            // Only a new mapping uses effWantRo. Fold its RW override into the conflict scan.
++            if (r->_state == NMV2IoSurfaceRootStateActive && (r->_gpuAccessMask & 2u)) effWantRo = NO;
+             if (r->_state == NMV2IoSurfaceRootStateDestroyFailed) {
+                 if (r->_destroyInFlight) {
+                     mustWait = YES;
+@@ -6075,8 +6074,9 @@ - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root {
+             if (_idleAndEvictingIoSurfaceBytes > _diagIoSurfacePeakIdleBytes) {
+                 _diagIoSurfacePeakIdleBytes = _idleAndEvictingIoSurfaceBytes;
+             }
+-            const uint64_t deadlineNs = (nowNs <= UINT64_MAX - nm_v2_iosurface_root_idle_ttl_ns(root))
+-                ? (nowNs + nm_v2_iosurface_root_idle_ttl_ns(root))
++            const uint64_t ttl = nm_v2_iosurface_root_idle_ttl_ns(root);
++            const uint64_t deadlineNs = (nowNs <= UINT64_MAX - ttl)
++                ? (nowNs + ttl)
+                 : UINT64_MAX;
+             [_ioSurfaceRootCond unlock];
+             if (asyncEvict.count > 0 && _ioSurfaceMaintQueue) {
+@@ -40221,8 +40221,8 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+             (surfFourCC == 0x42475241u /* 'BGRA' */ || surfFourCC == 0x26424741u /* '&BGA' */) &&
+             // Screenshots and full-screen windows come in the same sizes, but the CPU
+             // or another process touches their linear pixels.
+-            nm_v2_is_framebuffer_surface(iosurface) &&
+-            (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB)) {
++            (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
++            nm_v2_is_framebuffer_surface(iosurface)) {
+             const uint32_t scanW = (uint32_t)desc.width, scanH = (uint32_t)desc.height;
+             const BOOL kernelUbwcOn = (nm_v2_device_scanout_ubwc_enabled(st->_dev) != 0u);
+             static std::atomic<uint32_t> refusedSize{0u};
+@@ -40395,7 +40395,17 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+     // The compressed copies are kept by surface ID, which may have passed on to a surface
+     // drawn in linear memory: the desktop beside a video layer of its own is no
+     // "CA Framebuffer". The display would then show the copy its former owner left.
+-    if (surfId != 0u && nm_v2_is_window_server_proc() && !nm_v2_is_framebuffer_surface(iosurface)) {
++    // A normal window needs no name lookup unless this ID has a sidecar.
++    // Query outside the lock, then recheck the ID and users before removing it.
++    bool hasSidecar = false;
++    if (surfId != 0u && nm_v2_is_window_server_proc()) {
++        NMV2_LOCK_RAW(st->_scanoutUbwcLock) {
++            for (NMV2ScanoutUbwcRoot *r in st->_scanoutUbwcRoots) {
++                if (r->_iosurfaceId == surfId) { hasSidecar = true; break; }
++            }
++        }
++    }
++    if (hasSidecar && !nm_v2_is_framebuffer_surface(iosurface)) {
+         NMV2ScanoutUbwcRoot *former = nil;   // unbound outside the lock, as it goes away
+         NMV2_LOCK_RAW(st->_scanoutUbwcLock) {
+             for (NMV2ScanoutUbwcRoot *r in st->_scanoutUbwcRoots) {

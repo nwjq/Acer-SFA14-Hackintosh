@@ -1,0 +1,189 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -66,6 +66,7 @@
+ #include "air_to_nir/X1EDeepStack.hpp"
+ #include "X1EMetalPackCache.hpp"
+ #include <os/log.h>
++extern "C" int32_t nm_v2_batch_commit_draw_bundle_for_pso(NmV2CommandBatch *, const NmV2DrawBundle *, uintptr_t);
+ extern "C" uint32_t x1e_ws_trackA_flags(void);
+ extern "C" uint64_t x1e_single_sample_tiled(void);
+ // Bits of /Library/GPUBundles/x1e_ws_trackA_flags beside the older ones (63): both are off without the file.
+@@ -11083,8 +11084,9 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+         uint32_t plane1TokenGen;
+         uint32_t usageBits;
+     } _useMemo[32];
+-    // R14-2: Inline batch buffer for consecutive pure indexed draws (zero state change between draws).
+-    NmV2DrawIndexedItem _pendingIndexedDraws[64];
++    // Allocate scratch only for consecutive indexed draws. Each item is fully
++    // written before the synchronous multi-draw call, including the final flush.
++    std::unique_ptr<NmV2DrawIndexedItem[]> _pendingIndexedDraws;
+     uint32_t _pendingIndexedDrawCount;
+     __unsafe_unretained NMV2Buffer *_lastPendingDrawIb;
+     __unsafe_unretained NMV2Buffer *_lastRecordedReadIb;
+@@ -26071,7 +26073,9 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+         }
+         return nil;
+     }
+-    if (desc.stencilAttachment.texture && desc.depthAttachment.texture.pixelFormat == MTLPixelFormatDepth16Unorm)
++    MTLRenderPassStencilAttachmentDescriptor *stencilAtt = desc.stencilAttachment;
++    MTLRenderPassDepthAttachmentDescriptor *depthAtt = desc.depthAttachment;
++    if (stencilAtt.texture && depthAtt.texture.pixelFormat == MTLPixelFormatDepth16Unorm)
+         return [self _renderWithWideDepth:desc];
+ 
+     NmV2RenderPassDesc rp{};
+@@ -26108,10 +26112,11 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     uint32_t imageCopyCount = 0u;
+     BOOL depthDirectSwapped = NO;
+ 
+-    const BOOL explicitWidth = (desc.renderTargetWidth > 0);
+-    const BOOL explicitHeight = (desc.renderTargetHeight > 0);
+-    uint32_t derivedWidth = explicitWidth ? (uint32_t)desc.renderTargetWidth : 0u;
+-    uint32_t derivedHeight = explicitHeight ? (uint32_t)desc.renderTargetHeight : 0u;
++    const NSUInteger targetWidth = desc.renderTargetWidth, targetHeight = desc.renderTargetHeight;
++    const BOOL explicitWidth = targetWidth > 0;
++    const BOOL explicitHeight = targetHeight > 0;
++    uint32_t derivedWidth = (uint32_t)targetWidth;
++    uint32_t derivedHeight = (uint32_t)targetHeight;
+     NMV2Texture *colorTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+     NMV2Texture *resolveTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+     NMV2Texture *candidateResolveTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+@@ -26128,8 +26133,9 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     uint32_t activeColorCount = 0u;
+ 
+     // Phase 3 Layer 7: Multi-MRT (1..8) including sparse unused slots and per-MRT resolve targets!
++    MTLRenderPassColorAttachmentDescriptorArray *colorAttachments = desc.colorAttachments;
+     for (NSUInteger i = 0; i < 8; ++i) {
+-        MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[i];
++        MTLRenderPassColorAttachmentDescriptor *att = colorAttachments[i];
+         id<MTLTexture> texObj = att ? att.texture : nil;
+         if (!texObj) continue;
+         if (![texObj isKindOfClass:[NMV2Texture class]]) {
+@@ -26475,7 +26481,6 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+         if (passTextureCount < 20u) passTextures[passTextureCount++] = tex;
+     }
+ 
+-    MTLRenderPassDepthAttachmentDescriptor *depthAtt = desc.depthAttachment;
+     if (depthAtt && depthAtt.texture) {
+         if (![depthAtt.texture isKindOfClass:[NMV2Texture class]]) {
+             NMV2_LOCK(self) {
+@@ -26613,7 +26618,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+                 (depthAtt.storeAction == MTLStoreActionMultisampleResolve ||
+                  depthAtt.storeAction == MTLStoreActionStoreAndMultisampleResolve);
+             const BOOL dDeferredResolve = (depthAtt.storeAction == MTLStoreActionUnknown);
+-            MTLRenderPassStencilAttachmentDescriptor *stCheck = desc.stencilAttachment;
++            MTLRenderPassStencilAttachmentDescriptor *stCheck = stencilAtt;
+             const BOOL sharedWithStencil =
+                 (stCheck && stCheck.texture == depthRawTex &&
+                  stCheck.level == depthRawLevel && stCheck.slice == depthRawSlice);
+@@ -26685,7 +26690,6 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     // NotificationCenter / ControlCenter) AND persistent TILE6_3 Depth32Float_Stencil8 (260) in both
+     // GMEM (transient & DDR LOAD/STORE) and SYSMEM. Reject mismatched separate depth+stencil textures
+     // or non-TILE6_3 stencil DDR I/O honestly per Contract 7.
+-    MTLRenderPassStencilAttachmentDescriptor *stencilAtt = desc.stencilAttachment;
+     if (stencilAtt && stencilAtt.texture) {
+         if (![stencilAtt.texture isKindOfClass:[NMV2Texture class]]) {
+             NMV2_LOCK(self) {
+@@ -27032,7 +27036,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+         // Metal supplies the raster dimensions and sample count explicitly for
+         // buffer-only rendering. There are no tiles to load or store.
+         const NSUInteger n = desc.defaultRasterSampleCount;
+-        if ((n != 1 && n != 2 && n != 4) || desc.renderTargetWidth > 16384 || desc.renderTargetHeight > 16384) {
++        if ((n != 1 && n != 2 && n != 4) || targetWidth > 16384 || targetHeight > 16384) {
+             NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid attachmentless raster dimensions or sample count"); }
+             return nil;
+         }
+@@ -27200,7 +27204,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+ 
+     // X1E_TRACKA_PASS_TS_PROF: arm on first render pass when x1e_ws_ts_prof token changes
+     if (!_x1ePassTsArmed && _x1ePassTsCount == 0u && nm_v2_x1e_pass_ts_take_shot()) {
+-        NMV2DeviceState *tsSt = nm_v2_state(_device);
++        NMV2DeviceState *tsSt = _deviceState;
+         if (tsSt) {
+             if (!tsSt->_x1ePassTsBuf) {
+                 tsSt->_x1ePassTsBuf = (NMV2Buffer *)[(id<MTLDevice>)_device newBufferWithLength:4096u options:MTLResourceStorageModeShared];
+@@ -27254,7 +27258,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+         }
+     }
+     if (_x1ePassTsArmed && _x1ePassTsCount < 128u) {
+-        NMV2DeviceState *tsSt = nm_v2_state(_device);
++        NMV2DeviceState *tsSt = _deviceState;
+         if (tsSt && tsSt->_x1ePassTsBuf) {
+             const NmV2ResourceInfo tres = tsSt->_x1ePassTsBuf->_res;
+             const uint32_t pidx = _x1ePassTsCount;
+@@ -27301,7 +27305,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+         else if (c0Fmt == MTLPixelFormatRGBA8Unorm_sRGB) fmtSlot = 3;
+         else if (c0Fmt == MTLPixelFormatRGBA16Float) fmtSlot = 4;
+         if (fmtSlot >= 0) {
+-            MTLRenderPassColorAttachmentDescriptor *c0d = desc.colorAttachments[0];
++            MTLRenderPassColorAttachmentDescriptor *c0d = colorAttachments[0];
+             x1e3dClearRgba[0] = (float)c0d.clearColor.red;
+             x1e3dClearRgba[1] = (float)c0d.clearColor.green;
+             x1e3dClearRgba[2] = (float)c0d.clearColor.blue;
+@@ -27309,7 +27313,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+             x1e3dClearIsZero = (x1e3dClearRgba[0] == 0.0f && x1e3dClearRgba[1] == 0.0f &&
+                                 x1e3dClearRgba[2] == 0.0f && x1e3dClearRgba[3] == 0.0f);
+             const int slot = fmtSlot + (x1e3dClearIsZero ? 0 : 5);
+-            NMV2DeviceState *devSt = nm_v2_state(_device);
++            NMV2DeviceState *devSt = _deviceState;
+             if (devSt) {
+                 if (__atomic_load_n(&devSt->_x1eClearPsoReady[slot], __ATOMIC_ACQUIRE) != 0u) {
+                     x1e3dClearPso = devSt->_x1eClearPsos[slot];
+@@ -27492,9 +27496,10 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     }
+     enc->_samplePositions = samplePositions;
+     enc->_icbSamples = passSampleCount;
+-    if (desc.threadgroupMemoryLength && desc.threadgroupMemoryLength <= _device.maxThreadgroupMemoryLength) {
++    const NSUInteger threadgroupBytes = desc.threadgroupMemoryLength;
++    if (threadgroupBytes && threadgroupBytes <= enc->_encodingDevice.maxThreadgroupMemoryLength) {
+         enc->_tileMemory = [NMV2TileMemory new];
+-        enc->_tileMemory->_params.stride = ((uint32_t)desc.threadgroupMemoryLength + 15u) & ~15u;
++        enc->_tileMemory->_params.stride = ((uint32_t)threadgroupBytes + 15u) & ~15u;
+     }
+     enc->_imageblockStride = (desc.imageblockSampleLength + 7) & ~NSUInteger(7);
+     enc->_renderLayers = std::max(1u, renderArrayLen);
+@@ -34022,7 +34027,7 @@ - (BOOL)_flushPendingIndexedDraws {
+     _pendingIndexedDrawCount = 0u;
+     _lastPendingDrawIb = nil;
+     if (!_cmdBuf || !_cmdBuf->_batch) return NO;
+-    const int32_t rc = nm_v2_batch_draw_indexed_multi(_cmdBuf->_batch, _pendingIndexedDraws, n);
++    const int32_t rc = nm_v2_batch_draw_indexed_multi(_cmdBuf->_batch, _pendingIndexedDraws.get(), n);
+     if (rc != NM_V2_OK) {
+         [self _recordError:rc message:@"nm_v2_batch_draw_indexed_multi failed"];
+         return NO;
+@@ -34939,7 +34944,9 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail view:(uint32
+     if (bnd.flags != 0u) {
+         const int32_t rc = (bnd.flags & NM_V2_DRAW_BUNDLE_DEPTH_STENCIL) && (_boundMin != 0.0f || _boundMax != 1.0f)
+             ? nm_v2_batch_commit_draw_bundle_with_bounds(_cmdBuf->_batch, &bnd, _boundMin, _boundMax)
+-            : nm_v2_batch_commit_draw_bundle(_cmdBuf->_batch, &bnd);
++            // setRenderPipelineState retains every PSO in the CB. Its address cannot
++            // be reused in this plan, even across parallel replay or autorelease drains.
++            : nm_v2_batch_commit_draw_bundle_for_pso(_cmdBuf->_batch, &bnd, (uintptr_t)(__bridge void *)_pipeline);
+         if (rc != NM_V2_OK) {
+             [self _recordError:rc message:@"nm_v2_batch_commit_draw_bundle failed"];
+             return NO;
+@@ -35122,6 +35129,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+         const uint32_t vsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
+         const uint32_t fsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
+         if (((_vsDirtyBufMask & vsReflMask) == 0u) && ((_fsDirtyBufMask & fsReflMask) == 0u)) {
++            if (!_pendingIndexedDraws) _pendingIndexedDraws.reset(new NmV2DrawIndexedItem[64]);
+             NmV2DrawIndexedItem &item = _pendingIndexedDraws[_pendingIndexedDrawCount++];
+             item.primitive_type = pt;
+             item.index_count = (uint32_t)indexCount;
+@@ -35833,7 +35841,7 @@ - (void)endEncoding {
+             [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
+         }
+         if (_cmdBuf->_x1ePassTsArmed && _cmdBuf->_x1ePassTsCount < 128u) {
+-            NMV2DeviceState *tsSt = nm_v2_state(_cmdBuf->_device);
++            NMV2DeviceState *tsSt = _cmdBuf->_deviceState;
+             if (tsSt && tsSt->_x1ePassTsBuf) {
+                 const NmV2ResourceInfo tres = tsSt->_x1ePassTsBuf->_res;
+                 const uint32_t pidx = _cmdBuf->_x1ePassTsCount++;
+@@ -35843,7 +35851,6 @@ - (void)endEncoding {
+             }
+         }
+     }
+-    memset(_useMemo, 0, sizeof(_useMemo));
+     if (_cmdBuf) {
+         _cmdBuf->_inRenderPass = NO;
+     }

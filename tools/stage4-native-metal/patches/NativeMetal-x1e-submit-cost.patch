@@ -1,0 +1,1107 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -257,6 +257,9 @@ public:
+     NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count);
+     NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
+     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
++    // Only PKT4 and CONTEXT_REG_BUNCH may be replayed this way. They leave
++    // barrier tracking untouched. Fall back to individual packets on failure.
++    bool replay_registers(uint32_t start, uint32_t count);
+     NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count);
+ 
+     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
+@@ -382,6 +385,10 @@ private:
+     uint32_t current_segment_bo_refs() const;
+     uint32_t current_segment_relocs() const;
+ 
++    friend NmEmitStatus emit_metal_default_dynamic_state(IbWriter &, uint32_t, uint32_t, uint32_t);
++    struct {
++        uint32_t width, height, start, count;
++    } defaults_{};
+     IbLimits limits_;
+     SegmentedBatch batch_;
+     bool segment_open_ = false;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1367,6 +1367,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+     // Shared render-pass inner command emitter used for both direct Sysmem emission
+     // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
++    // Bindings in different passes may program the exact same registers.
++    // Keep offsets in this batch's IB1, never pointers into the growing vector.
++    struct PipelineRegisters {
++        const uint8_t *payload;
++        uint32_t bytes, start, count;
++        bool dynamic_only;
++    } recent_pipes[2]{};
++    unsigned next_pipe = 0;
++
+     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
+                                           PassInnerState &pstate) -> NmEmitStatus {
+         const auto &c = commands[idx];
+@@ -1494,8 +1503,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
+                         if (rs != NM_EMIT_OK) return rs;
+                     }
+-                    rs = emit_render_pipeline_state_dynamic(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+-                    if (rs != NM_EMIT_OK) return rs;
+                     pstate.last_sds_va = sds_va;
+                     pstate.last_sds_dwords = sds_dwords;
+                 } else {
+@@ -1505,9 +1512,33 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         pstate.last_sds_va = 0ULL;
+                         pstate.last_sds_dwords = 0u;
+                     }
+-                    rs = (pstate.binning_only ? emit_render_pipeline_state_vertex : emit_render_pipeline_state)(
+-                        dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
++                }
++                // Only unmodified payloads on the main writer are reusable.
++                // SDS selection, BO references and all post-bind fixups still
++                // execute on every bind. Scratch and binning writers are separate.
++                const bool reusable = &dst_writer == &writer && !mask_unbound && !pstate.binning_only &&
++                    c.payload_bytes <= off_ext2 + sizeof(NmRenderPipelineExt2Payload);
++                bool replayed = false;
++                if (reusable) {
++                    for (const auto &pipe : recent_pipes) {
++                        if (pipe.bytes == c.payload_bytes && pipe.dynamic_only == use_sds_state &&
++                            std::memcmp(pipe.payload, cur_pipe_ptr, pipe.bytes) == 0 &&
++                            dst_writer.replay_registers(pipe.start, pipe.count)) {
++                            replayed = true;
++                            break;
++                        }
++                    }
++                }
++                if (!replayed) {
++                    const uint32_t start = dst_writer.word_count();
++                    auto emit = use_sds_state ? emit_render_pipeline_state_dynamic :
++                        (pstate.binning_only ? emit_render_pipeline_state_vertex : emit_render_pipeline_state);
++                    rs = emit(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                     if (rs != NM_EMIT_OK) return rs;
++                    if (reusable) {
++                        recent_pipes[next_pipe++ & 1u] = {
++                            cur_pipe_ptr, c.payload_bytes, start, dst_writer.word_count() - start, use_sds_state};
++                    }
+                 }
+                 // Mesa tu_cmd_buffer.cc:8306: standalone STENCIL8 (implemented as DEPTH6_32 + separate S8)
+                 // forces A6XX_LATE_Z so early-Z never consults the dummy Z32 depth plane!
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -664,6 +664,16 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32
+     return emit_context_reg_bunch(reg_vals.data(), reg_vals.size());
+ }
+ 
++bool IbWriter::replay_registers(uint32_t start, uint32_t count) {
++    const size_t base = batch_.words.size();
++    if (count == 0 || uint64_t(start) + count > base || claim_ib1_words(count) != NM_EMIT_OK) {
++        return false;
++    }
++    batch_.words.resize(base + count);
++    std::memcpy(batch_.words.data() + base, batch_.words.data() + start, count * sizeof(uint32_t));
++    return true;
++}
++
+ NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
+     if (count == 0) {
+         return NM_EMIT_OK;
+@@ -1657,6 +1667,7 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
+         NmEmitStatus st = close_current_segment(true, true);
+         if (st != NM_EMIT_OK) return st;
+     }
++    defaults_ = {};
+     out = std::move(batch_);
+     return NM_EMIT_OK;
+ }
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3417,6 +3417,12 @@ NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b,
+ // NEVER leaks into Draw #1 of subsequent tiles while adding 0 dwords/tile for untouched categories.
+ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
+                                               uint32_t reset_mask) {
++    auto &prev = writer.defaults_;
++    if (reset_mask == NM_DYN_RESET_ALL && prev.width == render_w && prev.height == render_h &&
++        writer.replay_registers(prev.start, prev.count)) {
++        return NM_EMIT_OK;
++    }
++    const uint32_t start = writer.word_count();
+     NmEmitStatus st = NM_EMIT_OK;
+     if ((reset_mask & NM_DYN_RESET_DEPTH_STENCIL) != 0u) {
+         NmDepthStencilPayload def_ds{};
+@@ -3467,6 +3473,7 @@ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
+         if (st != NM_EMIT_OK) return st;
++        prev = {render_w, render_h, start, writer.word_count() - start};
+     }
+     return NM_EMIT_OK;
+ }
+diff --git a/cpp/pm4-a740/tests/window_submit.cpp b/cpp/pm4-a740/tests/window_submit.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/tests/window_submit.cpp
+@@ -0,0 +1,44 @@
++// CPU-only playback of a metal-plan window_submit batch.
++#include "pm4_a740/pm4_a740_cabi.h"
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <fstream>
++#include <iterator>
++#include <vector>
++
++int main(int argc, char **argv) {
++    if (argc != 3) return 2;
++    std::ifstream input(argv[1], std::ios::binary);
++    std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
++    std::ofstream out(argv[2], std::ios::binary);
++    NmPm4EmitConfig cfg{1000000, 65536, 1048576, 128, NM_ADRENO740_CHIP_ID,
++                        NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES};
++    NmPm4SegmentedResult r{};
++    std::vector<double> samples;
++    using Clock = std::chrono::steady_clock;
++    for (int i = -50; i < 501; ++i) {
++        auto start = Clock::now();
++        auto st = nm_pm4_a740_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1, &cfg, &r);
++        if (st != NM_EMIT_OK || !r.word_count) {
++            std::fprintf(stderr, "emit failed %d\n", int(st));
++            return 1;
++        }
++        if (i == -1) {
++            auto save = [&](auto *data, uint32_t n) {
++                out.write(reinterpret_cast<const char *>(&n), sizeof(n));
++                if (n) out.write(reinterpret_cast<const char *>(data), n * sizeof(*data));
++            };
++            save(r.words, r.word_count);
++            save(r.segments, r.segment_count);
++            save(r.ib2_words, r.ib2_word_count);
++            save(r.ib2_patches, r.ib2_patch_count);
++            std::printf("words=%u ", r.word_count);
++        }
++        nm_pm4_a740_release_borrowed();
++        if (i >= 0) samples.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
++    }
++    std::sort(samples.begin(), samples.end());
++    std::printf("emit_us=%.3f\n", samples[samples.size() / 2]);
++    return out.flush() ? 0 : 1;
++}
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -401,6 +401,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     last_faults: u64,
+     last_suspends: u64,
+     bos: metal_plan::FxHashMap<u64, XnuBo>,
++    import_idx_scratch: metal_plan::FxHashMap<u64, usize>,
+     pending_ibs: VecDeque<PendingIbBo>,
+     retired_ib_bos: Vec<PooledIbBo>,
+     quarantined_ibs: Vec<PooledIbBo>,
+@@ -561,6 +562,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             last_faults: st.faults,
+             last_suspends: st.suspends,
+             bos: metal_plan::FxHashMap::default(),
++            import_idx_scratch: metal_plan::FxHashMap::default(),
+             pending_ibs: VecDeque::new(),
+             retired_ib_bos: Vec::new(),
+             quarantined_ibs: Vec::new(),
+@@ -2039,6 +2041,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         let mut imports_all_valid = true;
+         if let Some(leases) = scoped_imports {
+             if use_manifest || self.scoped_submit_supported {
++                let by_handle = &mut self.import_idx_scratch;
+                 for entry in leases {
+                     if let Some(bo) = self.bos.get(&entry.token.id) {
+                         if bo.token != entry.token
+@@ -2062,9 +2065,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                                 break;
+                             }
+                             let pages = pages_u64 as u32;
+-                            if let Some(existing) =
+-                                resolved_imports.iter_mut().find(|e| e.0 == bo.handle)
+-                            {
++                            // Keep first-use order even when the wire manifest is truncated.
++                            let next = resolved_imports.len();
++                            let idx = if leases.len() <= 16 {
++                                resolved_imports.iter().position(|e| e.0 == bo.handle).unwrap_or(next)
++                            } else {
++                                *by_handle.entry(bo.handle).or_insert(next)
++                            };
++                            if let Some(existing) = resolved_imports.get_mut(idx) {
+                                 existing.2 |= entry.is_write;
+                                 // Match NativeAdrenoVm.cpp:705: conflicting tags collapse to 0 (always clean).
+                                 if existing.3 != entry.cpu_tag {
+@@ -2084,6 +2092,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                         break;
+                     }
+                 }
++                if by_handle.capacity() > 1024 {
++                    *by_handle = metal_plan::FxHashMap::default();
++                } else {
++                    by_handle.clear();
++                }
+             }
+         }
+         let scoped_entries: Option<Vec<(u64, u64)>> = if !use_manifest
+@@ -4805,9 +4818,18 @@ mod tests {
+         assert_eq!(backend.manifest_flex_submit_count, 1);
+ 
+         // 2. More than 160: the first 160 go, marked incomplete with the truncation reason.
+-        backend.submit_ibs_with_manifest(&[&nop], &acc, None, 5_000_000_000).unwrap();
++        let mut overflow = acc.clone();
++        // Duplicates past the cutoff still update the original slot. A conflicting tag stays zero.
++        overflow.push(ScopedImportAccess { is_write: true, cpu_tag: 0, ..acc[159] });
++        overflow.push(acc[159]);
++        backend.submit_ibs_with_manifest(&[&nop], &overflow, None, 5_000_000_000).unwrap();
+         let t = backend.transport();
+         assert_eq!(t.last_manifest_accesses.len(), NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES);
++        for (entry, sent) in acc.iter().zip(&t.last_manifest_accesses) {
++            assert_eq!(sent.0, backend.bos[&entry.token.id].handle);
++        }
++        assert_ne!(t.last_manifest_accesses[159].2 & access_flags::WRITE, 0);
++        assert_eq!(t.last_manifest_accesses[159].3, 0);
+         assert_eq!(t.last_manifest_flags & manifest_flags::COMPLETE, 0);
+         assert_eq!(
+             (t.last_manifest_flags >> manifest_flags::REASON_SHIFT) & manifest_flags::REASON_MASK,
+diff --git a/rust/metal-plan/examples/window_submit.rs b/rust/metal-plan/examples/window_submit.rs
+new file mode 100644
+--- /dev/null
++++ b/rust/metal-plan/examples/window_submit.rs
+@@ -0,0 +1,160 @@
++// CPU-only compositor workload. Pass the output batch to pm4-a740/tests/window_submit.cpp.
++use metal_plan::*;
++use native_metal_schema::*;
++use std::{env, fs, time::Instant};
++
++fn main() {
++    let mut args = env::args().skip(1);
++    let path = args.next().expect("window_submit OUTPUT PASSES TEXTURES [mixed|sds|mixed-sds]");
++    let passes: usize = args.next().unwrap().parse().unwrap();
++    let count: usize = args.next().unwrap().parse().unwrap();
++    let mode = args.next().unwrap_or_default();
++    let mixed = mode.contains("mixed");
++    let sds = mode.contains("sds");
++    let draws: usize = (0..passes).map(|p| 1 + p % 6).sum();
++    assert!(count > 0 && count <= draws * 4);
++    let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++    let mut id = 0;
++    let mut make = |kind: ResourceKind, parent: Option<NmResourceToken>, slot: u64| {
++        id += 1;
++        let tex = matches!(kind, ResourceKind::Texture2D | ResourceKind::TextureView | ResourceKind::ExternalIoSurface);
++        let mode = if slot >= 10 { CoherencyMode::HostImportExplicitMaint } else { CoherencyMode::OwnedCoherent };
++        // Every fourth IOSurface in mixed mode has a view of half its backing.
++        let sub = mixed && slot >= 10 && slot % 4 == 0;
++        let range = parent.filter(|_| sub).map(|heap_token| HeapSubRange {
++            heap_token, offset: 0, size: 0x40000,
++        });
++        reg.register_resource(NmResourceDescriptor {
++            token: NmResourceToken { id, generation: 1, kind: kind as u16, flags: 0 },
++            gpu_addr: NmGpuAddress {
++                va: ADRENO740_VA_START + slot * 0x100000,
++                size_bytes: if parent.is_none() && sub { 0x80000 } else { 0x40000 },
++                address_space_generation: 1, align_bytes: 4096, flags: 0 },
++            visibility: ResourceRegistry::default_visibility_for(mode, slot >= 10),
++            layout: ImageLayout::Linear as u16,
++            pixel_format: if tex { PixelFormat::Bgra8Unorm as u16 } else { 0 },
++            width: 256, height: 256, stride_bytes: 1024,
++        }, parent, range).unwrap()
++    };
++    let vs_tok = make(ResourceKind::ShaderBinary, None, 1);
++    let fs_tok = make(ResourceKind::ShaderBinary, None, 2);
++    let pool = make(ResourceKind::DescriptorPool, None, 3);
++    let ib = make(ResourceKind::Buffer, None, 4);
++    let targets = [make(ResourceKind::Texture2D, None, 5), make(ResourceKind::Texture2D, None, 6)];
++    let state = sds.then(|| make(ResourceKind::Buffer, None, 7));
++    let windows: Vec<_> = (10..10 + count as u64).map(|slot| {
++        let root = make(ResourceKind::ExternalIoSurface, None, slot);
++        make(ResourceKind::TextureView, Some(root), slot)
++    }).collect();
++    let pso = RenderPipelineState {
++        vs_shader: vs_tok,
++        vs_offset: 0,
++        vs_constlen_vec4s: 4,
++        vs_instrlen: 1,
++        vs_full_regs: 4,
++        vs_half_regs: 0,
++        vs_branchstack: 0,
++        vs_flags: 0,
++        fs_shader: fs_tok,
++        fs_offset: 0,
++        fs_constlen_vec4s: 4,
++        fs_instrlen: 1,
++        fs_full_regs: 4,
++        fs_half_regs: 0,
++        fs_branchstack: 0,
++        fs_flags: 0,
++        vpc_stride: 4,
++        pos_loc: 0,
++        psize_loc: 0xFC,
++        num_nonpos_var: 0,
++        vs_out_count: 1,
++        vfd_vertex_regid: 0xFC,
++        vfd_instance_regid: 0xFC,
++        ps_ij_persp_pixel_regid: 0xFC,
++        vs_out_reg: [0; 4],
++        vs_vpc_dst: [0; 4],
++        cull_mode: CullMode::None,
++        front_facing_cw: false,
++        sample_count: 1,
++        color_write_mask: 0xF,
++        blend_enable: false,
++        src_rgb_factor: BlendFactor::One,
++        dst_rgb_factor: BlendFactor::Zero,
++        rgb_blend_op: BlendOp::Add,
++        src_alpha_factor: BlendFactor::One,
++        dst_alpha_factor: BlendFactor::Zero,
++        alpha_blend_op: BlendOp::Add,
++        mrt0_format: PixelFormat::Bgra8Unorm as u16,
++        ps_output_regid: 0,
++        ps_sysval_regs: 0,
++    };
++    // Alternate render targets, sampling the preceding pass. Every fifth pass
++    // fetches the current color too. No shader code is executed.
++    let build = || {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, batch_flags::RELEASE_NO_SAMPLING);
++        let mut d = 0;
++        for p in 0..passes {
++            if p > 0 && p % 3 == 0 { plan.explicit_barrier(true, true); }
++            plan.begin_render_pass_with_desc(RenderPassDescriptor {
++                color_attachments: vec![RenderPassAttachment {
++                    texture: targets[p % 2], resolve_texture: None,
++                    load_action: if p < 2 { LoadAction::Clear } else { LoadAction::Load },
++                    store_action: StoreAction::Store, clear_value: [0; 4],
++                }],
++                depth_stencil_attachment: None, render_width: 256, render_height: 256,
++                sample_count: 1, render_mode: RenderMode::Sysmem, stencil_clear_value: 0, stencil_flags: 0,
++            }, true).unwrap();
++            let fetch = p % 5 == 0;
++            let pipeline = RenderPipelineState { fs_flags: if fetch { 1 << 8 } else { 0 }, ..pso };
++            if state.is_some() {
++                let va = ADRENO740_VA_START + 7 * 0x100000 + u64::from(fetch) * 4096;
++                plan.bind_render_pipeline_sds_slice(pipeline, None, None, None, &[], 0, va, 160, state).unwrap();
++            } else {
++                plan.bind_render_pipeline(pipeline).unwrap();
++            }
++            for i in 0..=p % 6 {
++                if fetch && i > 0 { plan.explicit_barrier_ex(true, true, true); }
++                let mut refs = (0..4).map(|k| (windows[(4 * d + k) % count], ACCESS_READ)).collect::<Vec<_>>();
++                if p > 0 { refs.push((targets[(p + 1) % 2], ACCESS_READ)); }
++                plan.set_graphics_bindless_with_refs(0, pool, refs).unwrap();
++                plan.set_graphics_constants(4, 0, vec![d as u8; 32]).unwrap();
++                plan.draw_indexed_primitives(PrimitiveType::TriangleList, ib, 0, IndexType::UInt16, 6, 1, 0, 0).unwrap();
++                d += 1;
++            }
++            plan.end_render_pass().unwrap();
++        }
++        plan
++    };
++    let mut cache = CacheOwnershipTracker::default();
++    let mut scratch = PrepareScratch::default();
++    let mut ancestors = Vec::new();
++    let mut vecs = PreparedVecs::default();
++    let mut bytes = Vec::new();
++    let mut samples = Vec::new();
++    for i in -50..501 {
++        let mut plan = build();
++        let start = Instant::now();
++        let prep = plan.prepare_inprocess_in_place_with_scratch(&reg, &mut cache, 1, &mut scratch, vecs).unwrap();
++        let t1 = Instant::now();
++        let (mut frozen, recycled) = prep.serialize_inprocess_into(bytes).unwrap();
++        let t2 = Instant::now();
++        reg.prepare_leases_in_place_with_scratch(&mut frozen.leases, &mut ancestors).unwrap();
++        let end = Instant::now();
++        if i == -1 {
++            fs::write(&path, &frozen.batch_bytes).unwrap();
++            let lease_order: Vec<_> = frozen.leases.iter().collect();
++            fs::write(format!("{path}.leases"), format!("{lease_order:?}\n{:?}", frozen.required_cache_actions)).unwrap();
++        }
++        if i >= 0 {
++            samples.push([t1 - start, t2 - t1, end - t2, end - start]);
++        }
++        vecs = recycled;
++        bytes = frozen.batch_bytes;
++    }
++    print!("passes={passes} draws={draws} textures={count} mixed={mixed} sds={sds} ");
++    for (j, label) in ["prepare", "serialize", "leases", "total"].iter().enumerate() {
++        samples.sort_unstable_by_key(|s| s[j]);
++        print!("{label}_us={:.3} ", samples[samples.len() / 2][j].as_secs_f64() * 1e6);
++    }
++    println!();
++}
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3742,16 +3742,18 @@ impl CommandPlan {
+                                 }
+                             }
+                             let att_doms: &[(NmResourceToken, AliasDomain)] = pass_att_domains.as_slice();
+-                            let aliases_pass_attachment = |tok: NmResourceToken| -> bool {
+-                                if att_doms.is_empty() {
+-                                    return false;
+-                                }
++                            let skip_target = |tok: NmResourceToken, access: u32| -> bool {
+                                 for &(att_tok, _) in att_doms {
+                                     if att_tok == tok {
+                                         return true;
+                                     }
+                                 }
+                                 let tok_dom = registry.alias_domain(tok);
++                                if access & ACCESS_WRITE == 0 && hazards.no_prior_write(tok_dom)
++                                    && registry.flag_range(tok).is_none()
++                                {
++                                    return true;
++                                }
+                                 for &(att_tok, att_dom) in att_doms {
+                                     if registry.domains_alias(att_tok, att_dom, tok, tok_dom) {
+                                         return true;
+@@ -3759,12 +3761,15 @@ impl CommandPlan {
+                                 }
+                                 false
+                             };
+-                            let visit_hoist_targets =
+-                                |f: &mut dyn FnMut(NmResourceToken, u32, u32)| {
++                            // Preserve target order, including repeated and overlapping views.
++                            // Both hazard passes use this list, so alias checks run only once.
++                            let collect_hoist_targets =
++                                |targets: &mut Vec<(NmResourceToken, u32, u32)>| {
++                                    let mut add = |tok, stg, acc| targets.push((tok, stg, acc));
+                                     if let Some(used) = self.pass_use_resources.get(&pass_id) {
+                                         for &(utok, uacc) in used {
+-                                            if !aliases_pass_attachment(utok) {
+-                                                f(
++                                            if !skip_target(utok, uacc) {
++                                                add(
+                                                     utok,
+                                                     stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                                     uacc,
+@@ -3781,8 +3786,8 @@ impl CommandPlan {
+                                             }
+                                             PlannedOp::SetVertexBuffers { bindings, .. } => {
+                                                 for b in bindings.of(&arenas.vb_bindings) {
+-                                                    if !aliases_pass_attachment(b.buffer) {
+-                                                        f(b.buffer, stage_mask::VERTEX, ACCESS_READ);
++                                                    if !skip_target(b.buffer, ACCESS_READ) {
++                                                        add(b.buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                     }
+                                                 }
+                                             }
+@@ -3791,8 +3796,8 @@ impl CommandPlan {
+                                                 referenced_resources,
+                                                 ..
+                                             } => {
+-                                                if !aliases_pass_attachment(*pool) {
+-                                                    f(
++                                                if !skip_target(*pool, ACCESS_READ) {
++                                                    add(
+                                                         *pool,
+                                                         stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                                         ACCESS_READ,
+@@ -3801,8 +3806,8 @@ impl CommandPlan {
+                                                 for &(tok, acc) in
+                                                     referenced_resources.of(&arenas.resource_refs)
+                                                 {
+-                                                    if !aliases_pass_attachment(tok) {
+-                                                        f(
++                                                    if !skip_target(tok, acc) {
++                                                        add(
+                                                             tok,
+                                                             stage_mask::VERTEX
+                                                                 | stage_mask::FRAGMENT,
+@@ -3812,14 +3817,14 @@ impl CommandPlan {
+                                                 }
+                                             }
+                                             PlannedOp::SetShaderUbo { stage, buffer, .. } => {
+-                                                if !aliases_pass_attachment(*buffer) {
++                                                if !skip_target(*buffer, ACCESS_READ) {
+                                                     let ubo_stage = match *stage {
+                                                         0 => stage_mask::VERTEX,
+                                                         4 => stage_mask::FRAGMENT,
+                                                         5 => stage_mask::COMPUTE,
+                                                         _ => stage_mask::ALL_COMMANDS,
+                                                     };
+-                                                    f(*buffer, ubo_stage, ACCESS_READ);
++                                                    add(*buffer, ubo_stage, ACCESS_READ);
+                                                 }
+                                             }
+                                             PlannedOp::DrawIndexedPrimitives {
+@@ -3828,8 +3833,8 @@ impl CommandPlan {
+                                             } => {
+                                                 if last_hoist_ib != Some(*index_buffer) {
+                                                     last_hoist_ib = Some(*index_buffer);
+-                                                    if !aliases_pass_attachment(*index_buffer) {
+-                                                        f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
++                                                    if !skip_target(*index_buffer, ACCESS_READ) {
++                                                        add(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                     }
+                                                 }
+                                             }
+@@ -3837,8 +3842,8 @@ impl CommandPlan {
+                                                 indirect_buffer,
+                                                 ..
+                                             } => {
+-                                                if !aliases_pass_attachment(*indirect_buffer) {
+-                                                    f(
++                                                if !skip_target(*indirect_buffer, ACCESS_READ) {
++                                                    add(
+                                                         *indirect_buffer,
+                                                         stage_mask::VERTEX,
+                                                         ACCESS_READ,
+@@ -3850,11 +3855,11 @@ impl CommandPlan {
+                                                 indirect_buffer,
+                                                 ..
+                                             } => {
+-                                                if !aliases_pass_attachment(*index_buffer) {
+-                                                    f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
++                                                if !skip_target(*index_buffer, ACCESS_READ) {
++                                                    add(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                 }
+-                                                if !aliases_pass_attachment(*indirect_buffer) {
+-                                                    f(
++                                                if !skip_target(*indirect_buffer, ACCESS_READ) {
++                                                    add(
+                                                         *indirect_buffer,
+                                                         stage_mask::VERTEX,
+                                                         ACCESS_READ,
+@@ -3865,11 +3870,14 @@ impl CommandPlan {
+                                         }
+                                     }
+                                 };
++                            let targets = &mut scratch.hoist_targets;
++                            targets.clear();
++                            collect_hoist_targets(targets);
+                             let mut coalesced_src = 0u32;
+                             let mut coalesced_dst = 0u32;
+                             let mut coalesced_flush = false;
+                             let mut coalesced_inv = false;
+-                            visit_hoist_targets(&mut |tok, stg, acc| {
++                            for &(tok, stg, acc) in targets.iter() {
+                                 if let Some(req) =
+                                     hazards.peek_prior_access(registry, tok, stg, acc)
+                                 {
+@@ -3878,11 +3886,11 @@ impl CommandPlan {
+                                     coalesced_flush |= req.flush_gpu_writes;
+                                     coalesced_inv |= req.invalidate_gpu_reads;
+                                 }
+-                            });
++                            }
+                             if coalesced_src != 0 {
+-                                visit_hoist_targets(&mut |tok, stg, acc| {
++                                for &(tok, stg, acc) in targets.iter() {
+                                     let _ = hazards.sync_prior_access(registry, tok, stg, acc);
+-                                });
++                                }
+                                 let mut flg = command_flags::SAFE_SPLIT_POINT;
+                                 if coalesced_flush {
+                                     flg |= command_flags::REQUIRES_CACHE_FLUSH;
+@@ -7379,6 +7387,7 @@ pub struct PrepareScratch {
+     resolve_descs: Vec<NmResourceDescriptor>,
+     resolve_atts: Vec<NmRenderPassAttachmentDesc>,
+     pass_att_domains: Vec<(NmResourceToken, AliasDomain)>,
++    hoist_targets: Vec<(NmResourceToken, u32, u32)>,
+     /// R15-1: Verified `StorageModeManaged`-only NoCopy root BO token IDs for this commit.
+     /// Populated under device lock by the FFI caller right before `prepare_inprocess_in_place_with_scratch`.
+     pub managed_root_ids: crate::FxHashSet<u64>,
+@@ -7390,7 +7399,7 @@ impl PrepareScratch {
+         if self.res_index_by_id.capacity() < est_res {
+             self.res_index_by_id.reserve(est_res);
+         }
+-        self.hazards.clear();
++        self.hazards.begin_batch(est_res);
+         self.pass_flags.clear();
+         let need_passes = pass_cap.max(8);
+         self.pass_flags.resize(need_passes, 0);
+@@ -7406,6 +7415,7 @@ impl PrepareScratch {
+         clear_and_cap(&mut self.resolve_descs);
+         clear_and_cap(&mut self.resolve_atts);
+         clear_and_cap(&mut self.pass_att_domains);
++        clear_and_cap(&mut self.hoist_targets);
+     }
+ }
+ 
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -4305,6 +4305,40 @@ mod tests {
+         assert!(bad_vbo.freeze_to_batch(&reg, &mut cache, 4).is_err());
+     }
+ 
++    #[test]
++    fn batch_roots_match_general_tracker_across_views_collisions_and_ranges() {
++        use native_metal_schema::stage_mask;
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let desc = |id, offset, size| make_buffer_desc(
++            id, ADRENO740_VA_START + offset, size, 1, CoherencyMode::OwnedCoherent,
++        );
++        let root = reg.register_resource(desc(1, 0, 8192), None, None).unwrap();
++        let view = reg.register_resource(desc(2, 0, 8192), Some(root), None).unwrap();
++        let other = reg.register_resource(desc(9, 8192, 4096), None, None).unwrap();
++        let half = reg.register_resource(desc(3, 4096, 4096), Some(root),
++            Some(HeapSubRange { heap_token: root, offset: 4096, size: 4096 })).unwrap();
++        let mut reference = HazardTracker::default();
++        let mut fast = HazardTracker::default();
++        for first in [half, other] {
++            reference.clear();
++            fast.begin_batch(4);
++            for token in [view, first, root, other, half, view] {
++                for tracker in [&mut reference, &mut fast] {
++                    tracker.push_access_only(&reg, view, stage_mask::COLOR_OUTPUT, ACCESS_WRITE);
++                }
++                let stage = stage_mask::FRAGMENT;
++                assert_eq!(fast.peek_prior_access(&reg, token, stage, ACCESS_READ),
++                           reference.peek_prior_access(&reg, token, stage, ACCESS_READ));
++                assert_eq!(fast.sync_prior_access(&reg, token, stage, ACCESS_READ),
++                           reference.sync_prior_access(&reg, token, stage, ACCESS_READ));
++                for mask in [ACCESS_READ, ACCESS_WRITE, ACCESS_READ | ACCESS_WRITE] {
++                    assert_eq!(fast.record_access(&reg, token, stage, mask),
++                               reference.record_access(&reg, token, stage, mask));
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn phase5_o1_hazard_tracker_oracle_equivalence_and_10k_stress() {
+         use std::time::Instant;
+diff --git a/rust/metal-plan/src/sync.rs b/rust/metal-plan/src/sync.rs
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -148,6 +148,30 @@ struct AccessSummary {
+ }
+ 
+ impl AccessSummary {
++    // The same RAW/WAR/WAW transitions as record_range, for a root which
++    // has not shared storage with any tracked subrange in this batch.
++    #[inline]
++    fn access_whole(&mut self, stage: u32, access: u32, clear: bool, push: bool) -> Option<BarrierRequirement> {
++        let reads = access & (ACCESS_READ | ACCESS_EXEC) != 0;
++        let writes = access & ACCESS_WRITE != 0;
++        let mut src = 0;
++        let mut flush = false;
++        let mut invalidate = false;
++        self.check_hazard(stage, reads, writes, &mut src, &mut flush, &mut invalidate);
++        if clear && src != 0 {
++            self.clear_synced(writes);
++        }
++        if push {
++            self.record(stage, reads, writes);
++        }
++        (src != 0).then_some(BarrierRequirement {
++            src_stages: src,
++            dst_stages: stage,
++            flush_gpu_writes: flush,
++            invalidate_gpu_reads: invalidate,
++        })
++    }
++
+     #[inline]
+     fn check_hazard(
+         &self,
+@@ -709,6 +733,13 @@ impl CopyRun {
+     }
+ }
+ 
++#[derive(Debug, Clone, Copy)]
++enum BatchRoot {
++    Empty,
++    Whole(NmResourceToken, AccessSummary),
++    General,
++}
++
+ /// Tracks RAW, WAR, WAW, and aliased-heap hazards inside a command buffer and emits minimal barriers.
+ ///
+ /// Uses O(1) root-token hash maps for standalone resources and views (eliminating O(N^2) linear
+@@ -716,6 +747,9 @@ impl CopyRun {
+ /// pooled sorted sub-range vectors with O(1) disjoint bounding boxes for `MTLHeap`-aliased sub-resources.
+ #[derive(Debug)]
+ pub struct HazardTracker {
++    // During preparation the registry is immutable. Cache whole-root summaries
++    // directly by id, retaining the full token to distinguish collisions.
++    batch_roots: Vec<BatchRoot>,
+     root_states: FxHashMap<(u64, u32, u16, u16), AccessSummary>,
+     heap_states: FxHashMap<(u64, u32), HeapHazardState>,
+     heap_state_pool: Vec<HeapHazardState>,
+@@ -735,6 +769,7 @@ pub struct HazardTracker {
+ impl Default for HazardTracker {
+     fn default() -> Self {
+         Self {
++            batch_roots: Vec::new(),
+             root_states: FxHashMap::default(),
+             heap_states: FxHashMap::default(),
+             heap_state_pool: Vec::new(),
+@@ -839,6 +874,36 @@ impl HazardTracker {
+         self.record_access_inner(registry, token, stage_mask, access_mask, true, false)
+     }
+ 
++    pub(crate) fn begin_batch(&mut self, resources: usize) {
++        self.clear();
++        self.batch_roots.resize((resources.min(512) * 2).next_power_of_two(), BatchRoot::Empty);
++    }
++
++    // A pre-pass read can only conflict with earlier writes. A slot moved
++    // to the range tracker has to be checked there, even for whole views.
++    #[inline]
++    pub(crate) fn no_prior_write(&self, domain: AliasDomain) -> bool {
++        let AliasDomain::WholeRoot(root) = domain else { return false };
++        match self.batch_roots[root.id as usize & (self.batch_roots.len() - 1)] {
++            BatchRoot::Empty => true,
++            BatchRoot::Whole(key, summary) => key == root && !summary.has_write,
++            BatchRoot::General => false,
++        }
++    }
++
++    // Ranges and flag bytes need the full overlap logic. Permanently route
++    // their backing root (and any colliding ids) there for the rest of the
++    // batch, moving any history recorded before the first partial view.
++    #[inline]
++    fn use_general_tracker(&mut self, root: NmResourceToken) {
++        let slot = root.id as usize & (self.batch_roots.len() - 1);
++        if let BatchRoot::Whole(key, summary) = self.batch_roots[slot] {
++            self.root_states.insert(Self::root_key(key), summary);
++        }
++        self.batch_roots[slot] = BatchRoot::General;
++    }
++
++    #[inline]
+     fn record_access_inner(
+         &mut self,
+         registry: &ResourceRegistry,
+@@ -848,6 +913,34 @@ impl HazardTracker {
+         clear_history: bool,
+         push_access: bool,
+     ) -> Option<BarrierRequirement> {
++        if !self.batch_roots.is_empty() {
++            let domain = registry.alias_domain(token);
++            let root = match domain {
++                AliasDomain::WholeRoot(t) | AliasDomain::WholeHeap(t) => t,
++                AliasDomain::HeapRange(range) => range.heap_token,
++                AliasDomain::HeapUnrangedChild { heap_token, .. } => heap_token,
++            };
++            let flags = registry.flag_range(token);
++            if let Some(flags) = flags {
++                self.use_general_tracker(flags.heap_token);
++            }
++            let slot = root.id as usize & (self.batch_roots.len() - 1);
++            let cell = &mut self.batch_roots[slot];
++            if flags.is_none() && matches!(domain, AliasDomain::WholeRoot(_)) {
++                if matches!(cell, BatchRoot::Empty) {
++                    if !push_access && !clear_history {
++                        return None;
++                    }
++                    *cell = BatchRoot::Whole(root, AccessSummary::default());
++                }
++                if let BatchRoot::Whole(key, entry) = cell {
++                    if *key == root {
++                        return entry.access_whole(stage_mask, access_mask, clear_history, push_access);
++                    }
++                }
++            }
++            self.use_general_tracker(root);
++        }
+         let pixels = self.record_range(registry, token, stage_mask, access_mask, clear_history, push_access, None);
+         let Some(range) = registry.flag_range(token) else { return pixels };
+         let flags = self.record_range(registry, token, stage_mask, access_mask, clear_history, push_access, Some(range));
+@@ -1494,6 +1587,7 @@ impl HazardTracker {
+     }
+ 
+     pub fn clear(&mut self) {
++        self.batch_roots.clear();
+         self.root_states.clear();
+         self.domain_cache = [None; 16];
+         self.whole_gen = self.whole_gen.wrapping_add(1);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
+ use std::ffi::c_void;
+ use std::panic::{catch_unwind, AssertUnwindSafe};
+ use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::{Mutex, OnceLock};
++use std::sync::{Arc, Condvar, Mutex, OnceLock};
+ 
+ #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+ use backend_xnu_adreno::IbSubmitSegment;
+@@ -919,8 +919,8 @@ pub struct NmV2Device {
+     chip_id: u32,
+     next_batch_id: AtomicU64,
+     /// Highest fence value already retired in `DeviceInner` (0-lock fast-path return for `nm_v2_wait_fence`).
+-    #[allow(dead_code)]
+     retired_fence: AtomicU64,
++    fence_waits: FenceWaits,
+     /// Immutable kernel wait-fence handle `(connect, selector)` for unlocked `WAIT_FENCE` syscalls.
+     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+     wait_fence_handle: Option<(u32, u32)>,
+@@ -1245,6 +1245,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         chip_id,
+         next_batch_id: AtomicU64::new(1),
+         retired_fence: AtomicU64::new(0),
++        fence_waits: FenceWaits::default(),
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         wait_fence_handle,
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+@@ -9278,35 +9279,11 @@ fn batch_commit_impl(
+             }
+         };
+ 
+-        // Helper: build non-zero `P0-B1` `cpu_tag` strictly from commit-time `IOSurfaceGetSeed()`
+-        // combined with per-root-BO in-process CPU write generation. Any non-IOSurface import
+-        // (absent from `import_seeds`) or conflicting duplicate seed conservatively gets `0`.
+-        let compute_cpu_tag = |root_id: u64, root_gens: &metal_plan::FxHashMap<u64, u32>| -> u64 {
+-            if import_seeds.is_empty() {
+-                return 0;
+-            }
+-            let mut matched_seed: Option<u32> = None;
+-            for entry in import_seeds {
+-                if entry.token_id == root_id {
+-                    match matched_seed {
+-                        None => matched_seed = Some(entry.seed),
+-                        Some(prev) if prev == entry.seed => {}
+-                        Some(_) => return 0,
+-                    }
+-                }
+-            }
+-            let Some(seed) = matched_seed else {
+-                return 0;
+-            };
+-            let cpu_gen = root_gens.get(&root_id).copied().unwrap_or(0);
+-            (1u64 << 63) | (u64::from(cpu_gen & 0x7fff_ffff) << 32) | u64::from(seed)
+-        };
+-
+         // Collect deduplicated root BO leases (`ScopedImportAccess`) for kernel Method 19
+         // `SubmitManifest` (`OPT-A1` + `P0-B1`) / A750 scoped-import maintenance.
+         let mut scoped_imports = core::mem::take(&mut g.scoped_imports_scratch);
+         scoped_imports.clear();
+-        if prepared_submit.leases().len() <= 16 {
++        if import_seeds.is_empty() && prepared_submit.leases().len() <= 16 {
+             for (tok, access) in prepared_submit.leases().iter() {
+                 let root_tok = g.root_bo_token(tok);
+                 let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+@@ -9314,11 +9291,10 @@ fn batch_commit_impl(
+                 {
+                     existing.is_write |= is_write;
+                 } else {
+-                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+                     scoped_imports.push(ScopedImportAccess {
+                         token: root_tok,
+                         is_write,
+-                        cpu_tag,
++                        cpu_tag: 0,
+                     });
+                 }
+             }
+@@ -9328,18 +9304,31 @@ fn batch_commit_impl(
+             for (tok, access) in prepared_submit.leases().iter() {
+                 let root_tok = g.root_bo_token(tok);
+                 let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+-                if let Some(&idx) = idx_by_id.get(&root_tok.id) {
++                let idx = *idx_by_id.entry(root_tok.id).or_insert(scoped_imports.len());
++                if idx < scoped_imports.len() {
+                     scoped_imports[idx].is_write |= is_write;
+                 } else {
+-                    idx_by_id.insert(root_tok.id, scoped_imports.len());
+-                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+                     scoped_imports.push(ScopedImportAccess {
+                         token: root_tok,
+                         is_write,
+-                        cpu_tag,
++                        cpu_tag: 0,
+                     });
+                 }
+             }
++            // Join the commit-time seeds to the roots in place, preserving lease order.
++            // Bit 63 distinguishes a real zero seed from an untracked import.
++            for entry in import_seeds {
++                let Some(&idx) = idx_by_id.get(&entry.token_id) else { continue };
++                let tag = &mut scoped_imports[idx].cpu_tag;
++                if *tag == 0 {
++                    let cpu_gen = g.root_cpu_write_gen.get(&entry.token_id).copied().unwrap_or(0);
++                    *tag = (1u64 << 63) | (u64::from(cpu_gen & 0x7fff_ffff) << 32) | u64::from(entry.seed);
++                } else if *tag as u32 != entry.seed {
++                    // A conflicting seed forces cleaning even if a later duplicate agrees.
++                    *tag = 0;
++                    idx_by_id.remove(&entry.token_id);
++                }
++            }
+             if idx_by_id.capacity() <= 1024 {
+                 idx_by_id.clear();
+                 g.scoped_idx_scratch = idx_by_id;
+@@ -9671,21 +9660,66 @@ pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
+     })
+ }
+ 
++// Handover and completion can wait on the same submission. Only the first
++// caller spins, enters the kernel and retires leases. Never hold this lock
++// across any of those steps, or join a different (even later) fence.
++#[derive(Default)]
++struct FenceWaits {
++    active: Mutex<Vec<(u64, Option<Arc<OnceLock<i32>>>)>>,
++    changed: Condvar,
++}
++
++impl FenceWaits {
++    fn wait(&self, retired: &AtomicU64, fence: u64, timeout_ns: u64, run: impl FnOnce(u64) -> i32) -> i32 {
++        if retired.load(Ordering::Acquire) >= fence {
++            return NM_V2_OK;
++        }
++        if timeout_ns == 0 {
++            return run(0); // A query must never queue behind another thread.
++        }
++        let mut left = std::time::Duration::from_nanos(timeout_ns);
++        let mut active = self.active.lock().unwrap();
++        loop {
++            if retired.load(Ordering::Acquire) >= fence {
++                return NM_V2_OK;
++            }
++            let Some((_, slot)) = active.iter_mut().find(|(id, _)| *id == fence) else { break };
++            // Allocate a result only on contention. It belongs to this attempt,
++            // so a retry cannot overwrite a fault or consume an earlier wakeup.
++            let result = slot.get_or_insert_with(Default::default).clone();
++            let start = std::time::Instant::now();
++            (active, _) = self.changed.wait_timeout_while(active, left, |_| result.get().is_none()).unwrap();
++            match result.get() {
++                Some(&NM_V2_ERR_TIMEOUT) => {
++                    // A 50 ms surface wait may expire before the completion deadline.
++                    left = left.saturating_sub(start.elapsed());
++                    if left.is_zero() { return NM_V2_ERR_TIMEOUT; }
++                }
++                Some(&rc) => return rc,
++                None => return NM_V2_ERR_TIMEOUT,
++            }
++        }
++        active.push((fence, None));
++        drop(active);
++        let rc = guard_ffi(|| run(left.as_nanos() as u64));
++        let mut active = self.active.lock().unwrap();
++        let index = active.iter().position(|(id, _)| *id == fence).unwrap();
++        if let (_, Some(result)) = active.swap_remove(index) {
++            let _ = result.set(rc);
++            drop(active);
++            self.changed.notify_all();
++        }
++        rc
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_wait_fence(
+     dev: *mut NmV2Device,
+     fence_value: u64,
+     timeout_ns: u64,
+ ) -> i32 {
+-    let rc = guard_ffi(|| {
+-        if dev.is_null() {
+-            return NM_V2_ERR_INVALID_ARG;
+-        }
+-        if fence_value == 0 {
+-            return NM_V2_OK;
+-        }
+-        let d = unsafe { &*dev };
+-
++    let wait_once = |d: &NmV2Device, timeout_ns: u64| {
+         // On macOS Tunnel mode, avoid acquiring `d.inner.lock()` BEFORE kernel wait:
+         // 1) 0-lock fast return if `retired_fence >= fence_value` (already retired by an earlier CB).
+         // 2) Lock-free RO status-page peek to skip kernel `WAIT_FENCE` when HW already retired it,
+@@ -9941,6 +9975,19 @@ pub extern "C" fn nm_v2_wait_fence(
+             g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+             NM_V2_OK
+         }
++    };
++    let rc = guard_ffi(|| {
++        if dev.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        if fence_value == 0 {
++            return NM_V2_OK;
++        }
++        let d = unsafe { &*dev };
++
++        d.fence_waits.wait(&d.retired_fence, fence_value, timeout_ns, |left| {
++            wait_once(d, left)
++        })
+     });
+     // A query must not take on work, and after a timeout the time is up.
+     if timeout_ns != 0 && rc != NM_V2_ERR_TIMEOUT {
+@@ -10130,6 +10177,42 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn same_fence_shares_wait_but_not_deadlines() {
++        let waits = FenceWaits::default();
++        let retired = AtomicU64::new(3);
++        let second = 1_000_000_000;
++        assert_eq!(waits.wait(&retired, 3, second, |_| unreachable!()), NM_V2_OK);
++        for first in [NM_V2_OK, NM_V2_ERR_FAULT, NM_V2_ERR_TIMEOUT] {
++            let (started, ready) = std::sync::mpsc::channel();
++            std::thread::scope(|scope| {
++                let leader = scope.spawn(|| waits.wait(&retired, 4, second, |_| {
++                    started.send(()).unwrap();
++                    let start = std::time::Instant::now();
++                    while waits.active.lock().unwrap()[0].1.is_none() {
++                        assert!(start.elapsed().as_secs() < 2);
++                        std::thread::yield_now();
++                    }
++                    first
++                }));
++                ready.recv().unwrap();
++                // A zero-time query and a different fence both proceed independently.
++                assert_eq!(waits.wait(&retired, 4, 0, |_| NM_V2_ERR_TIMEOUT), NM_V2_ERR_TIMEOUT);
++                assert_eq!(waits.wait(&retired, 5, second, |_| NM_V2_OK), NM_V2_OK);
++                let mut retry = false;
++                let joined = waits.wait(&retired, 4, second, |left| {
++                    retry = true;
++                    assert!(left > 0 && left <= second);
++                    NM_V2_OK
++                });
++                assert_eq!(leader.join().unwrap(), first);
++                assert_eq!(retry, first == NM_V2_ERR_TIMEOUT);
++                assert_eq!(joined, if retry { NM_V2_OK } else { first });
++            });
++        }
++        assert!(waits.active.lock().unwrap().is_empty());
++    }
++
+     #[test]
+     fn heapfix_flag_end() {
+         use native_metal_schema::stage_mask::COMPUTE;
+@@ -14386,9 +14469,12 @@ mod tests {
+             ),
+             NM_V2_OK
+         );
++        // Equal duplicates preserve the generation. A conflict stays untracked after A/B/A.
++        let b_seed = NmV2ImportSeed { token_id: imp_b.token_id, seed: 0, reserved: 0 };
++        let seeds2 = [seeds1[0], b_seed, seeds1[0], NmV2ImportSeed { seed: 1, ..b_seed }, b_seed];
+         let mut fence2 = 0u64;
+         assert_eq!(
+-            nm_v2_batch_commit_with_seeds(dev, batch, seeds1.as_ptr(), 1, &mut fence2),
++            nm_v2_batch_commit_with_seeds(dev, batch, seeds2.as_ptr(), seeds2.len() as u32, &mut fence2),
+             NM_V2_OK
+         );
+         assert_eq!(fence2, 2);
+diff --git a/tools/window_submit.sh b/tools/window_submit.sh
+new file mode 100644
+--- /dev/null
++++ b/tools/window_submit.sh
+@@ -0,0 +1,22 @@
++#!/bin/bash
++# CPU only. Run from the checkout with the driver build toolchain on PATH.
++set -eu
++out="$PWD/out/window-submit"
++mkdir -p "$out/tmp"
++export TMPDIR="$out/tmp" CARGO_TARGET_DIR="$out/cargo" CLANG_MODULE_CACHE_PATH="$out/modules"
++cargo +nightly build --offline --manifest-path native/Cargo.toml --release -p metal-plan --example window_submit
++d=native/cpp/pm4-a740
++clang++ -std=c++20 -O3 -DNDEBUG -Inative/schema/include -I"$d/include" -I"$d/third_party/mesa-registers/generated" \
++    "$d"/src/*.cpp "$d/tests/window_submit.cpp" -o "$out/emit"
++measure() {
++    local batch="$out/$1-$2-${3:-whole}"
++    "$out/cargo/release/examples/window_submit" "$batch" "$@"
++    "$out/emit" "$batch" "$batch.pm4"
++}
++for n in 40 100 200; do
++    measure 30 "$n"
++    measure 30 "$n" mixed
++    measure 30 "$n" mixed-sds
++done
++measure 60 100
++measure 120 100

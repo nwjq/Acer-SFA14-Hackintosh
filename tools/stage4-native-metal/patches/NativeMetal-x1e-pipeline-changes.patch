@@ -1,0 +1,609 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -260,6 +260,12 @@ public:
+     // Only PKT4 and CONTEXT_REG_BUNCH may be replayed this way. They leave
+     // barrier tracking untouched. Fall back to individual packets on failure.
+     bool replay_registers(uint32_t start, uint32_t count);
++    NmEmitStatus emit_packed_registers(const uint32_t *words, uint32_t count) {
++        if (!words || !count) return NM_EMIT_ERR_INVALID_ARGUMENT;
++        const auto st = claim_ib1_words(count);
++        if (st == NM_EMIT_OK) append_claimed_words(words, count);
++        return st;
++    }
+     NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count);
+ 
+     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -7,6 +7,7 @@
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a740/ubwc_a740.h"
++#include "sysmem_pso.hpp"
+ 
+ #include <atomic>
+ #include <bit>
+@@ -994,6 +995,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint32_t last_pipe_len = 0u;
+         uint64_t last_sds_va = 0ULL;
+         uint32_t last_sds_dwords = 0u;
++        // Only the primary SYSMEM writer receives a nonzero inline budget.
++        uint32_t inline_extra = 0, inline_id = 0;
++        uint64_t inline_slab = 0;
++        bool keep_vs_update = false;
+         bool last_vp_valid = false;
+         uint32_t last_vp_off = 0u;
+         uint32_t last_vp_len = 0u;
+@@ -1346,8 +1351,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         return p.mrt0_format != NM_FMT_NONE && (est_color_mask & 1u) == 0u;
+     };
+ 
++    bool direct_only = false;
+     auto estimate_inner_cmd_dwords = [&](uint32_t idx) -> uint32_t {
+         const auto &c = commands[idx];
++        // This scan runs only for primary SYSMEM passes. Never move
++        // deferred visibility-dependent state into a bin or tile replay.
+         switch (c.opcode) {
+             case NM_CMD_NOP: return 2u;
+             case NM_CMD_BIND_RENDER_PIPELINE:
+@@ -1365,18 +1373,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_SET_DEPTH_BIAS: return 16u;
+             case NM_CMD_SET_VISIBILITY_RESULT: return 16u;
+             case NM_CMD_SET_BLEND_COLOR: return 8u;
+-            case NM_CMD_SET_GRAPHICS_CONSTANTS: return 8u + ((c.payload_bytes + 15u) / 16u) * 4u;
++            case NM_CMD_SET_GRAPHICS_CONSTANTS:
++                cur_pass_state.keep_vs_update = true;
++                return 8u + ((c.payload_bytes + 15u) / 16u) * 4u;
+             case NM_CMD_SET_GRAPHICS_BINDLESS: return 8u;
+-            case NM_CMD_SET_SHADER_UBO: return 8u;
++            case NM_CMD_SET_SHADER_UBO:
++                cur_pass_state.keep_vs_update = true;
++                return 8u;
+             case NM_CMD_SET_FS_PREFETCH: return 16u;
+             case NM_CMD_DRAW_PRIMITIVES: return 36u;
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 44u;
+-            case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 34u;
+-            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 40u;
++            case NM_CMD_DRAW_PRIMITIVES_INDIRECT: direct_only = false; return 34u;
++            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: direct_only = false; return 40u;
+             case NM_CMD_WAIT_FENCE:
+             case NM_CMD_SIGNAL_FENCE:
+-            case NM_CMD_BARRIER: return 32u;
+-            default: return 16u;
++            case NM_CMD_BARRIER: cur_pass_state.keep_vs_update = true; return 32u;
++            default: direct_only = false; return 16u;
+         }
+     };
+ 
+@@ -1405,6 +1417,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool dynamic_only;
+     } recent_pipes[2]{};
+     unsigned next_pipe = 0;
++    sysmem_pso::Transitions transitions;
+ 
+     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
+                                           PassInnerState &pstate) -> NmEmitStatus {
+@@ -1485,7 +1498,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint8_t *cur_pipe_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                 if (pstate.last_pipe_valid &&
+                     c.payload_bytes == pstate.last_pipe_len &&
+-                    pstate.last_sds_va == sds_va &&
++                    (pstate.inline_id ? pstate.inline_slab : pstate.last_sds_va) == sds_va &&
+                     pstate.last_sds_dwords == sds_dwords &&
+                     std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
+                                 c.payload_bytes) == 0) {
+@@ -1533,7 +1546,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rp_pl.mrt0_format = NM_FMT_NONE;
+                     mask_unbound = true;
+                 }
+-                const bool use_sds_state = (sds_va != 0ULL) && !mask_unbound && !pstate.binning_only;
++                const bool has_sds = sds_va && !mask_unbound && !pstate.binning_only;
++                // The first bind writes the full inline image. Later binds inherit
++                // only context registers in this same pass. As in the existing
++                // no-SDS path, preemption resumes the saved context and IB PC.
++                // The writer cannot split inside a pass. On a new pass (including
++                // a fresh segment), inline_id starts at zero. No GPU VA is read.
++                sysmem_pso::Transitions::Entry *packed = nullptr;
++                if (!record_only && has_sds && pstate.inline_extra >= sysmem_pso::extra_reserve && !pstate.last_sds_va &&
++                    (c.payload_bytes == off_mrt || c.payload_bytes == off_link || c.payload_bytes == off_ext2 ||
++                     c.payload_bytes == sysmem_pso::max_key)) {
++                    packed = transitions.lookup(cur_pipe_ptr, c.payload_bytes, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
++                }
++                const bool use_sds_state = has_sds && !packed;
+                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
+                 if (!record_only) {
+                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
+@@ -1543,7 +1568,24 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                if (use_sds_state) {
++                if (packed) {
++                    // LRZ/late-Z can change both depth planes at draw time.
++                    // Reset any other shared registers touched since the bind.
++                    uint8_t dirty = sysmem_pso::Depth;
++                    if (pstate.last_dbias_valid) dirty |= sysmem_pso::Bias;
++                    if (pstate.last_vi_valid) dirty |= sysmem_pso::Fetch;
++                    if (pstate.last_pf_valid) dirty |= sysmem_pso::Prefetch;
++                    if (pstate.keep_vs_update || pstate.vs_dp_dwords || (ext2_ptr && ext2.vs_driver_param_dwords))
++                        dirty |= sysmem_pso::KeepVSUpdate;
++                    rs = transitions.emit(dst_writer, *packed, pstate.inline_id, dirty);
++                    if (rs != NM_EMIT_OK) return rs;
++                    pstate.inline_id = packed->id;
++                    pstate.inline_slab = sds_va;
++                    pstate.last_sds_dwords = sds_dwords;
++                    // Original estimate allows 64 words including bind fixups.
++                    if (packed->count > sysmem_pso::included_words)
++                        pstate.inline_extra -= packed->count - sysmem_pso::included_words;
++                } else if (use_sds_state) {
+                     if (pstate.last_sds_va != sds_va || pstate.last_sds_dwords != sds_dwords) {
+                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
+                         if (rs != NM_EMIT_OK) return rs;
+@@ -1563,8 +1605,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 // execute on every bind. Scratch and binning writers are separate.
+                 const bool reusable = &dst_writer == &writer && !mask_unbound && !pstate.binning_only &&
+                     c.payload_bytes <= off_ext2 + sizeof(NmRenderPipelineExt2Payload);
+-                bool replayed = false;
+-                if (reusable) {
++                if (!packed) {
++                    pstate.inline_id = 0;
++                    if (!use_sds_state) pstate.last_sds_dwords = 0;
++                }
++                bool replayed = packed != nullptr;
++                if (!replayed && reusable) {
+                     for (const auto &pipe : recent_pipes) {
+                         if (pipe.bytes == c.payload_bytes && pipe.dynamic_only == use_sds_state &&
+                             std::memcmp(pipe.payload, cur_pipe_ptr, pipe.bytes) == 0 &&
+@@ -5058,6 +5104,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 sys_fb_raster_order = true;
+                             }
+                             est_color_mask = pass_color_mask(rp);
++                            cur_pass_state.keep_vs_update = sysmem_pso::force_full_update();
++                            direct_only = sysmem_pso::enabled() && !writer.is_a750() && !limits.draws_use_visibility;
+                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
+                                 (custom_samples ? 24ULL : 0ULL) +
+                                 100ULL * std::popcount(resolve_mask) * sys_layers +
+@@ -5110,6 +5158,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 NM_IB_SEG_CONTAINS_RENDER_PASS,
+                                 static_cast<uint32_t>(sys_fb_desc_words.size()));
+                             if (st != NM_EMIT_OK) return st;
++                            // Preserve the original segment plan. Spend only slack
++                            // above the SDS estimate and fall back to group 0 if
++                            // many unrelated PSOs would overflow this pass.
++                            if (direct_only && est_dw + 2048u < limits.max_dwords_per_ib) {
++                                uint32_t spare = limits.max_dwords_per_ib - est_dw32 - 2048u;
++                                while (spare >= sysmem_pso::extra_reserve && writer.would_exceed_current_segment(
++                                           est_dw32 + spare, 0, 0, sys_fb_desc_words.size())) spare /= 2;
++                                cur_pass_state.inline_extra = spare;
++                            }
+                         }
+                     }
+ 
+@@ -8374,6 +8431,8 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+         }
+         std::memcpy(out_words, batch.words.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
+         *out_word_count = cnt;
++        // Keep the original slab bytes for GMEM, binning and fallback.
++        nm::pm4::sysmem_pso::prepack(*pl, mrt_ext, link_ext, ext2);
+         return NM_EMIT_OK;
+ #if defined(__EXCEPTIONS) && __EXCEPTIONS
+     } catch (const std::bad_alloc &) {
+diff --git a/cpp/pm4-a740/src/sysmem_pso.hpp b/cpp/pm4-a740/src/sysmem_pso.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/src/sysmem_pso.hpp
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "pm4_a740/ib_writer.hpp"
++
++#include <cstring>
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++
++namespace nm::pm4::sysmem_pso {
++
++// The original estimate reserves 64 words per SDS bind, including
++// post-bind fixups. The inline branch of ensure_budget reserves 406.
++constexpr uint32_t extra_reserve = 406u - 64u;
++constexpr uint32_t included_words = 64u - 12u;
++constexpr uint32_t max_words = included_words + extra_reserve;
++
++inline bool enabled() {
++    static const bool on = [] {
++        const char *s = std::getenv("NM_DISABLE_SYSMEM_PSO");
++        return !s || s[0] != '1';
++    }();
++    return on;
++}
++
++inline bool force_full_update() {
++    static const bool on = [] {
++        const char *s = std::getenv("NM_PSO_FULL_UPDATE");
++        return s && s[0] == '1';
++    }();
++    return on;
++}
++
++// The key is the batch's exact, relocated pipeline payload, including the
++// presence of optional extensions and dynamic cull/front/fill overrides.
++// A slab address alone is neither unique across devices nor stable over time.
++constexpr size_t max_key = sizeof(NmRenderPipelinePayload) + sizeof(NmRenderPipelineMrtExtPayload) +
++                           sizeof(NmRenderPipelineLinkageExtPayload) + sizeof(NmRenderPipelineExt2Payload);
++inline uint32_t hash_bytes(const uint8_t *data, size_t bytes) {
++    uint32_t hash = 2166136261u;
++    // Both serialized keys and PM4 packets are whole dwords.
++    for (size_t i = 0; i + 4 <= bytes; i += 4) {
++        uint32_t word;
++        std::memcpy(&word, data+i, sizeof(word));
++        hash = (hash ^ word) * 16777619u;
++    }
++    return hash;
++}
++
++enum Override : uint8_t { Depth = 1, Bias = 2, Fetch = 4, Prefetch = 8, KeepVSUpdate = 16 };
++
++struct Packed {
++    struct Block {
++        uint32_t hash;
++        uint16_t start, count;
++        uint8_t force;
++    };
++    std::vector<uint8_t> key;
++    std::vector<uint32_t> words;
++    std::vector<Block> blocks;
++
++    bool matches(const uint8_t *data, size_t size) const {
++        return key.size() == size && !std::memcmp(key.data(), data, size);
++    }
++
++    // Partition only complete packets from the existing full inline serializer.
++    // In particular keep 64-bit program bases and variable-length linkage intact.
++    bool partition() {
++        if (words.size() > max_words) return false;
++        for (size_t i = 0; i < words.size();) {
++            const auto *p = words.data() + i;
++            const bool crb = (p[0] >> 28) == 7;
++            const uint32_t n = p[0] & (crb ? 0x3fffu : 0x7fu);
++            if (!n || i + n >= words.size() ||
++                (crb ? (n % 2 || p[0] != pm4_pkt7_hdr(CP_CONTEXT_REG_BUNCH, n)) : (p[0] >> 28) != 4))
++                return false;
++            if (blocks.empty() && (!crb || n != 24 ||
++                p[3] != SP_UPDATE_CNTL(A7XX, .vs_state = true).reg || p[4] != 0x9f)) return false;
++            if (blocks.size() == 1 && (!crb || p[1] != REG_A6XX_SP_VS_CNTL_0)) return false;
++            uint8_t force = 0;
++            if (!crb) {
++                // Other commands between PSO binds can write these context registers.
++                switch ((p[0] >> 8) & 0x3ffffu) {
++                    case REG_A6XX_RB_DEPTH_PLANE_CNTL: case 0x8094: force = Depth; break; // LRZ, queries, S8
++                    case 0x8090: case 0x8000: force = Bias; break;  // GRAS_SU/CL_CNTL
++                    case REG_A6XX_VFD_CNTL_0: force = Fetch; break;
++                    case REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL: force = Prefetch; break;
++                }
++            }
++            blocks.push_back({hash_bytes(reinterpret_cast<const uint8_t *>(p), 4*(1+n)),
++                              uint16_t(i), uint16_t(1+n), force});
++            i += 1+n;
++        }
++        return blocks.size() >= 2;
++    }
++
++    bool equal(size_t i, const Packed &prev) const {
++        if (this == &prev) return true;
++        if (i >= prev.blocks.size()) return false;
++        const auto &a = blocks[i], &b = prev.blocks[i];
++        return a.hash == b.hash && a.count == b.count &&
++               !std::memcmp(words.data()+a.start, prev.words.data()+b.start, a.count*4);
++    }
++
++    uint32_t delta(const Packed *prev, uint8_t dirty, uint32_t *out) const {
++        uint32_t n = 0;
++        size_t first = 0;
++        // An UPDATE is a side effect, never deduplicate it like a register.
++        // Without pending VS loads or driver params, identical VS config and
++        // program (including private memory) can retain their preamble state.
++        // FS_STATE and GFX_UAV still reset pending loads before the next bind.
++        if (prev && !(dirty & KeepVSUpdate) && equal(0, *prev) && equal(1, *prev)) {
++            out[n++] = pm4_pkt7_hdr(CP_CONTEXT_REG_BUNCH, 2);
++            out[n++] = words[3];
++            out[n++] = words[4] & ~1u;
++            first = 2;
++        }
++        for (size_t i = first; i < blocks.size(); ++i) {
++            const auto &b = blocks[i];
++            if (i && prev && !(dirty & b.force) && equal(i, *prev)) continue;
++            std::memcpy(out+n, words.data()+b.start, b.count*4);
++            n += b.count;
++        }
++        return n;
++    }
++};
++
++// Bound memory independently of the number of PSOs a process creates. A
++// collision/eviction only costs a repack. No BO, client pointer or GPU memory
++// is retained here. The batch-local cache below bypasses the lock on switches.
++inline std::shared_ptr<const Packed> pack(const uint8_t *data, size_t bytes,
++        const NmRenderPipelinePayload &pl, const NmRenderPipelineMrtExtPayload *mrt,
++        const NmRenderPipelineLinkageExtPayload *link, const NmRenderPipelineExt2Payload *ext) {
++    struct Bucket { std::shared_ptr<const Packed> entry[4]; unsigned next = 0; };
++    static Bucket cache[64];
++    static std::mutex lock;
++    auto &bucket = cache[hash_bytes(data, bytes) >> 26];
++    {
++        std::lock_guard guard(lock);
++        for (const auto &p : bucket.entry) if (p && p->matches(data, bytes)) return p;
++    }
++    IbLimits limits{};
++    limits.emit_ib1_preamble = false;
++    IbWriter w(limits);
++    SegmentedBatch batch{};
++    if (w.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) != NM_EMIT_OK ||
++        emit_render_pipeline_state(w, pl, mrt, link, ext) != NM_EMIT_OK ||
++        w.finish(batch) != NM_EMIT_OK) return {};
++    auto p = std::make_shared<Packed>();
++    p->key.assign(data, data+bytes);
++    p->words = std::move(batch.words);
++    if (!p->partition()) return {};
++    std::lock_guard guard(lock);
++    bucket.entry[bucket.next++ & 3] = p;
++    return p;
++}
++
++inline void prepack(const NmRenderPipelinePayload &pl, const NmRenderPipelineMrtExtPayload *mrt,
++                    const NmRenderPipelineLinkageExtPayload *link, const NmRenderPipelineExt2Payload *ext) {
++    if (!enabled() || (!mrt && (link || ext)) || (!link && ext)) return;
++    uint8_t data[max_key];
++    size_t n = 0;
++    auto append = [&](const auto *p) {
++        if (!p) return;
++        std::memcpy(data+n, p, sizeof(*p));
++        n += sizeof(*p);
++    };
++    append(&pl);
++    append(mrt);
++    append(link);
++    append(ext);
++    pack(data, n, pl, mrt, link, ext);
++}
++
++// Cache the actual A->B and B->A sequences as IB offsets. A generation
++// identifies the source even after slot eviction. Zero always means a full
++// bind and never inherits hardware state from another pass or segment.
++struct Transitions {
++    struct Entry {
++        std::shared_ptr<const Packed> packed;
++        uint32_t id = 0, from = 0, start = 0, count = 0;
++        uint8_t dirty = 0;
++    } entries[4];
++    uint32_t next = 0;
++
++    Entry *lookup(const uint8_t *data, size_t bytes, const NmRenderPipelinePayload &pl,
++                  const NmRenderPipelineMrtExtPayload *mrt, const NmRenderPipelineLinkageExtPayload *link,
++                  const NmRenderPipelineExt2Payload *ext) {
++        for (auto &e : entries) if (e.packed && e.packed->matches(data, bytes)) return &e;
++        auto p = pack(data, bytes, pl, mrt, link, ext);
++        if (!p) return nullptr;
++        auto &e = entries[next & 3];
++        e = {std::move(p), ++next};
++        return &e;
++    }
++
++    NmEmitStatus emit(IbWriter &w, Entry &to, uint32_t from, uint8_t dirty) {
++        if (to.count && to.from == from && to.dirty == dirty && w.replay_registers(to.start, to.count))
++            return NM_EMIT_OK;
++        const Entry *src = from ? &entries[(from-1) & 3] : nullptr;
++        uint32_t tmp[max_words];
++        to.start = w.word_count();
++        to.from = from;
++        to.dirty = dirty;
++        to.count = to.packed->delta(src && src->id == from ? src->packed.get() : nullptr, dirty, tmp);
++        return w.emit_packed_registers(tmp, to.count);
++    }
++};
++
++} // namespace nm::pm4::sysmem_pso
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -12,6 +12,8 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <limits>
++#include <map>
++#include <cstdlib>
+ #include <string>
+ #include <vector>
+ 
+@@ -8955,6 +8957,8 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
+ 
+         NmPm4EmitConfig cfg{};
+         cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
++        // Leave no inline slack so this case continues to exercise the SDS fallback.
++        cfg.max_dwords_per_ib = 4096;
+         NmPm4SegmentedResult res_legacy{}, res_sds{}, res_no_reloc{};
+         assert(nm_pm4_a740_emit_batch(legacy_bytes.data(), legacy_bytes.size(), as_gen, &cfg, &res_legacy) == NM_EMIT_OK);
+         assert(nm_pm4_a740_emit_batch(sds_bytes.data(), sds_bytes.size(), as_gen, &cfg, &res_sds) == NM_EMIT_OK);
+@@ -13761,7 +13765,179 @@ static void test_sysmem_fb_fetch_draws_flush_per_overlap() {
+     assert((modes == std::vector<uint32_t>{0u, 1u, 0u, 1u, 0u}));
+ }
+ 
++static void test_sysmem_pso_transitions() {
++    constexpr uint64_t gen = 1;
++    const std::vector<NmResourceDescriptor> resources = {
++        make_res(1, NM_RES_SHADER_BINARY, 0x110000000ULL, 4096, gen),
++        make_res(2, NM_RES_SHADER_BINARY, 0x120000000ULL, 4096, gen),
++        make_res(3, NM_RES_TEXTURE_2D, 0x130000000ULL, 16384, gen, NM_FMT_BGRA8_UNORM, 64, 64, 256),
++        make_res(4, NM_RES_BUFFER, 0x140000000ULL, 4096, gen),
++        make_res(5, NM_RES_BUFFER, 0x150000000ULL, 65536, gen),
++    };
++    std::vector<uint8_t> payload;
++    auto command = [](uint32_t op) {
++        NmCommandRecord c{};
++        c.opcode = op;
++        c.pass_id = 1;
++        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++        return c;
++    };
++    auto with_payload = [&](uint32_t op, const auto &v) {
++        auto c = command(op);
++        c.payload_offset = payload.size();
++        c.payload_bytes = sizeof(v);
++        payload.resize(payload.size() + sizeof(v));
++        std::memcpy(payload.data() + c.payload_offset, &v, sizeof(v));
++        return c;
++    };
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = NM_RENDER_MODE_SYSMEM;
++    rp.color_count = rp.sample_count = 1;
++    auto &rt = rp.colors[0];
++    rt.va = resources[2].gpu_addr.va;
++    rt.size_bytes = 16384;
++    rt.width = rt.height = rp.render_width = rp.render_height = 64;
++    rt.stride_bytes = 256;
++    rt.pixel_format = NM_FMT_BGRA8_UNORM;
++    rt.layout = NM_LAYOUT_LINEAR;
++    rt.sample_count = 1;
++    rt.load_action = NM_LOAD_ACTION_CLEAR;
++    rt.store_action = NM_STORE_ACTION_STORE;
++    auto begin = with_payload(NM_CMD_BEGIN_PASS, rp);
++    begin.resource_start = 2;
++    begin.resource_count = begin.inline_args[0] = begin.inline_args[1] = 1;
++    auto end = command(NM_CMD_END_PASS);
++    end.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    end.inline_args[0] = 1;
++
++    NmRenderPipelinePayload pso{};
++    pso.vs_va = resources[0].gpu_addr.va;
++    pso.fs_va = resources[1].gpu_addr.va;
++    pso.vs_constlen_vec4s = pso.fs_constlen_vec4s = 4;
++    pso.vs_instrlen = pso.fs_instrlen = 1;
++    pso.vs_full_regs = pso.fs_full_regs = pso.vpc_stride = 4;
++    pso.psize_loc = 255;
++    pso.vs_out_count = pso.sample_count = 1;
++    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
++    pso.color_write_mask = 15;
++
++    auto pipeline = [&](unsigned i) {
++        auto pl = pso;
++        pl.blend_enable = i & 1u;
++        pl.fs_va += 128u * (i >> 1);
++        pl.fs_instrlen += i >> 1;
++        if (i >= 4) pl.vs_va += 128;
++        uint32_t words[512], count = 0;
++        assert(nm_pm4_a740_compile_pso_draw_state(&pl, nullptr, nullptr, nullptr, words, 512, &count) == NM_EMIT_OK);
++        auto bind = with_payload(NM_CMD_BIND_RENDER_PIPELINE, pl);
++        bind.resource_count = 5;
++        bind.inline_args[0] = pl.vs_va;
++        bind.inline_args[1] = pl.fs_va;
++        bind.inline_args[2] = resources[4].gpu_addr.va + i*2048;
++        bind.inline_args[3] = count;
++        return bind;
++    };
++    auto draw = command(NM_CMD_DRAW_PRIMITIVES);
++    draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
++    draw.inline_args[1] = 3ULL << 32;
++    draw.inline_args[2] = 1;
++    auto bias = command(NM_CMD_SET_DEPTH_BIAS);
++    bias.inline_args[2] = NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
++    NmFsPrefetchPayload pf{};
++    pf.end_of_quad = 1;
++    auto prefetch = with_payload(NM_CMD_SET_FS_PREFETCH, pf);
++    NmVertexInputPayload vi{};
++    vi.attr_count = vi.binding_count = 1;
++    vi.bindings[0] = {resources[3].gpu_addr.va, 4096, 16, 0};
++    vi.attrs[0].vertex_format = NM_VTX_FMT_FLOAT4;
++    auto vertex = with_payload(NM_CMD_SET_VERTEX_BUFFERS, vi);
++    vertex.resource_start = 3;
++    vertex.resource_count = 1;
++    auto a = pipeline(0), b = pipeline(1), c = pipeline(2);
++    std::vector<NmCommandRecord> cmds{begin, a, draw, b, draw, a, draw, b, draw, c, draw,
++                                      bias, prefetch, vertex, a, draw, b, draw};
++    // Evict both source and destination slots, then revisit earlier pairs.
++    for (unsigned i : {4,5,6,7,8,9,0,1,0,1}) {
++        cmds.push_back(pipeline(i));
++        cmds.push_back(draw);
++    }
++    cmds.push_back(end);
++    auto emit = [&](const auto &commands, unsigned limit = 16384) {
++        auto bytes = build_batch(gen, commands, resources, {}, {}, payload);
++        nm::pm4::SegmentedBatch out{};
++        nm::pm4::IbLimits lim{};
++        lim.max_dwords_per_ib = limit;
++        assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), gen, lim, out) == NM_EMIT_OK);
++        return out.words;
++    };
++    auto groups = [](const auto &words) {
++        unsigned n = 0;
++        for (size_t i = 0; i < words.size();) {
++            const auto h = words[i];
++            if (h >> 28 == 7 && ((h >> 16) & 127) == CP_SET_DRAW_STATE && (words[i+1] & 0xffff)) ++n;
++            i += 1 + (h & (h >> 28 == 4 ? 127 : 0x3fff));
++        }
++        return n;
++    };
++    const auto fast = emit(cmds);
++    const char *off = std::getenv("NM_DISABLE_SYSMEM_PSO");
++    if (off && *off == '1') {
++        assert(groups(fast) == 17);
++        return;
++    }
++    assert(groups(fast) == 0);
++    assert(groups(emit(cmds, 4096)) == 17);
++    auto indirect = command(NM_CMD_DRAW_PRIMITIVES_INDIRECT);
++    indirect.resource_start = 3;
++    indirect.resource_count = 1;
++    indirect.inline_args[0] = resources[3].gpu_addr.va;
++    indirect.inline_args[1] = NM_PRIM_TRIANGLE_LIST | (1ULL << 32);
++    indirect.inline_args[2] = 16;
++    auto mixed = cmds;
++    mixed[2] = indirect;
++    assert(groups(emit(mixed)) == 17);
++    uint32_t imm = 42;
++    auto load = with_payload(NM_CMD_SET_GRAPHICS_CONSTANTS, imm);
++    auto loaded = emit(std::vector<NmCommandRecord>{begin, a, load, draw, b, draw, end});
++    const auto update = SP_UPDATE_CNTL(A7XX, .vs_state = true).reg;
++    for (auto [r,v] : extract_reg_writes(loaded.data(), loaded.size()))
++        if (r == update && (v & 16u)) assert(v & 1u);
++
++    for (auto &cmd : cmds) if (cmd.opcode == NM_CMD_BIND_RENDER_PIPELINE)
++        cmd.inline_args[2] = cmd.inline_args[3] = 0;
++    const auto full = emit(cmds);
++    assert(fast.size() < full.size()/2);
++    // Compare actual context values at every draw, including stale dynamic
++    // overrides. SP_UPDATE_CNTL is a trigger, checked separately below.
++    const char *force = std::getenv("NM_PSO_FULL_UPDATE");
++    const bool full_update = force && *force == '1';
++    auto snapshots = [&](const auto &words, bool check) {
++        std::vector<std::map<uint32_t, uint32_t>> result;
++        std::map<uint32_t, uint32_t> regs;
++        size_t start = 0;
++        for (size_t i = 0; i < words.size();) {
++            const auto h = words[i];
++            if (h >> 28 == 7 && ((h >> 16) & 127) == CP_DRAW_INDX_OFFSET) {
++                uint32_t mask = 0;
++                for (auto [r,v] : extract_reg_writes(words.data()+start, i-start)) {
++                    if (r == update) mask = v;
++                    else regs[r] = v;
++                }
++                if (check && result.size() < 8)
++                    assert(mask == (full_update || result.empty() || result.size() == 7 ? 0x9fu : 0x9eu));
++                result.push_back(regs);
++                start = i;
++            }
++            i += 1 + (h & (h >> 28 == 4 ? 127 : 0x3fff));
++        }
++        assert(result.size() == 17);
++        return result;
++    };
++    assert(snapshots(fast, true) == snapshots(full, false));
++}
++
+ int main(int argc, char **argv) {
++    test_sysmem_pso_transitions();
+     test_sysmem_fb_fetch_draws_flush_per_overlap();
+     test_tier2_null_texture_descriptor();
+     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;

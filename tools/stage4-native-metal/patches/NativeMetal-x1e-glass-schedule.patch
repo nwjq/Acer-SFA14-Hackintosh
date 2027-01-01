@@ -1,0 +1,780 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/fetch_schedule.hpp b/cpp/pm4-a740/include/pm4_a740/fetch_schedule.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/include/pm4_a740/fetch_schedule.hpp
+@@ -0,0 +1,362 @@
++// SPDX-License-Identifier: MIT
++//
++// Fewer barriers and fewer hidden pixels in passes whose shaders read the framebuffer.
++//
++// CoreAnimation draws every label of a glass panel in four steps: three draws fill the memoryless color(1) over the whole panel,
++// then one reads color(0) and color(1) and writes color(0) only where the label is. Each read needs a barrier that empties
++// the GPU, and nearly all of the filled pixels are never read.
++//
++// Two changes, both without any effect on the image:
++//  1. A draw that writes nothing but transient attachments is cut to the bounds of what later draws of the pass read.
++//  2. Draws move forward past draws that they do not touch. Then the labels share their barriers.
++// Both only look at scissors, attachments and write masks, never at the geometry, so a draw counts as if it covered its scissor
++// where that could do harm, and as if it covered nothing where that could help.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "native_metal/command_batch.h"
++
++namespace nm::pm4 {
++
++struct FetchRect {
++    uint32_t x0 = 0u, y0 = 0u, x1 = 0u, y1 = 0u;
++    [[nodiscard]] bool empty() const { return x0 >= x1 || y0 >= y1; }
++    [[nodiscard]] FetchRect cut(const FetchRect &o) const {
++        return {std::max(x0, o.x0), std::max(y0, o.y0), std::min(x1, o.x1), std::min(y1, o.y1)};
++    }
++    [[nodiscard]] FetchRect with(const FetchRect &o) const {
++        if (empty()) return o;
++        if (o.empty()) return *this;
++        return {std::min(x0, o.x0), std::min(y0, o.y0), std::max(x1, o.x1), std::max(y1, o.y1)};
++    }
++    // Whether both touch the same compressed block. The largest block is 32x8 pixels (1 byte) or 16x4 (4 bytes).
++    [[nodiscard]] bool meets(const FetchRect &o) const {
++        if (empty() || o.empty()) return false;
++        constexpr uint32_t w = 32u, h = 8u;
++        return x0 / w * w < (o.x1 + w - 1u) / w * w && o.x0 / w * w < (x1 + w - 1u) / w * w &&
++               y0 / h * h < (o.y1 + h - 1u) / h * h && o.y0 / h * h < (y1 + h - 1u) / h * h;
++    }
++    bool operator==(const FetchRect &) const = default;
++};
++
++// A new scissor travels in inline_args[2..3] of a copied NM_CMD_SET_VIEWPORT_SCISSOR, whose producers leave them 0. A draw without
++// a command of its own has the viewport of the whole target; it gets a copy of any other one, marked as default.
++inline void set_scissor_cut(NmCommandRecord &c, const FetchRect &r, bool default_viewport) {
++    c.inline_args[2] = (1ull << 63) | uint64_t(default_viewport) << 62 | uint64_t(r.x0) << 32 | r.y0;
++    c.inline_args[3] = uint64_t(r.x1) << 32 | r.y1;
++}
++// Apply it to the payload of the command.
++inline void apply_scissor_cut(const NmCommandRecord &c, uint32_t target_w, uint32_t target_h, NmViewportScissorPayload &v) {
++    if (c.opcode != NM_CMD_SET_VIEWPORT_SCISSOR || !(c.inline_args[2] >> 63)) return;
++    if (c.inline_args[2] >> 62 & 1u) {
++        v = NmViewportScissorPayload{};
++        v.width = static_cast<float>(target_w);
++        v.height = static_cast<float>(target_h);
++        v.zfar = 1.0f;
++        v.viewport_count = 1u;
++    }
++    v.scissor_x = uint32_t(c.inline_args[2] >> 32) & 0xFFFFu;
++    v.scissor_y = uint32_t(c.inline_args[2]) & 0xFFFFu;
++    v.scissor_w = (uint32_t(c.inline_args[3] >> 32) & 0xFFFFu) - v.scissor_x;
++    v.scissor_h = (uint32_t(c.inline_args[3]) & 0xFFFFu) - v.scissor_y;
++}
++
++struct FetchScheduleStats {
++    uint32_t passes = 0u, draws = 0u, dropped = 0u, cut = 0u, barriers_before = 0u, barriers_after = 0u;
++};
++
++class FetchScheduler {
++public:
++    std::vector<NmCommandRecord> commands; // the new list
++    std::vector<uint32_t> source;          // the old index of each command, for its relocations
++
++    // writes(i): command i gives a shader something to write. Returns false if nothing changed.
++    template <typename Writes>
++    bool run(const uint8_t *payloads, const NmCommandRecord *in, uint32_t count, bool cut, bool reorder, Writes &&writes,
++             FetchScheduleStats &stats) {
++        bool changed = false;
++        uint32_t copied = 0u;
++        for (uint32_t i = 0u; i < count; ++i) {
++            if (in[i].opcode != NM_CMD_BEGIN_PASS) continue;
++            uint32_t end = i + 1u, reads = 0u;
++            while (end < count && in[end].opcode != NM_CMD_END_PASS && in[end].opcode != NM_CMD_BEGIN_PASS) {
++                reads += is_read_barrier(in[end]);
++                ++end;
++            }
++            if (end == count || in[end].opcode != NM_CMD_END_PASS) return false;
++            if (reads >= 2u && collect(payloads, in, i, end, writes)) {
++                if (!changed) {
++                    commands.clear();
++                    source.clear();
++                    commands.reserve(count + count / 4u);
++                    source.reserve(count + count / 4u);
++                    changed = true;
++                }
++                plan(cut, reorder, stats);
++                append(in, copied, i + 1u);
++                emit(in, stats);
++                copied = end;
++                stats.passes += 1u;
++                stats.barriers_before += reads;
++            }
++            i = end;
++        }
++        if (changed) append(in, copied, count);
++        return changed;
++    }
++
++private:
++    static constexpr uint32_t kMaxDraws = 512u;
++    // The last command of each kind of state before a draw, 0 if there is none
++    enum Slot : uint32_t { kViewport, kVertices, kDepth, kBias, kBlend, kPrefetch, kBindless, kConstants = kBindless + 4, kUbos = kConstants + 3, kSlots = kUbos + 3 };
++    struct Draw {
++        uint32_t level = 0u, reads = 0u, writes = 0u;
++        bool neighbours = false;
++        FetchRect area;
++        uint32_t command = 0u, pipeline = 0u;
++        FetchRect full;
++        std::array<uint32_t, kSlots> state{};
++    };
++    std::vector<Draw> draws_;
++    std::vector<uint32_t> order_;
++    uint32_t transient_ = 0u, barrier_ = 0u;
++    int64_t viewport_ = -1; // any command of the pass with a viewport
++
++    static bool is_read_barrier(const NmCommandRecord &c) {
++        return c.opcode == NM_CMD_BARRIER && c.pass_id != 0u && c.inline_args[0] == 1ull && c.inline_args[1] == 0ull;
++    }
++    void append(const NmCommandRecord *in, uint32_t from, uint32_t to) {
++        commands.insert(commands.end(), in + from, in + to);
++        const size_t at = source.size();
++        source.resize(at + (to - from));
++        for (uint32_t i = from; i < to; ++i) source[at + (i - from)] = i;
++    }
++    void push(const NmCommandRecord *in, uint32_t i) {
++        commands.push_back(in[i]);
++        source.push_back(i);
++    }
++    // Where a command goes. Constants and buffers of a pipeline share a few slots by their place. kSlots: too many.
++    static uint32_t slot_of(const NmCommandRecord *in, const NmCommandRecord &c, const Draw &d) {
++        const auto share = [&](uint32_t from, uint32_t to) {
++            for (uint32_t k = from; k < to; ++k)
++                if (d.state[k] == 0u || (in[d.state[k]].inline_args[0] == c.inline_args[0] && in[d.state[k]].inline_args[1] == c.inline_args[1])) return k;
++            return uint32_t(kSlots);
++        };
++        switch (c.opcode) {
++            case NM_CMD_SET_VIEWPORT_SCISSOR: return kViewport;
++            case NM_CMD_SET_VERTEX_BUFFERS: return kVertices;
++            case NM_CMD_SET_DEPTH_STENCIL_STATE: return kDepth;
++            case NM_CMD_SET_DEPTH_BIAS: return kBias;
++            case NM_CMD_SET_BLEND_COLOR: return kBlend;
++            case NM_CMD_SET_FS_PREFETCH: return kPrefetch;
++            case NM_CMD_SET_GRAPHICS_BINDLESS: return c.inline_args[0] < kConstants - kBindless ? kBindless + uint32_t(c.inline_args[0]) : uint32_t(kSlots);
++            case NM_CMD_SET_GRAPHICS_CONSTANTS: return share(kConstants, kUbos);
++            case NM_CMD_SET_SHADER_UBO: return share(kUbos, kSlots);
++            default: return kSlots;
++        }
++    }
++
++    template <typename Writes>
++    bool collect(const uint8_t *payloads, const NmCommandRecord *in, uint32_t begin, uint32_t end, Writes &&writes) {
++        const NmCommandRecord &b = in[begin];
++        // Reject all pass flags, including UAV writes via argument buffers, and visibility buffers.
++        if (b.payload_bytes < sizeof(NmRenderPassBeginPayload) || b.inline_args[2] != 0ull || b.inline_args[3] != 0ull) return false;
++        NmRenderPassBeginPayload rp;
++        std::memcpy(&rp, payloads + b.payload_offset, sizeof(rp));
++        if (rp.has_depth_stencil || rp.sample_count > 1u || rp.reserved > 1u || rp.color_count == 0u || rp.color_count > 8u) return false;
++        uint32_t bound = 0u;
++        transient_ = 0u;
++        for (uint32_t i = 0u; i < rp.color_count; ++i) {
++            const auto &a = rp.colors[i];
++            if (a.pixel_format == NM_FMT_NONE) continue;
++            if ((a.flags & NM_ATT_FLAG_HAS_RESOLVE_TARGET) != 0u) return false;
++            bound |= 1u << i;
++            if (a.load_action == NM_LOAD_ACTION_DONT_CARE && a.store_action == NM_STORE_ACTION_DONT_CARE) transient_ |= 1u << i;
++        }
++        const FetchRect target{0u, 0u, rp.render_width, rp.render_height};
++        draws_.clear();
++        Draw now;
++        now.area = target;
++        viewport_ = -1;
++        if (rp.render_width > 0xFFFFu || rp.render_height > 0xFFFFu) return false;
++        for (uint32_t i = begin + 1u; i < end; ++i) {
++            const NmCommandRecord &c = in[i];
++            switch (c.opcode) {
++                case NM_CMD_BARRIER:
++                    if (!is_read_barrier(c)) return false;
++                    barrier_ = i;
++                    continue;
++                case NM_CMD_DRAW_PRIMITIVES:
++                case NM_CMD_DRAW_INDEXED_PRIMITIVES:
++                    if (!now.pipeline || draws_.size() == kMaxDraws || writes(i)) return false;
++                    draws_.push_back(now);
++                    draws_.back().command = i;
++                    continue;
++                case NM_CMD_BIND_RENDER_PIPELINE: {
++                    if (!read_pipeline(payloads, c, bound, now)) return false;
++                    now.pipeline = i;
++                    // A bind resets VFD_CNTL_0. Only pipelines with attributes reissue vertex inputs.
++                    now.state[kVertices] = 0u;
++                    // Constants belong to a pipeline, and the front end sends them again with the next one.
++                    now.state[kPrefetch] = 0u;
++                    std::fill(now.state.begin() + kConstants, now.state.end(), 0u);
++                    continue;
++                }
++                case NM_CMD_SET_VIEWPORT_SCISSOR: {
++                    NmViewportScissorPayload v;
++                    if (c.payload_bytes != sizeof(v) || c.inline_args[2] != 0ull || c.inline_args[3] != 0ull) return false;
++                    std::memcpy(&v, payloads + c.payload_offset, sizeof(v));
++                    if (v.viewport_index != 0u) return false;
++                    viewport_ = i;
++                    const uint64_t right = uint64_t(v.scissor_x) + v.scissor_w, bottom = uint64_t(v.scissor_y) + v.scissor_h;
++                    now.area = FetchRect{v.scissor_x, v.scissor_y, uint32_t(std::min<uint64_t>(right, target.x1)),
++                                         uint32_t(std::min<uint64_t>(bottom, target.y1))};
++                    break;
++                }
++                case NM_CMD_SET_GRAPHICS_BINDLESS: // what shaders write is named here or at the draw
++                    if (writes(i)) return false;
++                    break;
++                case NM_CMD_SET_VERTEX_BUFFERS:
++                case NM_CMD_SET_DEPTH_STENCIL_STATE:
++                case NM_CMD_SET_DEPTH_BIAS:
++                case NM_CMD_SET_BLEND_COLOR:
++                case NM_CMD_SET_GRAPHICS_CONSTANTS:
++                case NM_CMD_SET_SHADER_UBO:
++                case NM_CMD_SET_FS_PREFETCH: break;
++                default: return false;
++            }
++            const uint32_t k = slot_of(in, c, now);
++            if (k == kSlots) return false;
++            now.state[k] = i;
++        }
++        uint32_t some = 0u, every = ~0u;
++        for (Draw &d : draws_) {
++            d.full = d.area;
++            const uint32_t own = (d.state[kDepth] != 0u) | (d.state[kBias] != 0u) << 1 | (d.state[kBlend] != 0u) << 2;
++            some |= own;
++            every &= own;
++        }
++        // Draws that rely on the state at the start of the pass must not come after one that changes it.
++        return draws_.size() >= 3u && some == every;
++    }
++
++    static bool read_pipeline(const uint8_t *payloads, const NmCommandRecord &c, uint32_t bound, Draw &d) {
++        NmRenderPipelinePayload p;
++        if (c.payload_bytes < sizeof(p)) return false;
++        std::memcpy(&p, payloads + c.payload_offset, sizeof(p));
++        if ((p.fs_flags & NM_FS_FLAG_RASTER_ORDER) != 0u) return false;
++        d.reads = (p.fs_flags >> 8u) & 0xFFu & bound;
++        d.writes = 0u;
++        NmRenderPipelineMrtExtPayload m{};
++        if (c.payload_bytes >= sizeof(p) + sizeof(m)) std::memcpy(&m, payloads + c.payload_offset + sizeof(p), sizeof(m));
++        // IR3 reports implicit LOD and derivatives via PIXLOD/FULL_QUAD. Dynamic quad
++        // shuffles may instead lower to subgroup operations. Missing linkage is unknown.
++        constexpr size_t link = sizeof(p) + sizeof(m);
++        d.neighbours = true;
++        if (c.payload_bytes >= link + sizeof(NmRenderPipelineLinkageExtPayload)) {
++            uint32_t flags;
++            std::memcpy(&flags, payloads + c.payload_offset + link + offsetof(NmRenderPipelineLinkageExtPayload, flags), sizeof(flags));
++            d.neighbours = (flags & NM_LINK_FLAG_FS_USES_SUBGROUPS) ||
++                           (d.reads && (flags & (NM_LINK_FLAG_NEED_PIXLOD | NM_LINK_FLAG_NEED_FULL_QUAD)));
++        }
++        if (m.mrt_count > 0u) {
++            for (uint32_t i = 0u; i < m.mrt_count && i < 8u; ++i)
++                if (m.mrts[i].pixel_format != NM_FMT_NONE && (m.mrts[i].color_write_mask & 0xFu) != 0u) d.writes |= 1u << i;
++        } else if (p.mrt0_format != NM_FMT_NONE && (p.color_write_mask & 0xFu) != 0u) {
++            d.writes = 1u;
++        }
++        d.writes &= bound;
++        return true;
++    }
++
++    void plan(bool cut, bool reorder, FetchScheduleStats &stats) {
++        // What later draws read of each transient attachment, from the last draw to the first
++        std::array<std::vector<FetchRect>, 8> &live = live_;
++        for (auto &l : live) l.clear();
++        for (size_t n = draws_.size(); n-- > 0u;) {
++            Draw &d = draws_[n];
++            if (cut && !d.neighbours && d.writes != 0u && (d.writes & ~transient_) == 0u) {
++                FetchRect need;
++                for (uint32_t a = 0u; a < 8u; ++a)
++                    if (d.writes >> a & 1u)
++                        for (const FetchRect &r : live[a]) need = need.with(r.cut(d.area));
++                if (need.empty()) d.area = {};
++                else if (viewport_ >= 0) d.area = need;
++            }
++            if (d.area.empty()) continue;
++            // Helpers at an odd scissor edge can fetch outside it. Preserve those pixels
++            // in producers too. The 32x8 dependency test already covers whole quads.
++            FetchRect read = d.area;
++            if (d.neighbours) {
++                read.x0 &= ~1u;
++                read.y0 &= ~1u;
++                read.x1 += read.x1 & 1u;
++                read.y1 += read.y1 & 1u;
++            }
++            for (uint32_t a = 0u; a < 8u; ++a)
++                if ((d.reads & transient_) >> a & 1u) {
++                    if (live[a].empty() || !(live[a].back() == read)) live[a].push_back(read);
++                }
++        }
++        // Each draw after as few barriers as what it reads allows
++        order_.clear();
++        uint32_t highest = 0u;
++        for (uint32_t j = 0u; j < draws_.size(); ++j) {
++            Draw &d = draws_[j];
++            d.level = d.reads != 0u ? 1u : 0u; // what the pass found in its targets
++            if (d.area.empty()) continue;
++            // Backwards, because the last draws decide most often
++            for (size_t n = order_.size(); n-- > 0u && d.level <= highest;) {
++                const Draw &e = draws_[order_[n]];
++                const bool read = (e.writes & d.reads) != 0u;
++                if (e.level + read <= d.level || !((e.writes & (d.reads | d.writes)) | (e.reads & d.writes)) || !e.area.meets(d.area)) continue;
++                d.level = e.level + read;
++            }
++            if (!reorder) d.level = std::max(d.level, highest);
++            highest = std::max(highest, d.level);
++            order_.push_back(j);
++        }
++        std::stable_sort(order_.begin(), order_.end(), [&](uint32_t a, uint32_t b) { return draws_[a].level < draws_[b].level; });
++        stats.draws += uint32_t(draws_.size());
++        stats.dropped += uint32_t(draws_.size() - order_.size());
++    }
++
++    void emit(const NmCommandRecord *in, FetchScheduleStats &stats) {
++        uint32_t level = 0u;
++        const Draw *last = nullptr;
++        for (const uint32_t n : order_) {
++            const Draw &d = draws_[n];
++            const bool cut = !(d.area == d.full);
++            stats.cut += cut;
++            const bool fresh = !last || d.pipeline != last->pipeline;
++            if (fresh) push(in, d.pipeline);
++            const bool moved = last ? !(d.area == last->area) : cut;
++            if (d.state[kViewport] == 0u && (moved || (last && last->state[kViewport] != 0u))) {
++                push(in, static_cast<uint32_t>(viewport_));
++                set_scissor_cut(commands.back(), d.area, true);
++            }
++            for (uint32_t k = 0u; k < kSlots; ++k) {
++                const uint32_t i = d.state[k];
++                if (i == 0u || (!fresh && last->state[k] == i && !(k == kViewport && moved))) continue;
++                push(in, i);
++                if (k == kViewport && cut) set_scissor_cut(commands.back(), d.area, false);
++            }
++            if (d.level != level) {
++                push(in, barrier_);
++                level = d.level;
++                stats.barriers_after += 1u;
++            }
++            push(in, d.command);
++            last = &d;
++        }
++    }
++    std::array<std::vector<FetchRect>, 8> live_;
++};
++
++} // namespace nm::pm4
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2,6 +2,7 @@
+ #include "pm4_a740/astc_a740.hpp"
+ #include "pm4_a740/etc2_a740.hpp"
+ #include "pm4_a740/fail_site.hpp"
++#include "pm4_a740/fetch_schedule.hpp"
+ #include "pm4_a740/descriptors_a740.h"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/pm4_a740_cabi.h"
+@@ -76,7 +77,10 @@ bool gmem_tile_hits_clip(const NmA740GmemTilePlan &plan, const NmA740GmemClipRec
+ // X1E_WS_GMEM_LIVE_TOGGLE: 2-second cached runtime mode from /Library/GPUBundles/x1e_ws_gmem_mode
+ } // anonymous namespace
+ // 0 = baseline, 1 = keep FB-fetch in GMEM, 2 = keep ALL 1x & FB-fetch in GMEM, 3 = prefer SYSMEM 1x
+-static std::atomic<uint32_t> g_x1e_trackA_flags{63u};
++static constexpr uint32_t kTrackADefault = 63u | 0x40u | 0x100u | 0x200u | 0x400u;
++// Bits for passes that read the framebuffer, as glass does (fetch_schedule.hpp): 0x100 cut draws to what is read, 0x200 share
++// barriers, 0x400 small targets in GMEM.
++static std::atomic<uint32_t> g_x1e_trackA_flags{kTrackADefault};
+ namespace {
+ bool in_window_server() {
+ #if defined(__APPLE__)
+@@ -117,7 +121,7 @@ uint32_t x1e_ws_gmem_live_mode_impl() {
+             g_ws_tile_single.store(tiles, std::memory_order_relaxed);
+         }
+         // X1E_TRACKA_FLAGS: 2s hot-toggleable bitmask from /Library/GPUBundles/x1e_ws_trackA_flags
+-        uint32_t tf = 63u;
++        uint32_t tf = kTrackADefault;
+         if (FILE *tfp = std::fopen("/Library/GPUBundles/x1e_ws_trackA_flags", "rb")) {
+             char buf[32] = {};
+             if (std::fgets(buf, sizeof(buf), tfp)) {
+@@ -933,13 +937,29 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     struct RelocsByCmd {
+         const NmRelocEntry *base;
+         const uint32_t *offsets;
++        const uint32_t *source = nullptr; // the original index of a command that fetch_schedule.hpp moved
+         RelocSpan operator[](uint32_t idx) const {
+             if (!offsets) return RelocSpan{nullptr, 0u};
++            if (source) idx = source[idx];
+             const uint32_t start = offsets[idx];
+             const uint32_t end = offsets[idx + 1u];
+             return RelocSpan{base ? (base + start) : nullptr, end - start};
+         }
+     } relocs_by_cmd{reloc_base, reloc_offsets_ptr};
++    if (in_window_server() && (x1e_ws_trackA_flags() & 0x300u) != 0u && x1e_ws_gmem_live_mode() >= 9u) {
++        static thread_local FetchScheduler scheduler;
++        FetchScheduleStats stats;
++        const uint32_t flags = x1e_ws_trackA_flags();
++        const auto writes = [&](uint32_t i) {
++            for (const auto &rel : relocs_by_cmd[i]) if ((rel.access_flags & 2u) != 0u) return true;
++            return false;
++        };
++        if (scheduler.run(batch_bytes + hdr.payload_offset, commands, hdr.command_count, (flags & 0x100u) != 0u, (flags & 0x200u) != 0u, writes, stats)) {
++            commands = scheduler.commands.data();
++            hdr.command_count = static_cast<uint32_t>(scheduler.commands.size());
++            relocs_by_cmd.source = scheduler.source.data();
++        }
++    }
+ 
+     IbWriter writer(limits, std::move(out));
+     writer.reserve_words(std::min<size_t>(
+@@ -977,6 +997,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool last_vp_valid = false;
+         uint32_t last_vp_off = 0u;
+         uint32_t last_vp_len = 0u;
++        uint64_t last_vp_cut[2] = {};
+         bool last_ds_valid = false;
+         NmDepthStencilPayload last_ds{};
+         NmDepthBounds last_bounds{};
+@@ -1685,6 +1706,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 const uint8_t *cur_vp_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                 if (pstate.last_vp_valid &&
++                    c.inline_args[2] == pstate.last_vp_cut[0] && c.inline_args[3] == pstate.last_vp_cut[1] &&
+                     c.payload_bytes == pstate.last_vp_len &&
+                     std::memcmp(cur_vp_ptr, batch_bytes + hdr.payload_offset + pstate.last_vp_off,
+                                 c.payload_bytes) == 0) {
+@@ -1697,6 +1719,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 NmViewportScissorPayload vps[16]{};
+                 std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
+                 for (uint32_t i = 0; pstate.rate && i < count; ++i) apply_raster_rate(vps[i], *pstate.rate);
++                apply_scissor_cut(c, pstate.rt_w, pstate.rt_h, vps[0]);
+                 if (!record_only) {
+                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1706,6 +1729,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     pstate.last_vp_valid = true;
+                     pstate.last_vp_off = c.payload_offset;
+                     pstate.last_vp_len = c.payload_bytes;
++                    pstate.last_vp_cut[0] = c.inline_args[2];
++                    pstate.last_vp_cut[1] = c.inline_args[3];
+                 }
+                 return rs;
+             }
+@@ -3004,12 +3029,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // times, and in GMEM none of that reaches memory (1.43 instead of 1.67 ms at 2944x1648).
+                         // Each read costs a wait per tile, so many reads are faster in SYSMEM, and with three draws GMEM
+                         // gains nothing. With LOAD the pass may draw only a small part of its target, and GMEM would load
+-                        // and store all of it.
++                        // and store all of it. Every tile also repeats the state of every draw, about 0.7 us each.
++                        // A small target, like a glass tile of Control Center, fits in one tile or a few, and then GMEM
++                        // is faster with any number of reads: 73 -> 48 us for 302x302 with 21 draws.
+                         fetch_in_gmem = [&]() {
++                            const bool small = plan.total_tiles <= 4u && in_window_server() && (x1e_ws_trackA_flags() & 0x400u) != 0u;
+                             if (x1eLiveEarly < 9u || rp.color_count != 2u || rp.has_depth_stencil || rp.sample_count > 1u ||
+                                 rp.reserved > 1u || raster_order_feedback || resolve_mask != 0u || custom_samples ||
+-                                !cur_pass_oq.slots.empty() || plan.total_tiles < 8u ||
+-                                rp.colors[0].load_action != NM_LOAD_ACTION_CLEAR ||
++                                !cur_pass_oq.slots.empty() || (plan.total_tiles < 8u && !small) ||
++                                (!small && rp.colors[0].load_action != NM_LOAD_ACTION_CLEAR) ||
+                                 rp.colors[0].store_action != NM_STORE_ACTION_STORE ||
+                                 rp.colors[1].load_action != NM_LOAD_ACTION_DONT_CARE ||
+                                 rp.colors[1].store_action != NM_STORE_ACTION_DONT_CARE) {
+@@ -3023,7 +3051,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if (c.inline_args[0] != 1ULL || c.inline_args[1] != 0ULL) return false;
+                                 reads += 1u;
+                             }
+-                            return draws >= 6u && reads * plan.total_tiles <= 64u && scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u;
++                            if (small ? draws < 4u || draws * (plan.total_tiles - 1u) > 48u
++                                      : draws < 6u || reads * plan.total_tiles > 64u || draws * plan.total_tiles > 300u) return false;
++                            return scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u;
+                         }();
+                         // One sample in GMEM: nothing but draws that the streams can describe, and no side effects.
+                         // Whether the draws of a pass cover its target twice or more, judging by the scissors. A draw without one
+@@ -3394,6 +3424,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         };
+                         // Why a pass cannot be joined with its neighbours: work that must keep its place, or a shader write.
+                         auto pass_body_stays_apart = [&](uint32_t b_ci, uint32_t e_ci, bool allow_fences) -> const char * {
++                            if (commands[b_ci].inline_args[2] & NM_BEGIN_PASS_FLAG_UAV_WRITES) return "shader write";
+                             // A visibility buffer that no draw counts into is never written; counting draws are found below.
+                             if (commands[b_ci].inline_args[3] != 0ULL && rp.sample_count <= 1u && !tile_single) return "visibility buffer";
+                             const char *fence = nullptr;
+@@ -3693,6 +3724,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // cache barriers (inline_args[0] == 0), NM_CMD_BARRIER, and private per-fiber
+                         // PVT_MEM spill scratch relocs on BIND_RENDER_PIPELINE remain GMEM-safe.
+                         auto pass_body_unsafe_for_multitile_gmem = [&](uint32_t b_ci, uint32_t e_ci) -> bool {
++                            if (commands[b_ci].inline_args[2] & NM_BEGIN_PASS_FLAG_UAV_WRITES) return true;
+                             for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
+                                 const uint16_t op = commands[j].opcode;
+                                 if (op == NM_CMD_WRITE_TIMESTAMP) {
+@@ -4288,6 +4320,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                             NmViewportScissorPayload vp{};
+                                             std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset,
+                                                         sizeof(vp));
++                                            apply_scissor_cut(c, rp.render_width, rp.render_height, vp);
+                                             if (vp.viewport_index != 0u || vp.viewport_count > 1u) return out;
+                                             const uint64_t ex = static_cast<uint64_t>(vp.scissor_x) + vp.scissor_w;
+                                             const uint64_t ey = static_cast<uint64_t>(vp.scissor_y) + vp.scissor_h;
+@@ -5171,7 +5204,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     // X1E_SYSMEM_TURBO_PASS_TRACK: check dirty overlap before SYSMEM pass & record outputs
+                     cur_sysmem_pass_ranges.clear();
+                     cur_sysmem_pass_has_depth = rp.has_depth_stencil && (rp.depth_stencil.va != 0ULL);
+-                    cur_sysmem_pass_has_uav_write = false;
++                    cur_sysmem_pass_has_uav_write = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_UAV_WRITES) != 0;
+                     {
+                         auto add_rp_range = [&](const NmRenderPassAttachmentDesc &att) {
+                             if (att.va == 0ULL) return;
+diff --git a/cpp/pm4-a740/tests/fetch_schedule_test.cpp b/cpp/pm4-a740/tests/fetch_schedule_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/tests/fetch_schedule_test.cpp
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: MIT
++// CPU-only regression tests for the WindowServer framebuffer fetch scheduler.
++#include "pm4_a740/fetch_schedule.hpp"
++
++#include <cassert>
++
++using namespace nm::pm4;
++
++struct Pass {
++    std::vector<NmCommandRecord> in;
++    std::vector<uint8_t> bytes;
++    FetchScheduler scheduler;
++    FetchScheduleStats stats;
++
++    NmCommandRecord &add(uint32_t op) {
++        auto &c = in.emplace_back();
++        c.opcode = op;
++        c.pass_id = 1;
++        return c;
++    }
++    template<class T> void payload(uint32_t op, const T &p) {
++        auto &c = add(op);
++        c.payload_offset = bytes.size();
++        c.payload_bytes = sizeof(p);
++        const auto *first = reinterpret_cast<const uint8_t *>(&p);
++        bytes.insert(bytes.end(), first, first + sizeof(p));
++    }
++    Pass() {
++        NmRenderPassBeginPayload rp{};
++        rp.render_width = rp.render_height = 64;
++        rp.sample_count = 1;
++        rp.color_count = 2;
++        rp.colors[0].pixel_format = rp.colors[1].pixel_format = NM_FMT_RGBA8_UNORM;
++        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
++        payload(NM_CMD_BEGIN_PASS, rp);
++    }
++    void bind(uint32_t reads, unsigned target = 0, uint32_t flags = 0) {
++        struct {
++            NmRenderPipelinePayload pipe;
++            NmRenderPipelineMrtExtPayload mrt;
++            NmRenderPipelineLinkageExtPayload link;
++        } p{};
++        p.pipe.fs_flags = reads << 8;
++        p.mrt.mrt_count = 2;
++        p.mrt.mrts[target].pixel_format = NM_FMT_RGBA8_UNORM;
++        p.mrt.mrts[target].color_write_mask = 15;
++        p.link.flags = flags;
++        payload(NM_CMD_BIND_RENDER_PIPELINE, p);
++    }
++    void draw(bool fetch) {
++        if (fetch) add(NM_CMD_BARRIER).inline_args[0] = 1;
++        add(NM_CMD_DRAW_PRIMITIVES);
++    }
++    void scissor(uint32_t width) {
++        NmViewportScissorPayload v{};
++        v.width = v.height = 64;
++        v.viewport_count = 1;
++        v.scissor_w = width;
++        v.scissor_h = 64;
++        payload(NM_CMD_SET_VIEWPORT_SCISSOR, v);
++    }
++    bool run() {
++        add(NM_CMD_END_PASS);
++        return scheduler.run(bytes.data(), in.data(), in.size(), true, true, [](uint32_t) { return false; }, stats);
++    }
++};
++
++static void vertex_input() {
++    Pass p;
++    p.bind(0);
++    p.add(NM_CMD_SET_VERTEX_BUFFERS);
++    p.draw(false);
++    p.bind(1); // vertex_id, no vertex attributes
++    p.draw(true);
++    p.draw(true);
++    assert(p.run());
++    unsigned bindings = 0;
++    for (const auto &c : p.scheduler.commands) bindings += c.opcode == NM_CMD_SET_VERTEX_BUFFERS;
++    assert(bindings == 1);
++}
++
++static void neighbour(uint32_t flags, uint32_t readerWidth, uint32_t expectedWidth) {
++    Pass p;
++    p.bind(0, 1);
++    p.scissor(64);
++    p.draw(false);
++    p.bind(2, 1, flags);
++    p.scissor(readerWidth);
++    p.draw(true);
++    p.bind(2);
++    p.scissor(31);
++    p.draw(true);
++    assert(p.run());
++    NmViewportScissorPayload v{};
++    std::vector<uint32_t> widths;
++    for (const auto &c : p.scheduler.commands) {
++        if (c.opcode == NM_CMD_SET_VIEWPORT_SCISSOR) {
++            std::memcpy(&v, p.bytes.data() + c.payload_offset, sizeof(v));
++            apply_scissor_cut(c, 64, 64, v);
++        }
++        if (c.opcode == NM_CMD_DRAW_PRIMITIVES) widths.push_back(v.scissor_w);
++    }
++    assert((widths == std::vector<uint32_t>{expectedWidth, std::min(readerWidth, expectedWidth), 31}));
++}
++
++static void storage_write() {
++    Pass p;
++    p.in.front().inline_args[2] = NM_BEGIN_PASS_FLAG_UAV_WRITES;
++    p.bind(0, 1);
++    p.scissor(64);
++    p.draw(false);
++    p.bind(2);
++    p.scissor(31);
++    p.draw(true);
++    p.draw(true);
++    assert(!p.run()); // no per-command write relocations, still leave the entire pass alone
++}
++
++int main() {
++    vertex_input();
++    storage_write();
++    neighbour(0, 64, 31); // pointwise fetch still cuts both draws
++    neighbour(NM_LINK_FLAG_NEED_FULL_QUAD, 64, 64);
++    neighbour(NM_LINK_FLAG_FS_USES_SUBGROUPS, 64, 64);
++    neighbour(NM_LINK_FLAG_NEED_PIXLOD, 64, 64);
++    neighbour(NM_LINK_FLAG_NEED_PIXLOD, 31, 32); // keep the helper pixel in the producer
++}
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -9949,6 +9949,7 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
+         uint32_t load = NM_LOAD_ACTION_LOAD;
+         uint32_t store = NM_STORE_ACTION_STORE;
+         bool transient_depth_clear = false;
++        bool indirect_write = false;
+         std::vector<S> steps;
+         std::vector<S> p2_steps; // non-empty: a second, fusable Load+Store pass on the same target
+     };
+@@ -10071,6 +10072,7 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
+             bp.payload_bytes = sizeof(rp);
+             bp.inline_args[0] = pass_id;
+             bp.inline_args[1] = 1u;
++            if (cfg.indirect_write) bp.inline_args[2] = NM_BEGIN_PASS_FLAG_UAV_WRITES;
+             cmds.push_back(bp);
+             NmCommandRecord bind = cmd(NM_CMD_BIND_RENDER_PIPELINE);
+             bind.resource_start = 0u;
+@@ -10319,6 +10321,8 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
+         uav_ok.steps = {{Step::Scissor, 40u, 40u, 20u, 20u}, draw};
+         NmA740GmemTilePlan plan{};
+         expect_clip(run(uav_ok, desk, plan), plan, uav_ok, 32u, 40u, 64u, 60u);
++        uav_ok.indirect_write = true; // useResource:Write has no bindless relocation
++        control(uav_ok);
+     }
+     // 8. GMEM helpers validate the clip and refuse it with MSAA resolves.
+     {
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -4689,11 +4689,17 @@ impl CommandPlan {
+                         }
+                     }
+                     let cmd_idx = commands.len() as u32;
++                    // Indirect writes declared by useResource have no relocation on the draw.
++                    let storage_flags = if has_pass_flag(pass_flags, pass_id, PASS_FLAG_UAV_WRITES) {
++                        begin_pass_flags::UAV_WRITES
++                    } else {
++                        0
++                    };
+                     let begin_pass_flag_bits = if has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK) {
+                         begin_pass_flags::RASTER_ORDER_FEEDBACK
+                     } else {
+                         0
+-                    } | vis_flag_bit | raster_rate.map_or(0, |_| begin_pass_flags::RASTER_RATE) | positions.map_or(0, |xy| {
++                    } | storage_flags | vis_flag_bit | raster_rate.map_or(0, |_| begin_pass_flags::RASTER_RATE) | positions.map_or(0, |xy| {
+                         begin_pass_flags::CUSTOM_SAMPLE_POSITIONS
+                             | (u64::from(xy) << begin_pass_flags::SAMPLE_POSITIONS_SHIFT)
+                     });
+@@ -9926,6 +9932,34 @@ mod plan_arena_tests {
+         assert_eq!(small, large, "freeze allocations must not grow with draw count");
+     }
+ 
++    #[test]
++    fn framebuffer_fetch_marks_direct_and_indirect_storage_writes() {
++        let (reg, t) = setup();
++        for (indirect, access) in [(true, ACCESS_READ), (true, ACCESS_WRITE), (false, ACCESS_WRITE)] {
++            let mut plan = new_plan();
++            let color = [RenderPassAttachment {
++                texture: t.rt, resolve_texture: None, load_action: LoadAction::Clear,
++                store_action: StoreAction::Store, clear_value: [0; 4],
++            }];
++            plan.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Sysmem, 0, 0, false, 0).unwrap();
++            plan.bind_render_pipeline(RenderPipelineState { fs_flags: 1 << 8, ..pso(&t) }).unwrap();
++            if indirect {
++                plan.use_resource(t.vb, access);
++            } else {
++                plan.set_graphics_bindless_at_iter(0, t.pool, 0, 4096, [(t.vb, access)]).unwrap();
++            }
++            for _ in 0..3 {
++                plan.explicit_barrier_ex(true, true, true);
++                plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++            }
++            plan.end_render_pass().unwrap();
++            let mut cache = CacheOwnershipTracker::default();
++            let batch = plan.prepare_inprocess_in_place(&reg, &mut cache, 1).unwrap();
++            let begin = batch.commands.iter().find(|c| c.opcode == CommandOpcode::BeginPass as u16).unwrap();
++            assert_eq!(begin.inline_args[2] & begin_pass_flags::UAV_WRITES != 0, access == ACCESS_WRITE, "indirect={indirect}");
++        }
++    }
++
+     /// A draw that reads its own attachment puts a barrier inside the pass, which drops the write
+     /// recorded at BeginPass. The draws after it write again, so the next pass still has to wait.
+     #[test]
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -78,6 +78,7 @@ enum NmVisibilityResultType {
+ #define NM_BEGIN_PASS_FLAG_CUSTOM_SAMPLE_POSITIONS (UINT64_C(1) << 2)
+ /* An NmRasterRatePayload follows the attachments; render_width and render_height are physical. */
+ #define NM_BEGIN_PASS_FLAG_RASTER_RATE (UINT64_C(1) << 3)
++#define NM_BEGIN_PASS_FLAG_UAV_WRITES (UINT64_C(1) << 4) /* includes indirect useResource writes */
+ #define NM_BEGIN_PASS_SAMPLE_POSITIONS_SHIFT 32u
+ 
+ /* Phase 3 3D Graphics enums (ABI v1.1) */
+@@ -555,6 +556,7 @@ typedef struct NmRenderPipelineMrtState {
+ #define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
+ #define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
+ #define NM_LINK_FLAG_FS_HAS_KILL         (1u << 9) /* discards fragments or samples, no other side effects */
++#define NM_LINK_FLAG_FS_USES_SUBGROUPS   (1u << 10) /* includes dynamic quad shuffles */
+ 
+ /* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
+ #define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -286,6 +286,7 @@ pub mod begin_pass_flags {
+     pub const CUSTOM_SAMPLE_POSITIONS: u64 = 1 << 2;
+     // `RasterRateWords` follow the attachments.
+     pub const RASTER_RATE: u64 = 1 << 3;
++    pub const UAV_WRITES: u64 = 1 << 4;
+     pub const SAMPLE_POSITIONS_SHIFT: u32 = 32;
+ }
+ 
+@@ -301,6 +302,7 @@ pub mod linkage_flags {
+     pub const FORCE_LATE_Z: u32 = 1 << 7;
+     pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
+     pub const FS_HAS_KILL: u32 = 1 << 9;
++    pub const FS_USES_SUBGROUPS: u32 = 1 << 10;
+ }
+ 
+ /// Flag bits for `NmRenderPipelineExt2Payload.ext2_flags` (PVT_MEM, clip/cull, VS driver params, MSAA alpha).
