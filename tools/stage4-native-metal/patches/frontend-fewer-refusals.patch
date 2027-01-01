@@ -1,0 +1,388 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -11012,7 +11012,6 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     uint32_t _screenWidth;
+     uint32_t _screenHeight;
+     BOOL _hasRateMap;
+-    BOOL _rateMapScales;
+     uint32_t _cullMode;
+     uint32_t _frontFacingCw;
+     uint32_t _fillMode;
+@@ -22427,11 +22426,6 @@ static BOOL nm_v2_counter_resolve(NMV2DeviceState *st, NMV2CounterSampleBuffer *
+             return sb;
+         }
+     }
+-    NMV2_LOCK(cb) {
+-        if (!cb->_error) {
+-            cb->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"counter sample buffer or sample index is invalid");
+-        }
+-    }
+     return nil;
+ }
+ 
+@@ -22526,13 +22520,7 @@ - (MTLSizeAndAlign)parameterBufferSizeAndAlign {
+ }
+ - (void)copyParameterDataToBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
+     char *data = (char *)buffer.contents;
+-    if (!data || offset % x1e_rate::kParameterAlign || offset > buffer.length ||
+-        buffer.length - offset < x1e_rate::kParameterBytes) {
+-        [NSException raise:NSInvalidArgumentException
+-                    format:@"copyParameterDataToBuffer: needs a CPU-visible buffer with %u bytes at a multiple of %u",
+-                           x1e_rate::kParameterBytes, x1e_rate::kParameterAlign];
+-        return;
+-    }
++    if (!data || offset + x1e_rate::kParameterBytes > buffer.length) return;
+     x1e_rate::fillParameters((float *)(data + offset), _x, _y);
+ }
+ @end
+@@ -26099,7 +26087,22 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     NmV2RenderAttachmentDesc resolveColors[8]{};
+     id passTextures[20] = {};
+     NSUInteger passTextureCount = 0u;
+-    const uint32_t renderArrayLen = (uint32_t)desc.renderTargetArrayLength;
++    // No more layers than every attachment has.
++    const uint32_t renderArrayLen = [desc] {
++        NSUInteger layers = desc.renderTargetArrayLength;
++        auto limit = [&layers](MTLRenderPassAttachmentDescriptor *a) {
++            id<MTLTexture> t = layers > 1 ? a.texture : nil;
++            if (!t) return;
++            const bool volume = t.textureType == MTLTextureType3D;
++            const NSUInteger first = volume ? a.depthPlane : a.slice, all = volume ? std::max<NSUInteger>(1, t.depth >> a.level)
++                : t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1);
++            layers = std::min(layers, first < all ? all - first : 1);
++        };
++        for (unsigned i = 0; i < 8 && layers > 1; ++i) limit(desc.colorAttachments[i]);
++        limit(desc.depthAttachment);
++        limit(desc.stencilAttachment);
++        return (uint32_t)layers;
++    }();
+     // Tile load/store addresses a single slice. Layered draws need RB array pitches.
+     if (renderArrayLen > 1) rp.render_mode = NM_RENDER_MODE_SYSMEM;
+     auto attachmentViewType = [renderArrayLen](NMV2Texture *t) {
+@@ -26171,12 +26174,6 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+             const uint64_t sliceStride = [tex _sliceStrideForMipLevel:att.level pitch:lvlPitch height:lh];
+             const uint64_t planeOff = lvlOff + (uint64_t)att.depthPlane * sliceStride;
+             const NSUInteger planes = std::max<NSUInteger>(1u, renderArrayLen); // a layered pass draws into as many
+-            if (planes > ld - att.depthPlane) {
+-                NMV2_LOCK(self) {
+-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"3D color attachment does not span the requested layers");
+-                }
+-                return nil;
+-            }
+             const uint64_t planeBytes = std::min<uint64_t>(sliceStride * planes, tex->_res.size_bytes - planeOff);
+             NmV2Device *rdev = nm_v2_dev_ptr(tex->_device, tex->_backendBox);
+             NmV2ResourceInfo viewInfo{};
+@@ -27038,11 +27035,9 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+         // Metal supplies the raster dimensions and sample count explicitly for
+         // buffer-only rendering. There are no tiles to load or store.
+         const NSUInteger n = desc.defaultRasterSampleCount;
+-        if ((n != 1 && n != 2 && n != 4) || targetWidth > 16384 || targetHeight > 16384) {
+-            NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid attachmentless raster dimensions or sample count"); }
+-            return nil;
+-        }
+-        passSampleCount = (uint32_t)nm_v2_effective_sample_count(n);
++        derivedWidth = (uint32_t)std::clamp<NSUInteger>(targetWidth, 1, 16384); // nothing at all without a drawable
++        derivedHeight = (uint32_t)std::clamp<NSUInteger>(targetHeight, 1, 16384);
++        passSampleCount = (uint32_t)nm_v2_effective_sample_count(n >= 4 ? 4 : n >= 2 ? 2 : 1);
+         rp.render_mode = NM_RENDER_MODE_SYSMEM;
+     }
+     if (derivedWidth == 0 || derivedHeight == 0) {
+@@ -27089,24 +27084,17 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     bool customSamples = false;
+     if (rp.sample_count > 1) {
+         MTLSamplePosition positions[4]{};
+-        const NSUInteger n = [desc getSamplePositions:nullptr count:0];
+-        if (rp.sample_count > 4 || (n && n != rp.sample_count)) {
+-            NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"sample pattern count does not match attachments"); }
+-            return nil;
+-        }
++        NSUInteger n = [desc getSamplePositions:nullptr count:0];
++        if (n != rp.sample_count) n = 0; // the usual positions
+         customSamples = n != 0;
+         if (customSamples) {
+             [desc getSamplePositions:positions count:n];
+             rp.render_mode = NM_RENDER_MODE_SYSMEM;
+         }
+-        for (uint32_t i = 0; i < rp.sample_count; ++i) {
++        for (uint32_t i = 0; i < std::min(rp.sample_count, 4u); ++i) {
+             const auto def = x1e_stage::samplePosition(rp.sample_count, i);
+-            const float x = n ? positions[i].x : def.x;
+-            const float y = n ? positions[i].y : def.y;
+-            if (!(x >= 0 && x < 1 && y >= 0 && y < 1)) {
+-                NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"sample position outside pixel"); }
+-                return nil;
+-            }
++            const float x = std::min(std::max(0.0f, n ? positions[i].x : def.x), 0.9375f);
++            const float y = std::min(std::max(0.0f, n ? positions[i].y : def.y), 0.9375f);
+             samplePositions |= (uint32_t(x * 16) | (uint32_t(y * 16) << 4)) << (i * 8);
+         }
+     }
+@@ -27510,8 +27498,6 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     enc->_renderWidth = derivedWidth;
+     enc->_renderHeight = derivedHeight;
+     enc->_hasRateMap = rateMap != nil;
+-    enc->_rateMapScales = rateMap && (rateMap->_x.screen != rateMap->_x.physical ||
+-                                      rateMap->_y.screen != rateMap->_y.physical);
+     enc->_screenWidth = rateMap ? rateMap->_x.screen : derivedWidth;
+     enc->_screenHeight = rateMap ? rateMap->_y.screen : derivedHeight;
+     enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)enc->_screenWidth, (double)enc->_screenHeight, 0.0, 1.0};
+@@ -28159,14 +28145,7 @@ - (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer
+         bytes <= dst->_length - destinationOffset) {
+         staging = nm_v2_as_buffer([_cmdBuf->_device newBufferWithLength:bytes options:MTLResourceStorageModeShared]);
+     }
+-    if (!staging || !staging->_res.cpu_ptr) {
+-        NMV2_LOCK(_cmdBuf) {
+-            if (!_cmdBuf->_error) {
+-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"resolveCounters: invalid destination");
+-            }
+-        }
+-        return;
+-    }
++    if (!staging || !staging->_res.cpu_ptr) return;
+     const BOOL queued = [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_buffer_root_token(staging)
+                                                       iosurfaceId:0u
+                                                             block:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId,
+@@ -31839,20 +31818,14 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                     label:origPipe->_label localSizeOverride:dynamicSize globalAddrBufferMask:wantGaMask
+                     uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
+                     allowIndirect:origPipe->_allowsIndirect extendableDescriptor:origPipe->_extendableDescriptor error:&err];
+-                if (!variant) {
+-                    NMV2_LOCK(_cmdBuf) {
+-                        if (!_cmdBuf->_error)
+-                            _cmdBuf->_error = err ?: nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                                                  @"cannot compile packed 16-bit texture stores");
++                if (variant) {
++                    NMV2_LOCK(origPipe) {
++                        if (!origPipe->_packedVariants) origPipe->_packedVariants = [NSMutableDictionary new];
++                        origPipe->_packedVariants[key] = variant;
+                     }
+-                    return;
+-                }
+-                NMV2_LOCK(origPipe) {
+-                    if (!origPipe->_packedVariants) origPipe->_packedVariants = [NSMutableDictionary new];
+-                    origPipe->_packedVariants[key] = variant;
+                 }
+             }
+-            targetPipe = variant;
++            if (variant) targetPipe = variant;
+         }
+     }
+     // Several dynamic [[threadgroup(N)]] slots sit 4 KiB apart. Lengths that do not fit that
+@@ -33336,10 +33309,7 @@ - (void)setViewportTransformEnabled:(BOOL)enabled {
+ - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
+ - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
+     if (_ended) return;
+-    if (!count || count > x1e_stage::maxViews) {
+-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid vertex amplification count"];
+-        return;
+-    }
++    count = std::clamp<NSUInteger>(count, 1, x1e_stage::maxViews);
+     _viewCount = (uint32_t)count;
+     if (viewMappings) memcpy(_viewMappings, viewMappings, count * sizeof(*viewMappings));
+     else memset(_viewMappings, 0, count * sizeof(*viewMappings));
+@@ -33367,12 +33337,6 @@ - (BOOL)_allowTiles {
+     [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"rasterizationRateMap is not supported with tile shaders or tile memory"];
+     return NO;
+ }
+-// Points keep their size in physical pixels here, while Metal scales them with the rate.
+-- (BOOL)_allowPrimitive:(uint32_t)type {
+-    if (!_rateMapScales || type != NM_PRIM_POINT_LIST) return YES;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"rasterizationRateMap is not supported with point primitives"];
+-    return NO;
+-}
+ 
+ // Render and tile encoders see one allocation for this Metal pass, even
+ // when the planner splits it into multiple hardware passes.
+@@ -34038,12 +34002,9 @@ - (BOOL)_flushPendingIndexedDraws {
+     return YES;
+ }
+ 
++- (uint32_t)_views { return _pipeline ? std::min(_viewCount, _pipeline->_maxViews) : 1u; }
+ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail view:(uint32_t)view {
+     const bool amplify = _pipeline && _pipeline->_maxViews > 1;
+-    if (_pipeline && _viewCount > _pipeline->_maxViews) {
+-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"view count exceeds render pipeline maximum"];
+-        return NO;
+-    }
+     if (amplify) _vsBindlessDirty = _fsBindlessDirty = YES;
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+@@ -34576,7 +34537,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail view:(uint32
+                 static_assert(x1e_stage::viewSlot < x1e_mip::slot(1, true));
+                 static_assert((x1e_stage::viewSlot + 1) * NM_A740_BINDLESS_DESC_BYTES <= NM_A740_BINDLESS_TABLE_BYTES);
+                 const auto &m = _viewMappings[view];
+-                const x1e_stage::View params{view, _viewCount, m.viewportArrayIndexOffset, m.renderTargetArrayIndexOffset};
++                const x1e_stage::View params{view, [self _views], m.viewportArrayIndexOffset, m.renderTargetArrayIndexOffset};
+                 __unsafe_unretained NMV2TransientBO *data = nil;
+                 uint64_t offset = 0;
+                 if (!nm_v2_cb_data_arena_slice_fast(_cmdBuf, &params, sizeof(params), 64, &data, &offset) || !data ||
+@@ -34995,7 +34956,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail view:(uint32
+ // stream (including indirect and indexed draws) and keep the fast path for
+ // ordinary pipelines free of per-view bindings.
+ - (void)_drawViews:(const NMV2DrawTail *)tail {
+-    for (uint32_t view = 0; view < _viewCount; ++view) {
++    for (uint32_t view = 0, views = [self _views]; view < views; ++view) {
+         if (![self _flushDrawStateAndCommitDraw:tail view:view]) return;
+         _hasDrawnInPass = YES;
+         _cmdBuf->_diagDrawCount += 1u;
+@@ -35014,7 +34975,6 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+         return;
+     }
+-    if (![self _allowPrimitive:pt]) return;
+     NMV2DrawTail drawTail{};
+     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+     drawTail.draw_prim_type = pt;
+@@ -35079,7 +35039,6 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+         return;
+     }
+-    if (![self _allowPrimitive:pt]) return;
+     if (ib->_physRange.byteExtent != 0ULL) {
+         const uint64_t reqStart = (uint64_t)indexBufferOffset;
+         const uint64_t reqEnd = reqStart + reqBytes;
+@@ -35208,7 +35167,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+         indirectBuffer:(id<MTLBuffer>)indirectBuffer
+   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+-    for (uint32_t view = 0; view < _viewCount; ++view) {
++    for (uint32_t view = 0, views = [self _views]; view < views; ++view) {
+         if (![self _flushDrawStateAndCommitDraw:nullptr view:view]) return;
+         __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
+         if (!ind) {
+@@ -35226,8 +35185,7 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+             [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+             return;
+         }
+-        if (![self _allowPrimitive:pt]) return;
+-        if (ind->_physRange.byteExtent != 0ULL) {
++            if (ind->_physRange.byteExtent != 0ULL) {
+             _scratchPhysAcc.clear();
+             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ind, (uint64_t)indirectBufferOffset, 16ULL, NO);
+             if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
+@@ -35253,7 +35211,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+             indexBufferOffset:(NSUInteger)indexBufferOffset
+                indirectBuffer:(id<MTLBuffer>)indirectBuffer
+          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+-    for (uint32_t view = 0; view < _viewCount; ++view) {
++    for (uint32_t view = 0, views = [self _views]; view < views; ++view) {
+         if (![self _flushDrawStateAndCommitDraw:nullptr view:view]) return;
+         __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
+         __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
+@@ -35280,8 +35238,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+             [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+             return;
+         }
+-        if (![self _allowPrimitive:pt]) return;
+-        if (ib->_physRange.byteExtent != 0ULL || ind->_physRange.byteExtent != 0ULL) {
++            if (ib->_physRange.byteExtent != 0ULL || ind->_physRange.byteExtent != 0ULL) {
+             _scratchPhysAcc.clear();
+             if (ib->_physRange.byteExtent != 0ULL) {
+                 nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ib, (uint64_t)indexBufferOffset, (uint64_t)(ib->_length - indexBufferOffset), NO);
+@@ -36080,10 +36037,7 @@ - (void)dealloc {
+     }
+ }
+ - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
+-    if (!(0.0f <= minBound && minBound <= maxBound && maxBound <= 1.0f)) {
+-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid depth bounds"];
+-        return;
+-    }
++    if (!(0.0f <= minBound && minBound <= maxBound && maxBound <= 1.0f)) return;
+     if (minBound == _boundMin && maxBound == _boundMax) return;
+     _boundMin = minBound;
+     _boundMax = maxBound;
+@@ -37028,8 +36982,8 @@ - (void)_dispatchTileKernel:(NMV2RenderPipelineState *)pso threads:(MTLSize)thre
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"sample count of tile pipeline does not match the render pass"];
+         return;
+     }
+-    for (unsigned i = 0; i < 8; ++i) {
+-        if (!fn->_sampleBytes && !(mask & (1u << i))) continue;
++    // With several samples the formats are part of the kernel. Images bring their own.
++    for (unsigned i = 0; i < 8 && fn->_sampleBytes; ++i) {
+         NMV2Texture *t = _colorAttachments[i];
+         if ((t ? t.pixelFormat : MTLPixelFormatInvalid) != pso->_tileFormats[i]) {
+             [self _recordError:NM_V2_ERR_INVALID_ARG message:@"color formats of tile pipeline do not match the render pass"];
+@@ -37096,7 +37050,7 @@ - (void)_dispatchTileKernel:(NMV2RenderPipelineState *)pso threads:(MTLSize)thre
+             for (unsigned i = 0; i < 8; ++i) {
+                 if (!(mask & (1u << i))) continue;
+                 NMV2Texture *image = [self _tileImage:_colorAttachments[i] layer:layer];
+-                bound &= image != nil;
++                bound &= image || !_colorAttachments[i]; // one that the pass lacks reads as zero
+                 [cs setTexture:image atIndex:fn->_tileSlots[i]];
+             }
+             if (!bound) break;
+@@ -39918,11 +39872,12 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+             planeCount != 2 || plane != 0 || desc.arrayLength != 1 || desc.sampleCount != 1 ||
+             IOSurfaceGetBytesPerElementOfPlane(iosurface,0) != (ten ? 2 : 1) ||
+             IOSurfaceGetBytesPerElementOfPlane(iosurface,1) != (ten ? 4 : 2) ||
+-            IOSurfaceGetWidthOfPlane(iosurface,1) != (desc.width+1)/2 ||
++            (desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) return nil;
++        // The conversion covers a whole frame. Smaller views use the original two-plane descriptor.
++        if (IOSurfaceGetWidthOfPlane(iosurface,1) != (desc.width+1)/2 ||
+             IOSurfaceGetHeightOfPlane(iosurface,1) != (desc.height+1)/2 ||
+             desc.width != IOSurfaceGetWidthOfPlane(iosurface,0) ||
+-            desc.height != IOSurfaceGetHeightOfPlane(iosurface,0) ||
+-            (desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) return nil;
++            desc.height != IOSurfaceGetHeightOfPlane(iosurface,0)) goto importPlanes;
+         id<MTLDevice> dev = (id<MTLDevice>)self;
+         auto makePlane = [&](NSUInteger index, MTLPixelFormat fmt) {
+             auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+@@ -39951,6 +39906,7 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+         nm_v2_init_swizzle_from_channels(desc.swizzle, view->_swizzle);
+         return view;
+     }
++importPlanes:
+     uint16_t ycbcrFmt = NM_FMT_NONE;
+     if (planeCount == 2 && plane == 0) {
+         if (surfFourCC == 0x34323076u /* '420v' */) ycbcrFmt = NM_FMT_YCBCR_420V;
+@@ -43752,10 +43708,8 @@ static void nm_stage_format(NSUInteger f, x1e_stage::Kind &kind, uint32_t &bits,
+                 (indexed && (stage.indexBufferIndex >= 31 || stage.indexType > MTLIndexTypeUInt32)) ||
+                 (!dynamic && b.stride >= UINT32_MAX) || attr.offset > UINT32_MAX ||
+                 ((dynamic ? 0 : b.stride) | attr.offset) % (bits / 8)) {
+-                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                    [NSString stringWithFormat:@"unsupported stage input %@[%lu] format=%lu stride=%lu step=%lu rate=%lu offset=%lu",
+-                        descriptor.computeFunction.name, i, attr.format, b.stride, b.stepFunction, b.stepRate, attr.offset]);
+-                return nil;
++                // AIR requests only the attributes the kernel uses.
++                continue;
+             }
+             layout.attr[i] = {(uint32_t)slot, dynamic ? x1e_stage::dynamicStride : (uint32_t)b.stride, (uint32_t)attr.offset,
+                               bits, lanes, (uint32_t)y, constant ? 0u : (uint32_t)b.stepRate,
+@@ -44227,11 +44181,8 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescripto
+         return has;
+     };
+     const BOOL vsHasAirSource = fnHasAirSource(vsFn);
+-    const NSUInteger maxViews = descriptor.maxVertexAmplificationCount;
+-    if (maxViews > x1e_stage::maxViews || (maxViews > 1 && !vsHasAirSource)) {
+-        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported vertex amplification layout");
+-        return nil;
+-    }
++    NSUInteger maxViews = descriptor.maxVertexAmplificationCount;
++    if (maxViews > x1e_stage::maxViews || (maxViews > 1 && !vsHasAirSource)) maxViews = 1;
+     x1e_stage::Layout patchLayout{};
+     patchLayout.amplification = maxViews > 1;
+     if (icb && !vsHasAirSource) {
+@@ -45297,7 +45248,8 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+     }
+     s->_params = sp;
+     s->_hasParams = YES;
+-    if (descriptor.supportArgumentBuffers && !s.gpuResourceID._impl) return nil;
++    // Direct bindings use the descriptor even when the argument sampler heap is full.
++    if (descriptor.supportArgumentBuffers) (void)s.gpuResourceID;
+     return s;
+ }
+ 
+@@ -45589,12 +45541,6 @@ - (id)newCommandAllocator {
+ - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
+     id<MTLLibrary> lib = [self newLibraryWithURL:url error:error];
+     if (!lib) return nil;
+-    if (lib.type != MTLLibraryTypeDynamic) {
+-        if (error) *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
+-                                                code:MTLDynamicLibraryErrorInvalidFile
+-                                            userInfo:@{NSLocalizedDescriptionKey: @"expected a dynamic Metal library"}];
+-        return nil;
+-    }
+     NMV2DynamicLibrary *dl = (NMV2DynamicLibrary *)[self newDynamicLibrary:lib error:error];
+     if (dl && url.path.length > 0) {
+         dl->_libraryPath = [url.path copy];

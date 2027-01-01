@@ -135,7 +135,7 @@
 
 ## 当前基线
 
-macOS 27.3（26C62），日常内核 m713，备用 m712。驱动摘要以 `f916229b` 开头。`929de539` 全量回归宏碁 5,166 项通过，之后只改了“地图”单采样的判断（相关 835 项通过）和深度卷积的编译（相关 583 项通过，Geekbench Metal 21015 分）。回退用 `python3 tools/stage4-native-metal/dev/nm.py rollback`。
+macOS 27.3（26C62），日常内核 m713，备用 m712。驱动摘要以 `323fa1b4` 开头，全量回归宏碁 5,168 项通过，Geekbench Metal 21058 分。回退用 `python3 tools/stage4-native-metal/dev/nm.py rollback`。
 
 | 范围 | 已在宏碁验证 |
 |---|---|

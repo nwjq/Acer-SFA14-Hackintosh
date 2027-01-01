@@ -1,0 +1,99 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -7,6 +7,7 @@
+ #include "air_to_nir/X1EStageInput.hpp"
+ #include "air_to_nir/X1EPatchABI.hpp"
+ #include "air_to_nir/X1EIndirectABI.hpp"
++#include "air_to_nir/X1EIntersectionTable.hpp"
+ #include "air_to_nir/X1ERateMap.hpp"
+ #ifdef NM_AIR_HAS_MESA
+ #include "nir_format_convert.h"
+@@ -7294,6 +7295,18 @@ private:
+         return v.accept || bad("no result");
+     }
+ 
++    // Direct calls resolve by name. Only runtime tables need unique selectors.
++    const std::vector<LinkedFunctionTarget> &runtime_functions() {
++        std::set<uint32_t> selectors{x1e_ift::opaqueTriangle, x1e_ift::opaqueCurve};
++        for (const auto &target : opts_.runtime_functions) {
++            if (!selectors.insert(target.selector).second) {
++                fail(NM_AIR_ERR_INVALID_ARGUMENT, "visible function symbol tag collision");
++                break;
++            }
++        }
++        return opts_.runtime_functions;
++    }
++
+     bool lower_raytracing(const std::string &name, uint32_t tid, const std::vector<AirVal> &args, AirVal &out) {
+         meta_.uses_ray_tracing = true;
+         std::vector<x1e_rt::Value> in(args.size());
+@@ -7320,7 +7333,7 @@ private:
+             in[i].ssa = in[i].null ? nir_imm_int64(&b_, 0) : in[i].query ? nullptr : nullable_buffer_va(p);
+         }
+         std::vector<x1e_rt::IntersectionFunction> functions;
+-        for (const auto &target : opts_.runtime_functions) {
++        for (const auto &target : runtime_functions()) {
+             const auto *entry = intersection_entry(target);
+             if (!entry || entry->intersection_tags.empty()) continue;
+             x1e_rt::IntersectionFunction f;
+@@ -10835,7 +10848,7 @@ private:
+                 }
+                 auto vit = opts_.visible_function_tables.find(fpv.ptr.vft_location);
+                 const bool runtime = vit == opts_.visible_function_tables.end();
+-                const auto &table = runtime ? opts_.runtime_functions : vit->second;
++                const auto &table = runtime ? runtime_functions() : vit->second;
+                 if (runtime && table.empty()) {
+                     // A pipeline that allows incremental linking may start empty.
+                     if (inst.value_id != 0) vals[inst.value_id] = make_zero_val(inst.type_id);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -2,7 +2,6 @@
+ #include "air_to_nir/air_to_nir_cabi.h"
+ #include "air_to_nir/air_to_nir.hpp"
+ #include "air_to_nir/X1EVisible.hpp"
+-#include "air_to_nir/X1EIntersectionTable.hpp"
+ #include "air_to_nir/bitcode_reader.hpp"
+ #include "air_to_nir/mtlb_parser.hpp"
+ #include "air_to_nir_internal.hpp"
+@@ -1940,14 +1939,8 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+             register_fallback(nm::air::extract_itanium_base_name(base));
+             register_fallback(nm::air::extract_itanium_base_name(entry_base));
+         }
+-        // Values with a meaning of their own in an intersection function table.
+-        std::map<uint32_t, std::string> selectors{{x1e_ift::opaqueTriangle, {}}, {x1e_ift::opaqueCurve, {}}};
+         for (auto &[symbol, target] : visible) {
+             target.selector = x1e_visible::tag(symbol);
+-            if (!selectors.emplace(target.selector, symbol).second) {
+-                out_shader->error_detail_utf8 = dup_string("visible function symbol tag collision");
+-                return NM_AIR_ERR_INVALID_ARGUMENT;
+-            }
+             lopts.runtime_functions.push_back(std::move(target));
+         }
+     }
+diff --git a/cpp/air-to-nir/src/mtlb_parser.cpp b/cpp/air-to-nir/src/mtlb_parser.cpp
+--- a/cpp/air-to-nir/src/mtlb_parser.cpp
++++ b/cpp/air-to-nir/src/mtlb_parser.cpp
+@@ -271,10 +271,7 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
+             tag += len;
+             continue;
+         }
+-        if (len != 16) {
+-            err = "invalid HDYN section descriptor";
+-            return false;
+-        }
++        if (len != 16) break; // Unknown optional descriptor layout.
+         const uint64_t offset = le64(s + tag), size = le64(s + tag + 8);
+         if (offset > declared_size || size > declared_size - offset) {
+             err = "HDYN section outside library";
+@@ -363,8 +360,7 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
+                 while (slen > 0 && val[slen - 1] == 0) --slen;
+                 fn.name.assign(reinterpret_cast<const char *>(val), slen);
+                 has_name = !fn.name.empty();
+-            } else if (tag == tag4('T', 'E', 'S', 'S')) {
+-                if (tlen != 1) { err = "invalid TESS tag length"; return false; }
++            } else if (tag == tag4('T', 'E', 'S', 'S') && tlen == 1) {
+                 fn.tess = val[0];
+             } else if (tag == tag4('T', 'Y', 'P', 'E')) {
+                 if (tlen != 1) { err = "invalid TYPE tag length"; return false; }

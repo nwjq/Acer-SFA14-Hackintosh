@@ -820,10 +820,22 @@ static void testRefusals() {
         [enc setRenderPipelineState:makePipeline(@"quadVS", @"valueFS", {format}, MTLPixelFormatInvalid, false, 4)];
         drawQuads(enc, c.w, c.h, {whole(c.w, c.h)});
     });
-    refuse("points", makePass(m, {makeTexture(format, w, h)}), [&](id<MTLRenderCommandEncoder> enc) {
-        [enc setRenderPipelineState:makePipeline(@"pointVS", @"whiteFS", {format})];
-        [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:1];
-    });
+    // Points are drawn at their place, but keep their size in physical pixels.
+    auto target = makeTexture(format, w, h);
+    auto cb = [queue commandBuffer];
+    auto enc = [cb renderCommandEncoderWithDescriptor:makePass(m, {target})];
+    [enc setRenderPipelineState:makePipeline(@"pointVS", @"whiteFS", {format})];
+    [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:1];
+    [enc endEncoding];
+    if (finish(cb, "points")) {
+        const auto pixels = read<simd_uchar4>(target);
+        const auto at = [m mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(c.w / 2.0f, c.h / 2.0f) forLayer:0];
+        size_t lit = 0;
+        for (auto &v : pixels) lit += v.x == 255;
+        check(pixels[size_t(at.y) * w + size_t(at.x)].x == 255, "no point at %.1f %.1f", at.x, at.y);
+        check(lit >= 49 && lit <= 81, "a point of 8 pixels covers %zu", lit);
+        printf("points: %zu pixels\n", lit);
+    }
     auto counter = [dev newBufferWithLength:4 options:0];
     refuse("storage writes", makePass(m, {makeTexture(format, w, h)}), [&](id<MTLRenderCommandEncoder> enc) {
         [enc setRenderPipelineState:makePipeline(@"quadVS", @"writeFS", {format})];

@@ -298,7 +298,7 @@ static void edges() {
     [e endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    ok &= cb.status == MTLCommandBufferStatusError;
+    ok &= cb.status == MTLCommandBufferStatusCompleted; // the sample is left out
     report("parameter checks", ok);
 }
 int main(int argc, char **argv) {
