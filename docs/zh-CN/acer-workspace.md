@@ -32,7 +32,7 @@
 | 控制台界面 | [monitor/](../../tools/acer-sfa14-11/monitor/) | `/Applications/宏碁控制台.app` 中的 `AcerMonitor`。可单独退出。菜单栏默认接电时显示 CPU 活动量，用电池时显示整机功耗。点击读数打开控制台。在「录制与偏好」中可更换菜单栏显示内容 |
 | 系统后台 | [helper/](../../tools/acer-sfa14-11/helper/)、`power.c` | 包内 `Contents/Library/LaunchServices/AcerHelper`。开机启动，负责模式、GPU 曲线、键盘灯、指纹管理和匹配 |
 | 读头与锁屏解锁 | [fingerprint/](../../tools/acer-sfa14-11/fingerprint/)、[screen-unlock/](../../tools/acer-sfa14-11/fingerprint/screen-unlock/) | 读头库和工具在 `/usr/local/libexec/acer-touchid/`。包内 `Contents/Library/LoginItems/AcerUnlock.app` 登录后运行，实指匹配后解锁当前会话。开机登录、钥匙串和应用的原生 Touch ID 授权仍走系统原有流程 |
-| 听写 | [dictation/](../../tools/acer-sfa14-11/dictation/) | `/Applications/AcerDictation.app` 独立使用 |
+| 听写 | [dictation/](../../tools/acer-sfa14-11/dictation/) | 可选，需要时自己构建安装。1 月 1 日已从宏碁移除 |
 
 系统启动项放在 `/Library/LaunchDaemons/`，登录项放在 `/Library/LaunchAgents/`。控制台对应 `org.unixnu.acer.helper` 和 `org.unixnu.acer.screen-unlock`。音频初始化和 Metal 模块加载任务执行后可以退出。`/usr/local/libexec/` 中的 `*.previous` 留作回退，`*.plist.disabled` 是停用的旧配置。
 

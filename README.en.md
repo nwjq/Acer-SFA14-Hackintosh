@@ -53,7 +53,7 @@ Stock UEFI → UniXNU boot menu → DarwinBoot → XNU (EL1, Gunyah at EL2) + na
 | External displays | ✅ | USB-C and HDMI, mirrored or extended, can charge at the same time |
 | Live Text | ✅ | Chinese and English text in Photos can be selected and copied |
 | Fingerprint reader | 🔧 | Unlocks the lock screen only. Login after boot, the keychain and app authorization need the password |
-| Dictation | 🔧 | The project's own offline Mandarin dictation. Apple dictation does not work |
+| Dictation | 🔧 | Apple dictation does not work. The project's own [offline Mandarin dictation](tools/acer-sfa14-11/dictation/) is optional |
 | Bluetooth accessories | ⏳ | Bluetooth works, headphones and input devices have not been tested systematically |
 | Headphone jack | ⏳ | The driver is in place, sound quality and headset microphones are untested |
 | Sleep by closing the lid | ⏳ | Not fully tested |
