@@ -81,3 +81,4 @@
 0081-x1e-acer-input-wake.patch
 0082-x1e-work-interval-instances.patch
 0083-x1e-user-pointer-auth-no-trap.patch
+0084-x1e-symbol-aliasing-sdk.patch

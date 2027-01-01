@@ -1,0 +1,17 @@
+Subject: [PATCH] x1e: find availability.pl in the kernel SDK on a Mac
+
+make_symbol_aliasing.sh runs availability.pl from the SDK it is given. The
+build passes SDKROOT=iphoneos, which is a name and not a directory, so this
+fails on a Mac. KERNEL_SDKROOT is the directory and both builds export it.
+
+--- a/bsd/sys/Makefile
++++ b/bsd/sys/Makefile
+@@ -350,7 +350,7 @@
+ MAKE_SYMBOL_ALIASING = $(SRCROOT)/bsd/sys/make_symbol_aliasing.sh
+ _symbol_aliasing.h: $(MAKE_SYMBOL_ALIASING)
+ 	@$(LOG_GENERATE) "bsd/sys/$@$(Color0)"
+-	$(_v)$(MAKE_SYMBOL_ALIASING) "$(SDKROOT)" "$@"
++	$(_v)$(MAKE_SYMBOL_ALIASING) "$(KERNEL_SDKROOT)" "$@"
+ 
+ # generated headers needed early (used by iig during installhdrs of iokit/DriverKit)
+ SETUP_GEN_LIST = _posix_availability.h _symbol_aliasing.h
