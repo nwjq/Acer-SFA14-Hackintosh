@@ -104,7 +104,9 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned str
         {0x120,0}, {0x124,0}, {0x128,src},
         {0xa04,scale ? 0xa0034401u : 0x4000u}, // blend, alpha/RGB bilinear, 8 bpc
         {0xa10,step}, {0xa14,step}, {0xa18,step}, {0xa1c,step},
-        {0xa20,0x02040204}, {0xa40,src}, {0xa44,src}, {0xa48,half},
+        // Columns and rows the filter takes in before the first output. Linux has 4 and 2, which drops the last three
+        // columns and the last row of each half: the screen had a broken line in the middle.
+        {0xa20,0x03070307}, {0xa40,src}, {0xa44,src}, {0xa48,half},
         {0xa90,0}, {0xa94,0}, {0xa98,0}, {0xa9c,0}
     };
     constexpr unsigned count = sizeof(settings) / sizeof(settings[0]);

@@ -135,7 +135,7 @@
 
 ## 当前基线
 
-macOS 27.3（26C62），日常内核 m713，备用 m712。驱动摘要以 `323fa1b4` 开头，全量回归宏碁 5,168 项通过，Geekbench Metal 21058 分。回退用 `python3 tools/stage4-native-metal/dev/nm.py rollback`。
+macOS 27.3（26C62），日常内核 m722，备用 m713（启动菜单的 Side kernel）。驱动摘要以 `323fa1b4` 开头，全量回归宏碁 5,168 项通过，Geekbench Metal 21058 分。回退用 `python3 tools/stage4-native-metal/dev/nm.py rollback`。
 
 | 范围 | 已在宏碁验证 |
 |---|---|

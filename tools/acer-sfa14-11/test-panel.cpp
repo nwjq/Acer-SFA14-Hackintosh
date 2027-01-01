@@ -349,7 +349,7 @@ int main(int argc, char **argv)
             assert(p[5] == base && p[9] == c.stride());
             assert((p[0xa04/4] & 1) == (c.w != width));
             if (c.w != width) {
-                assert(p[0xa40/4] == p[0] && p[0xa48/4] == p[3]);
+                assert(p[0xa40/4] == p[0] && p[0xa48/4] == p[3] && p[0xa20/4] == 0x03070307);
                 assert(p[0xa10/4] == p[0xa14/4] && p[0xa10/4] == (uint64_t(c.w) << 21)/width);
             }
         }

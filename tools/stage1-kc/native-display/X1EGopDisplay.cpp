@@ -949,6 +949,11 @@ private:
     uint64_t fDpuWaits = 0, fDpuWaitUs = 0, fDpuPllTicks = 0, fDpuPllBadReads = 0;
     uint32_t dpuActiveRow(uint32_t line) const;
     bool dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due);
+#if X1E_MDP_LAB
+public:
+    volatile uint32_t *labMdp() const { return fDpuMdp; }
+private:
+#endif
 #if X1E_POWER_LAB
 public:
     void labLatch(uint32_t ms, uint32_t out[16]);
@@ -3019,6 +3024,8 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_secs, CTLTYPE_INT | CTLFLAG_RW | C
 
 #if X1E_POWER_LAB
 #include "X1EPowerLab.h"
+#elif X1E_MDP_LAB
+#include "X1EMdpLab.h"
 #endif
 
 static int gX1ESmemState = 0;
@@ -5780,7 +5787,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_power_ring);
     sysctl_register_oid(&sysctl__debug_x1e_power_secs);
     sysctl_register_oid(&sysctl__debug_x1e_memory_mhz);
-#if X1E_POWER_LAB
+#if X1E_POWER_LAB || X1E_MDP_LAB
     sysctl_register_oid(&sysctl__debug_x1e_lab);
 #endif
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);

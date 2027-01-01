@@ -124,7 +124,7 @@ inline void program(const Frame &f, const Half &h, uint32_t iova, Write write)
     write(0xa14u, stepY);
     write(0xa18u, stepX / 2);
     write(0xa1cu, stepY / 2);
-    write(0xa20u, 0x02040204u);
+    write(0xa20u, 0x03070307u);             // less drops the last columns and the last row
     write(0xa40u, size);
     write(0xa44u, chroma);
     write(0xa48u, out);

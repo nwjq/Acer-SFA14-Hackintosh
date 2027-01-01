@@ -51,6 +51,7 @@ if [[ "${ACER_GPU_UV_PRESET:-0}" == 1 ]]; then
   export X1E_KEXT_DEFINES="$X1E_KEXT_DEFINES -DACER_GPU_UV_PRESET=1"
 fi
 if [[ "${X1E_GPU_UV_TEST:-0}" == 1 ]]; then export X1E_KEXT_DEFINES="$X1E_KEXT_DEFINES -DX1E_GPU_UV_TEST=1"; fi
+if [[ "${X1E_MDP_LAB:-0}" == 1 ]]; then export X1E_KEXT_DEFINES="$X1E_KEXT_DEFINES -DX1E_MDP_LAB=1"; fi
 if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
   [[ -s "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache" ]] || {
     echo "Run tools/build-trustcache.py --ipsw <26C60 IPSW> --out $OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache first" >&2

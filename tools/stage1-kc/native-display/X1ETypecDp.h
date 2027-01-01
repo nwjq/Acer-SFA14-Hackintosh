@@ -1734,7 +1734,7 @@ static inline void dpuMirrorScaler(volatile uint32_t *mdp, uint32_t pipe, uint32
         scaler[0x90u / 4u + channel] = 0u;
         scaler[0x10u / 4u + channel] = (channel & 1u) ? vertical : horizontal;
     }
-    scaler[0x20u / 4u] = 0x02040204u;
+    scaler[0x20u / 4u] = 0x03070307u;       // less drops the last columns and the last row
     scaler[0x40u / 4u] = source;
     scaler[0x44u / 4u] = source;
     scaler[0x48u / 4u] = target;
