@@ -2,11 +2,11 @@
   <img src="docs/assets/elite-circuit.webp" alt="Snapdragon X Elite" width="100%">
 </p>
 
-<h1 align="center">Snapdragon Hackintosh</h1>
+<h1 align="center">Acer SFA14 Hackintosh</h1>
 
 <p align="center">
-  <b>在驍龍 X Elite 筆電上，從 UEFI 直接開機進入 macOS 27</b><br>
-  Lenovo Yoga Slim 7x · X1E-78-100 · 12 核 Oryon · Adreno X1-85 · macOS 27.3（26C60）
+  <b>在宏碁 SFA14-11 上，從 UEFI 直接啟動 macOS 27</b><br>
+  驍龍 X Elite X1E-78-100 · 32 GB · 1 TB · macOS 27.3（26C62）
 </p>
 
 <p align="center">
@@ -14,105 +14,68 @@
 </p>
 
 <p align="center">
-  <a href="https://apple.sqlsec.com/">官網</a> ·
-  <a href="docs/zh-TW/install.md">安裝教學</a> ·
-  <a href="docs/zh-TW/benchmarks.md">跑分與最佳化</a> ·
-  <a href="docs/zh-TW/architecture.md">運作原理</a> ·
-  <a href="CONTRIBUTING.zh-TW.md">參與貢獻</a>
+  <a href="CHANGELOG.md">更新說明（簡體）</a> ·
+  <a href="docs/zh-CN/acer-sfa14-11.md">實測記錄（簡體）</a> ·
+  <a href="https://github.com/sqlsec/Snapdragon-Hackintosh">上游（聯想 Yoga Slim 7x）</a>
 </p>
 
 ---
 
 > [!WARNING]
-> 這是實驗性軟體，依現狀提供。安裝可能導致裝置無法開機或資料遺失，請先備份，只在備用機上嘗試。本專案由社群獨立進行，開源、非營利，與 Apple、高通、聯想皆無隸屬關係。專案**不散布**任何 Apple 系統檔案及高通、聯想韌體。
-
-[宏碁 SFA14-11 分支的實測結果、重建與回復](docs/zh-TW/acer-sfa14-11.md) · [宏碁產品里程碑（簡中）](MILESTONES.md)
+> 這是實驗性軟體，按現狀提供。安裝會更改分割區表和啟動項，可能導致裝置無法啟動或資料遺失，請先備份，只在備用機上嘗試。本專案由社群獨立開展，開源、非營利，與 Apple、高通、宏碁、聯想均無隸屬關係。儲存庫**只有原始碼**，不含 Apple 系統檔案和廠商韌體，也不提供成品下載。
 
 ## 這是什麼
 
-Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**：不用虛擬機，也不借助 Linux 宿主。開機鏈為：
+[Snapdragon Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 讓 macOS 27 直接跑在驍龍 X Elite 筆電上，不用虛擬機，也不借 Linux 宿主。它面向聯想 Yoga Slim 7x。本儲存庫從它分出，專門適配宏碁 SFA14-11，獨立維護，按需引入上游修正。
 
 ```
-原廠 Insyde UEFI → UniXNU 開機選單 → DarwinBoot → XNU（EL1，Gunyah 位於 EL2）+ 原生驅動程式
+原廠 UEFI → UniXNU 開機選單 → DarwinBoot → XNU（EL1，Gunyah 在 EL2）+ 原生驅動
 ```
 
-核心以 Apple 開源的 XNU 12377.121.6 為基礎。預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C60` 使用同版 27.3 驅動程式，`26C60-control` 用 27.2 驅動程式作對照。 [12 月 16 日實機進度](docs/zh-TW/benchmarks.md#dec16)
-
-## 跑分（Geekbench 7 歷史最高，同一台 Yoga Slim 7x 32 GB）
-
-| 項目 | macOS 27.3（本專案） | Windows 11（同機） | 對比 |
-| --- | ---: | ---: | ---: |
-| CPU 單核 | **2,219** | 2,119 | +4.7% |
-| CPU 多核 | **16,025** | 14,967 | +7.1% |
-| GPU Metal | **20,999** | — | 約為同機 Win11 GPU 分數的 1.3 倍 |
-| GPU OpenCL | **15,984** | 15,910 | 100.5% |
-
-流暢度：在 Safari 起始頁拖曳帶毛玻璃效果的視窗，平均 **90.02 FPS**，1% low 87.58 FPS，0% 的影格超過 16 ms。同時啟動地圖與照片時拖曳視窗平均 **86.35 FPS**。GPU 顯示記憶體頻寬 **97 GB/s**，CPU 記憶體頻寬 **115 GB/s**（與 Win11 持平）。測試方法與逐版最佳化見[跑分與最佳化](docs/zh-TW/benchmarks.md)。
+**只在一台 SFA14-11（X1E-78-100，32 GB，1 TB）上驗證過。** 其他機型請用上游。
 
 ## 硬體支援
 
 | 功能 | 狀態 | 說明 |
 | --- | :---: | --- |
-| Oryon CPU（3 叢集 12 核） | ✅ | 全核 SMP，依叢集調頻，TSENS 溫控 |
-| Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 運算 |
-| 內建 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 段 HiDPI，自動亮度，原彩顯示 |
-| NVMe SSD / APFS | ✅ | 從內建 SSD 開機，APFS 讀寫，附 LBA 寫入保護白名單 |
-| 鍵盤 / 觸控板 / 觸控螢幕 | ✅ | 原生多指手勢，觸控螢幕綁定內建顯示器 |
-| USB（xHCI） | ✅ | USB 2/3 周邊 |
-| Wi-Fi（WCN7850） | ✅ | WPA2 / WPA3，選單列選擇網路，開機自動連線 |
-| 藍牙 | ✅ | 耳機、滑鼠等周邊 |
-| AirDrop | ✅ | 與 Mac 雙向高速傳輸 |
-| 揚聲器 / 麥克風 | ✅ | 四揚聲器外放，內建麥克風錄音 |
-| 電池 | ✅ | 電量、循環、健康度、最大容量與 PowerLog 紀錄。冷開機後恢復 80% 充電上限 |
-| OV02C10 前置相機 | ✅ | 選配驅動程式和 CMIO 延伸功能，Photo Booth 與 FaceTime 可接收影像，實體開關控制感測器供電 |
-| Hexagon NPU | 🔧 | 原況文字偵測及部分中文辨識，混合執行，仍有錯字 |
-| 4K 影片硬體加速 | ✅ | H.264 / HEVC 硬體編解碼，VP9 / AV1 硬體解碼 |
-| 外接顯示器（USB-C DP） | ✅ | 3 個 USB-C 埠都能輸出，最高 2560×1600 144 Hz；鏡像或延伸桌面，60 / 120 / 144 Hz 切換，10 檔 HiDPI |
-| 一線通觸控顯示器 | ✅ | 一條 USB-C 線同時傳輸畫面、觸控與 USB，觸控綁定外接螢幕，最多 10 指（實測 CYS 2560×1600 觸控螢幕） |
-| Thunderbolt / USB4 通道 | 🔧 | 除錯中 |
-| 睡眠與喚醒 | ⏳ | 待驗證 |
-| iPhone 鏡像輸出 / 並行 / 接力 | ⏳ | 待驗證 |
+| 處理器 | ✅ | 12 核，按叢集調頻，溫度控制，正常和省電兩種模式 |
+| 顯示卡 Adreno X1-85 | ✅ | Metal 3，網格著色，光線追蹤，分塊著色。全量迴歸 5,168 項通過 |
+| 內建螢幕 2560×1600 | ✅ | 60 / 120 Hz，四檔 HiDPI，亮度調節 |
+| 鍵盤和觸控板 | ✅ | 多指手勢，鍵盤背光可開關 |
+| 固態硬碟 | ✅ | 從內建硬碟啟動，APFS 讀寫 |
+| 無線網路 | ✅ | 開機自動連線，喚醒後重連 |
+| AirDrop | ✅ | 與 Mac 雙向傳輸 |
+| 睡眠和喚醒 | ✅ | 整夜待機平均 0.96 W，每小時約掉 2% |
+| 電池 | ✅ | 電量、健康度、剩餘時間，系統充電上限 |
+| 喇叭和麥克風 | ✅ | 立體聲播放，內建麥克風錄音 |
+| 相機 | ✅ | Photo Booth 可用 |
+| 影片硬體加速 | ✅ | 硬解 H.264、HEVC、VP9、AV1，含 4K 120 幀，硬體輸出 |
+| 外接顯示器 | ✅ | USB-C 和 HDMI，鏡像或延伸，可以邊接螢幕邊充電 |
+| 原況文字 | ✅ | 照片裡的中英文可以選取和拷貝 |
+| 指紋 | 🔧 | 只能解鎖鎖定畫面。開機登入、鑰匙圈和應用程式授權仍要密碼 |
+| 聽寫 | 🔧 | 用專案自帶的普通話離線聽寫，Apple 自帶聽寫不可用 |
+| 藍牙周邊、耳機孔、闔蓋睡眠 | ⏳ | 驅動已接通，未完整驗證 |
+| Apple 帳號、App Store、FaceTime、接力、並行、iPhone 鏡像輸出 | ⏳ | 未驗證 |
+| Thunderbolt / USB4 | ❌ | 沒有驅動。同一連接埠的 USB 和顯示輸出正常 |
 
-✅ 已在實機驗證 · 🔧 除錯中 · ⏳ 待驗證。目前只在 Yoga Slim 7x（83ED，32 GB）上驗證過，其他驍龍 X 機型尚未確認相容。
+✅ 實機驗證過 · 🔧 部分可用 · ⏳ 未完整驗證 · ❌ 不支援
 
-## 快速開始
+## 已知問題
 
-完整步驟見 **[安裝教學](docs/zh-TW/install.md)**。大致流程如下：
+- **不要升級系統。** 核心只配 27.3（26C62），升到 27.3.1 或別的版本就無法啟動。請關掉自動下載和自動安裝。
+- 外接螢幕的 HiDPI 解析度要按顯示器型號手動加入。
+- 藍牙鍵盤和滑鼠不能喚醒睡眠中的機器。
+- 圖形驅動不支援 Metal 4 和稀疏紋理。
+- 12 月 31 日鎖定閒置時自動重新啟動過一次，沒有留下記錄，原因不明。
 
-1. 在 Yoga 上保留 Windows，安裝一套 aarch64 Linux，用來建置與部署。
-2. 備份 ESP 與分割表：`sudo tools/backup-boot.sh`。
-3. 騰出約 100 GB 空間，新增 APFS 分割區與 iSC 分割區。
-4. 用 [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) 從你自行下載的 macOS 27.3 IPSW 產生核心快取與系統碟，再寫入新分割區。
-5. 為本機產生**獨立的**序號與磁碟設定：`tools/gen-identity.py`、`sudo tools/detect-disk-layout.py --write`。
-6. 建置開機程式與核心：`tools/build-unixnu-efi.sh`、`tools/stage1-kc/build-kc-x1e.sh`。
-7. 部署到 ESP，並設定一次性開機項目：`sudo tools/deploy-esp.sh`，然後重新開機。
+## 安裝和建置
 
-> [!IMPORTANT]
-> 每台機器都必須用 `tools/gen-identity.py` 產生自己的序號、MLB 與 MAC。不要複製別人的 `config/machine.env`，也不要把自己的提交到儲存庫（`.gitignore` 已排除這個檔案）。
+**目前還沒有宏碁從零安裝的完整步驟**，計畫在 1.0 正式版補齊。熟悉命令列的話，可以參考[簡體中文 README](README.md#安装和构建)。
 
-## 儲存庫結構
+## 分支
 
-| 路徑 | 內容 |
-| --- | --- |
-| [patches/xnu-x1e/](patches/xnu-x1e/) | xnu-12377 核心修補程式（SMP、主控台、PSCI、記憶體配置、macOS 27 適配、睡眠等） |
-| [patches/efi/](patches/efi/) | DarwinBoot 修補程式（8 GiB 記憶體視窗、EBS 診斷） |
-| [patches/drivers/](patches/drivers/) | 上游驅動程式修補（16 CPU、RTC 時鐘、Ath12kWifi 完整改動） |
-| [tools/stage1-kc/](tools/stage1-kc/) | **原生 kext 原始碼**與 Kernel Collection 建置腳本 |
-| [tools/stage1-kernel/](tools/stage1-kernel/) | XNU 核心建置、Apple 裝置樹（ADT）產生 |
-| [tools/stage4-native-metal/](tools/stage4-native-metal/) | Adreno X1-85 原生 Metal 外掛（`v59`）的完整修補與建置腳本 |
-| [tools/stage5-wifi/](tools/stage5-wifi/)、[tools/stage5-bt/](tools/stage5-bt/) | Wi-Fi / 藍牙使用者空間元件 |
-| [tools/perf-suite/](tools/perf-suite/)、[tools/frame-pacing/](tools/frame-pacing/) | 跑分與流暢度測試套件（提交 PR 時必須使用） |
-| [config/](config/) | 開機選單範本、本機設定範本 |
-| [docs/](docs/) | 三語文件 |
+`main` 放發佈過的版本，每個版本有標籤。`dev` 是日常開發，可能不穩定。
 
-## 參與貢獻
+## 致謝和授權
 
-歡迎提交 PR。**每個 PR 都必須附上跑分與最佳化前後的對比資料**，否則不會被合併。詳見 [CONTRIBUTING.zh-TW.md](CONTRIBUTING.zh-TW.md)。
-
-## 致謝
-
-本專案建立在這些社群專案之上（依字母排序）：[UniXNU](https://github.com/UniXNU)（開機、DarwinBoot、驅動框架）、[Snapintosh](https://github.com/Snapintosh)（X2 Elite、SnapI2CHID）、[macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)（k27 核心與 KC 工具鏈）、[xnulinux](https://github.com/AFK-surf/xnulinux)、[lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)、[yzddmr6](https://github.com/yzddmr6)、[CyberK1911](https://github.com/CyberK1911)、[mccding](https://github.com/mccding)、[Mesa](https://gitlab.freedesktop.org/mesa/mesa)，以及 Apple 開源的 [XNU](https://github.com/apple-oss-distributions/xnu)。完整清單見 [tools/fetch-refs.sh](tools/fetch-refs.sh)。
-
-## 授權
-
-本專案原創程式碼以 [MIT 授權](LICENSE) 釋出，第三方程式碼說明見 [NOTICE](NOTICE)。各原始檔以檔頭標註的授權為準。改寫自第三方的程式碼保留原作者版權聲明（MIT / BSD / APSL）。GPL 元件（如 Ath12k Wi-Fi）以獨立元件建置，維持原授權。本儲存庫不含任何 Apple、高通或聯想的二進位檔案。
+首先感謝上游 [sqlsec/Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 和它的貢獻者，完整致謝名單見[簡體中文 README](README.md#致谢)。原創程式碼以 [MIT 授權條款](LICENSE)發佈，第三方程式碼說明見 [NOTICE](NOTICE)。

@@ -2,11 +2,11 @@
   <img src="docs/assets/elite-circuit.webp" alt="Snapdragon X Elite" width="100%">
 </p>
 
-<h1 align="center">Snapdragon Hackintosh</h1>
+<h1 align="center">Acer SFA14 Hackintosh</h1>
 
 <p align="center">
-  <b>在骁龙 X Elite 笔记本上，从 UEFI 直接启动 macOS 27</b><br>
-  宏碁 SFA14-11 · X1E-78-100 · 32 GB · 1 TB · macOS 27.3（26C62）
+  <b>在宏碁 SFA14-11 上，从 UEFI 直接启动 macOS 27</b><br>
+  骁龙 X Elite X1E-78-100 · 32 GB · 1 TB · macOS 27.3（26C62）
 </p>
 
 <p align="center">
@@ -14,116 +14,122 @@
 </p>
 
 <p align="center">
-  <a href="docs/zh-CN/acer-workspace.md">宏碁目录与实机对照</a> ·
-  <a href="GOAL.md">当前目标</a> ·
-  <a href="https://apple.sqlsec.com/">上游官网</a> ·
-  <a href="docs/zh-CN/install.md">Yoga 安装教程</a> ·
-  <a href="docs/zh-CN/benchmarks.md">跑分与优化</a> ·
-  <a href="docs/zh-CN/architecture.md">工作原理</a> ·
-  <a href="CONTRIBUTING.md">参与贡献</a>
+  <a href="CHANGELOG.md">更新说明</a> ·
+  <a href="docs/zh-CN/acer-workspace.md">目录与实机对照</a> ·
+  <a href="docs/zh-CN/acer-sfa14-11.md">实测记录</a> ·
+  <a href="https://github.com/sqlsec/Snapdragon-Hackintosh">上游（联想 Yoga Slim 7x）</a>
 </p>
 
 ---
 
 > [!WARNING]
-> 这是实验性软件，按现状提供。安装可能导致设备无法启动或数据丢失，请先备份，只在备用机上尝试。本项目由社区独立开展，开源、非营利，与 Apple、高通、联想均无隶属关系。项目**不分发**任何 Apple 系统文件和高通、联想固件。
-
-## 宏碁 SFA14-11
-
-日常设置在「宏碁控制台」里。可调电源模式、GPU 曲线和键盘背光，也可进入指纹解锁设置。退出界面后，系统服务和锁屏助手继续运行。
-
-- 查某个目录装到了哪里、哪些后台会启动，先看[目录与实机对照](docs/zh-CN/acer-workspace.md)。
-- 查当前任务看 [GOAL.md](GOAL.md)，长期验收项目看[产品里程碑](MILESTONES.md)。
-- 查已验证的功能和版本看[实测记录](docs/zh-CN/acer-sfa14-11.md)。更新或回退控制台看[安装说明](tools/acer-sfa14-11/helper/README.md)。
-
-下文保留上游 Yoga Slim 7x 的技术说明、成绩和安装流程。宏碁使用不同的屏幕、相机、启动配置和磁盘布局，请以本分支文档为准。
+> 这是实验性软件，按现状提供。安装会改分区表和启动项，可能导致设备无法启动或数据丢失，请先备份，只在备用机上尝试。本项目由社区独立开展，开源、非营利，与 Apple、高通、宏碁、联想均无隶属关系。仓库**只有源码**，不含 Apple 系统文件和厂商固件，也不提供成品下载。
 
 ## 这是什么
 
-Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**：不用虚拟机，也不借 Linux 宿主。启动链为：
+[Snapdragon Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 让 macOS 27 直接跑在骁龙 X Elite 笔记本上，不用虚拟机，也不借 Linux 宿主。它面向联想 Yoga Slim 7x。本仓库从它分出，专门适配宏碁 SFA14-11，独立维护，按需引入上游修复。
 
 ```
-原厂 Insyde UEFI → UniXNU 引导菜单 → DarwinBoot → XNU（EL1，Gunyah 在 EL2）+ 原生驱动
+原厂 UEFI → UniXNU 引导菜单 → DarwinBoot → XNU（EL1，Gunyah 在 EL2）+ 原生驱动
 ```
 
-内核基于 Apple 开源的 XNU 12377.121.6。默认 `legacy` 使用 27.2（26B123）vma2 驱动搭配 27.3 系统盘。实验配置 `26C60` 使用同版 27.3 驱动，`26C60-control` 用 27.2 驱动做对照。 [12 月 16 日实机进展](docs/zh-CN/benchmarks.md#dec16)
+**只在一台 SFA14-11（X1E-78-100，32 GB，1 TB）上验证过。** 屏幕、键盘、相机、启动配置和磁盘布局都按这台机器写。其他机型请用上游。
 
-## 跑分（Geekbench 7 历史最高，同一台 Yoga Slim 7x 32 GB）
-
-| 项目 | macOS 27.3（本项目） | Windows 11（同机） | 对比 |
-| --- | ---: | ---: | ---: |
-| CPU 单核 | **2,219** | 2,119 | +4.7% |
-| CPU 多核 | **16,025** | 14,967 | +7.1% |
-| GPU Metal | **20,999** | — | 约为同机 Win11 GPU 得分的 1.3 倍 |
-| GPU OpenCL | **15,984** | 15,910 | 100.5% |
-
-流畅度：在 Safari 起始页拖动带毛玻璃效果的窗口，平均 **90.02 FPS**，1% low 87.58 FPS，0% 的帧超过 16 ms。同时启动地图和照片时拖窗平均 **86.35 FPS**。GPU 显存带宽 **97 GB/s**，CPU 内存带宽 **115 GB/s**（与 Win11 持平）。测试方法和逐版本优化见[跑分与优化](docs/zh-CN/benchmarks.md)。
-
-## 上游 Yoga 硬件支持
+## 硬件支持
 
 | 功能 | 状态 | 说明 |
 | --- | :---: | --- |
-| Oryon CPU（3 簇 12 核） | ✅ | 全核 SMP，按簇调频，TSENS 温控 |
-| Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 计算 |
-| 内置 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 档 HiDPI，自动亮度，原彩显示 |
-| NVMe SSD / APFS | ✅ | 从内置 SSD 启动，APFS 读写，带 LBA 写保护白名单 |
-| 键盘 / 触控板 / 触摸屏 | ✅ | 原生多指手势，触屏绑定内置显示器 |
-| USB（xHCI） | ✅ | USB 2/3 外设 |
-| Wi-Fi（WCN7850） | ✅ | WPA2 / WPA3，菜单栏选网，开机自动连接 |
-| 蓝牙 | ✅ | 耳机、鼠标等外设 |
-| 隔空投送 | ✅ | 与 Mac 双向高速传输 |
-| 扬声器 / 麦克风 | ✅ | 四扬声器外放，内置麦克风录音 |
-| 电池 | ✅ | 电量、循环、健康度、最大容量和 PowerLog 记录。冷启动后恢复 80% 充电上限 |
-| OV02C10 前置摄像头 | ✅ | 可选驱动和 CMIO 扩展，Photo Booth 与 FaceTime 取流，物理开关控制传感器供电 |
-| Hexagon NPU | 🔧 | 实况文本检测及部分中文识别，混合执行，仍有错字 |
-| 4K 视频硬件加速 | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解 |
-| 外接显示器（USB-C DP） | ✅ | 3 个 USB-C 口都能输出，最高 2560×1600 144 Hz；镜像或扩展桌面，60 / 120 / 144 Hz 切换，10 档 HiDPI |
-| 一线通触控显示器 | ✅ | 一根 USB-C 线同时传画面、触控和 USB，触控绑定外屏，最多 10 指（实测 CYS 2560×1600 触控屏） |
-| 雷电 / USB4 隧道 | 🔧 | 调试中 |
-| 睡眠与唤醒 | ⏳ | 待验证 |
-| iPhone 镜像 / 随航 / 接力 | ⏳ | 待验证 |
+| 处理器 | ✅ | 12 核，按簇调频，温度控制，正常和省电两种模式 |
+| 显卡 Adreno X1-85 | ✅ | Metal 3，网格着色，光线追踪，分块着色。全量回归 5,168 项通过 |
+| 内屏 2560×1600 | ✅ | 60 / 120 Hz，四档 HiDPI，亮度调节 |
+| 键盘和触控板 | ✅ | 多指手势，键盘背光可开关，熄屏时自动熄灯 |
+| 固态硬盘 | ✅ | 从内置盘启动，APFS 读写 |
+| 无线网络 | ✅ | 开机自动连接，睡醒重连 |
+| 隔空投送 | ✅ | 与 Mac 双向传输 |
+| 睡眠和唤醒 | ✅ | 整夜待机平均 0.96 W，每小时约掉 2% |
+| 电池 | ✅ | 电量、健康度、剩余时间，系统充电上限 |
+| 喇叭和麦克风 | ✅ | 立体声外放，内置麦克风录音 |
+| 摄像头 | ✅ | 照片亭和相机应用可用 |
+| 视频硬件加速 | ✅ | 硬解 H.264、HEVC、VP9、AV1，含 4K 120 帧，硬件导出 |
+| 外接显示器 | ✅ | USB-C 和 HDMI，镜像或扩展，可以边接屏边充电 |
+| 指纹 | 🔧 | 只能解锁锁屏。开机登录、钥匙串和应用授权仍要密码 |
+| 听写 | 🔧 | 用项目自带的普通话离线听写，Apple 自带听写不可用 |
+| 实况文本 | ✅ | 照片里的中英文可以选中和复制，识别走 NPU |
+| 蓝牙外设 | ⏳ | 蓝牙可用，还没有系统地测过耳机和键鼠 |
+| 耳机孔 | ⏳ | 驱动已接通，音质和耳麦收音未实测 |
+| 合盖睡眠 | ⏳ | 未完整验收 |
+| Apple 账户、App Store、FaceTime、接力、随航、iPhone 镜像 | ⏳ | 未验证 |
+| 雷电 / USB4 | ❌ | 没有驱动。同一接口的 USB 和显示输出正常 |
 
-✅ 已在实机验证 · 🔧 调试中 · ⏳ 待验证。目前只在 Yoga Slim 7x（83ED，32 GB）上验证过，其他骁龙 X 机型尚未确认兼容。
+✅ 实机验证过 · 🔧 部分可用 · ⏳ 未完整验证 · ❌ 不支持
 
-## 上游 Yoga 快速开始
+## 性能
 
-完整步骤见 **[安装教程](docs/zh-CN/install.md)**。大致流程如下：
+| 项目 | 结果 | 条件 |
+| --- | ---: | --- |
+| Geekbench 7 单核 / 多核 | 2,226 / 15,423 | 12 月 27 日 |
+| Geekbench 7 Metal | 21,058 | 1 月 1 日，电池供电 |
+| 桌面静止功耗 | 约 3.8 W | 最低亮度，键盘背光关 |
+| 键盘背光 | 约 1.55 W | 开着时另加 |
 
-1. 在 Yoga 上保留 Windows，安装一个 aarch64 Linux，用来构建和部署。
-2. 备份 ESP 和分区表：`sudo tools/backup-boot.sh`。
-3. 腾出约 100 GB 空间，新建 APFS 分区和 iSC 分区。
-4. 用 [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) 从你自己下载的 macOS 27.3 IPSW 生成内核缓存和系统盘，再写入新分区。
-5. 为本机生成**独立的**序列号和磁盘配置：`tools/gen-identity.py`、`sudo tools/detect-disk-layout.py --write`。
-6. 构建引导器和内核：`tools/build-unixnu-efi.sh`、`tools/stage1-kc/build-kc-x1e.sh`。
-7. 部署到 ESP，并设置一次性启动项：`sudo tools/deploy-esp.sh`，然后重启。
+更多场景和前后对照见[实测记录](docs/zh-CN/acer-sfa14-11.md)。
+
+## 已知问题
+
+- **不要升级系统。** 内核只配 27.3（26C62），升到 27.3.1 或别的版本就启动不了。请在系统设置里关掉自动下载和自动安装。
+- 开机登录、钥匙串授权不能用指纹。
+- 外接屏的 HiDPI 分辨率要按显示器型号手动添加，方法见[实测记录](docs/zh-CN/acer-sfa14-11.md)的外接显示一节。
+- 蓝牙键盘和鼠标不能唤醒睡眠中的机器。
+- 图形驱动不支持 Metal 4 和稀疏纹理，目前没有遇到依赖它们的日常应用。
+- 12 月 31 日锁屏空闲时自动重启过一次，没有留下记录，原因不明。
+
+每个版本的完整列表见[更新说明](CHANGELOG.md)。
+
+## 安装和构建
+
+**目前还没有宏碁从零安装的完整步骤**，计划在 1.0 正式版补齐。熟悉命令行的话，可以参考：
+
+1. 分区、准备 IPSW 和工具链：参照上游的[安装教程](docs/zh-CN/install.md)。磁盘布局和启动项以宏碁文档为准。
+2. 构建启动包：见[在 macOS 上重建](docs/zh-CN/acer-sfa14-11.md#在-macos-上重建)，入口是 `tools/acer-sfa14-11/build.sh`，启动菜单用 [config/acer-sfa14-11.toml](config/acer-sfa14-11.toml)。它需要事先编好的内核，在 Mac 上编内核的脚本还没有整理进仓库。
+3. 构建图形驱动：见[并行开发说明](tools/stage4-native-metal/dev/README.md)。
+4. 安装宏碁控制台和后台服务：见[安装与回退](tools/acer-sfa14-11/helper/README.md)。
+5. 安装指纹：先看[读头驱动](tools/acer-sfa14-11/fingerprint/TESTING.md)，再看[锁屏助手](tools/acer-sfa14-11/fingerprint/screen-unlock/README.md)。
 
 > [!IMPORTANT]
-> 每台机器必须用 `tools/gen-identity.py` 生成自己的序列号、MLB 和 MAC。不要复制别人的 `config/machine.env`，也不要把自己的提交到仓库（`.gitignore` 已经排除了这个文件）。
+> 每台机器都要用 `tools/gen-identity.py` 生成自己的序列号、MLB 和 MAC。不要提交 `config/machine.env`。
+
+装好后，**「宏碁控制台」**负责日常设置：电源模式、显卡降压曲线、键盘背光、指纹解锁，菜单栏显示整机功耗和处理器活动。退出它不影响后台服务。
+
+**回退：** 更新内核前，把能用的一套复制到启动菜单的 `Side kernel`。开机看到标志时按 Esc 或方向键展开菜单。
+
+## 分支
+
+| 分支 | 内容 |
+| --- | --- |
+| `main` | 发布过的版本，每个版本有标签 |
+| `dev` | 日常开发，可能不稳定 |
 
 ## 仓库结构
 
 | 路径 | 内容 |
 | --- | --- |
-| [tools/acer-sfa14-11/](tools/acer-sfa14-11/) | 宏碁硬件适配、控制台、系统后台、安装与诊断工具 |
-| [patches/xnu-x1e/](patches/xnu-x1e/) | xnu-12377 内核补丁（SMP、控制台、PSCI、内存布局、macOS 27 适配、睡眠等） |
-| [patches/efi/](patches/efi/) | DarwinBoot 补丁（8 GiB 内存窗口、EBS 诊断） |
-| [patches/drivers/](patches/drivers/) | 上游驱动补丁（16 CPU、RTC 时钟、Ath12kWifi 完整改动） |
-| [tools/stage1-kc/](tools/stage1-kc/) | **原生 kext 源码**与 Kernel Collection 构建脚本 |
-| [tools/stage1-kernel/](tools/stage1-kernel/) | XNU 内核构建、Apple 设备树（ADT）生成 |
-| [tools/stage4-native-metal/](tools/stage4-native-metal/) | Adreno X1-85 原生 Metal 插件（`v59`）的完整补丁与构建脚本 |
-| [tools/stage5-wifi/](tools/stage5-wifi/)、[tools/stage5-bt/](tools/stage5-bt/) | Wi-Fi / 蓝牙用户态组件 |
-| [tools/perf-suite/](tools/perf-suite/)、[tools/frame-pacing/](tools/frame-pacing/) | 跑分与流畅度测试套件（提交 PR 时必须用） |
-| [config/](config/) | 引导菜单模板、本机配置模板 |
-| [docs/](docs/) | 三语文档 |
+| [tools/acer-sfa14-11/](tools/acer-sfa14-11/) | 宏碁硬件适配、控制台、后台服务、安装和诊断工具 |
+| [patches/xnu-x1e/](patches/xnu-x1e/)、[patches/efi/](patches/efi/)、[patches/drivers/](patches/drivers/) | 内核、引导程序和驱动补丁 |
+| [tools/stage1-kc/](tools/stage1-kc/) | 原生驱动源码和内核集合构建脚本 |
+| [tools/stage1-kernel/](tools/stage1-kernel/) | 内核构建、设备树生成 |
+| [tools/stage4-native-metal/](tools/stage4-native-metal/) | Adreno X1-85 的 Metal 驱动补丁、测试和开发工具 |
+| [tools/stage5-wifi/](tools/stage5-wifi/)、[tools/stage5-bt/](tools/stage5-bt/) | 无线和蓝牙用户态组件 |
+| [config/](config/) | 引导菜单和本机配置模板 |
+| [docs/](docs/) | 文档。`install.md`、`benchmarks.md` 和 `architecture.md` 来自上游，以 Yoga 为例 |
 
-## 参与贡献
-
-欢迎提交 PR。**每个 PR 都必须附上跑分和优化前后的对比数据**，否则不会被合并。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+开发规则见 [AGENTS.md](AGENTS.md)，当前任务见 [GOAL.md](GOAL.md)，验收清单见[产品里程碑](MILESTONES.md)。
 
 ## 致谢
 
-本项目站在这些社区项目的肩膀上（按字母排序）：[UniXNU](https://github.com/UniXNU)（引导、DarwinBoot、驱动框架）、[Snapintosh](https://github.com/Snapintosh)（X2 Elite、SnapI2CHID）、[macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)（k27 内核与 KC 工具链）、[xnulinux](https://github.com/AFK-surf/xnulinux)、[lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)、[yzddmr6](https://github.com/yzddmr6)、[CyberK1911](https://github.com/CyberK1911)、[mccding](https://github.com/mccding)、[Mesa](https://gitlab.freedesktop.org/mesa/mesa)，以及 Apple 开源的 [XNU](https://github.com/apple-oss-distributions/xnu)。完整列表见 [tools/fetch-refs.sh](tools/fetch-refs.sh)。
+首先感谢上游 [sqlsec/Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 和它的贡献者，本仓库的基础都来自那里。
+
+同样感谢这些项目（按字母排序）：[UniXNU](https://github.com/UniXNU)（引导、DarwinBoot、驱动框架、NativeMetal）、[Snapintosh](https://github.com/Snapintosh)（X2 Elite、SnapI2CHID）、[macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)（内核与工具链）、[xnulinux](https://github.com/AFK-surf/xnulinux)、[lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)、[yzddmr6](https://github.com/yzddmr6)、[CyberK1911](https://github.com/CyberK1911)、[mccding](https://github.com/mccding)、[Mesa](https://gitlab.freedesktop.org/mesa/mesa)，以及 Apple 开源的 [XNU](https://github.com/apple-oss-distributions/xnu)。完整列表见 [tools/fetch-refs.sh](tools/fetch-refs.sh)。
 
 ## 许可证
 
-本项目原创代码以 [MIT 许可证](LICENSE) 发布，第三方代码说明见 [NOTICE](NOTICE)。各源文件以文件头标注的许可证为准。改写自第三方的代码保留原作者版权头（MIT / BSD / APSL）。GPL 组件（如 Ath12k Wi-Fi）作为独立组件构建，保持原许可证。本仓库不包含任何 Apple、高通或联想的二进制文件。
+原创代码以 [MIT 许可证](LICENSE)发布，第三方代码说明见 [NOTICE](NOTICE)。各源文件以文件头标注的许可证为准，改写自第三方的代码保留原版权头。GPL 组件（如 Ath12k 无线驱动）作为独立组件构建，保持原许可证。

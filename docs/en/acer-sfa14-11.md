@@ -1,5 +1,7 @@
 # Acer SFA14-11 hardware baseline
 
+> This page records the first tests of December 19, 2026. For the current state see the [README](../../README.en.md) and the [changelog](../../CHANGELOG.md). The full test log is in [Chinese](../zh-CN/acer-sfa14-11.md). Menu entry numbers refer to the [old boot menu](https://github.com/nwjq/Acer-SFA14-Hackintosh/blob/9e700f2770686013399c65adba6497315ee72a91/config/acer-sfa14-11.toml).
+
 Measured on 2026-12-19 on one X1E-78-100 with 32 GB RAM and a 1 TB internal NVMe. macOS 27.3 (26C62) boots from the internal drive with Adreno acceleration, GOP timing and sRGB. Correcting the main surface row stride restored the desktop when only the pointer was visible. An ESP32 keyboard and mouse worked through a USB hub. The WCN7850 connected at 5 GHz, returned HTTP 200 over HTTPS on both IPv4 and IPv6 and reconnected after reboot and login. Built-in input reliability, sleep/wake and roaming remain unverified.
 
 ## Independent development
@@ -14,7 +16,7 @@ The following acceptance goals remain open.
 
 ## Boot and recovery
 
-The [UniXNU menu](../../config/acer-sfa14-11.toml) defaults to entry four, `Payloads/acer.macho`. Entry three retains the desktop without Wi-Fi using the existing `Payloads/kc-x1e.macho` and companion files. Both temporarily skip a stalled UserAccountUpdater and require normal login. Revisit this workaround before upgrading. The experimental boot arguments relax system protections. Use them only on a test machine.
+The [UniXNU menu](https://github.com/nwjq/Acer-SFA14-Hackintosh/blob/9e700f2770686013399c65adba6497315ee72a91/config/acer-sfa14-11.toml) defaults to entry four, `Payloads/acer.macho`. Entry three retains the desktop without Wi-Fi using the existing `Payloads/kc-x1e.macho` and companion files. Both temporarily skip a stalled UserAccountUpdater and require normal login. Revisit this workaround before upgrading. The experimental boot arguments relax system protections. Use them only on a test machine.
 
 ## Rebuild on macOS
 

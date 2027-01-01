@@ -1,13 +1,19 @@
+# UniXNU boot menu for the Acer SFA14-11, as used every day on the test machine.
+#
+# build.sh writes Payloads/acer-dsp.macho with .adt, .gpuaddon and .trustcache. Install the four files as
+# acer-core.macho. Before an update, copy the working ones to acer-side.macho, so that the menu can go back.
+# Keep args under 960 characters, DarwinBoot adds the time of day.
 version = 1
 
 [boot]
-timeout = 5
+# Press Esc or an arrow key while the mark is shown to open the menu.
+timeout = 3
 fallback_timeout = 3
 connect_all = true
-default = "acer-m4"
+default = "acer-ext"
 
 [ui]
-title = "Snapdragon Hackintosh - Acer SFA14-11"
+title = "Acer SFA14-11"
 theme = "oc-like"
 console = "auto"
 
@@ -17,163 +23,36 @@ connect = false
 enabled = true
 
 [[entry]]
-id = "macos"
-title = "Acer macOS 27.3 - Adreno"
+# -aq hides the text log and has to come first.
+id = "acer-ext"
+title = "macOS 27.3"
 type = "xnu"
-path = "Payloads/kc-x1e.macho"
-args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=1 x1e-dpu-flip=2 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=1 x1e-gpu-anim-opp=10"
+path = "Payloads/acer-core.macho"
+args = "-aq x1e-dpu-ubwc=2 -v vc-text=1 x1e-power=1 x1e-smc=1 x1e-ext=1 x1e-typec-pan=3 x1e-dp-auto=1 acer-uvc=5 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-flip=2 x1e-cdsp-fw=1 x1e-scale=1 x1e-gpu-va-gib=7 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-gpu-slumber=2 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-gpu-anim-opp=10"
+enabled = true
+
+[[entry]]
+id = "macos-side"
+title = "Side kernel (previous or being tried)"
+type = "xnu"
+path = "Payloads/acer-side.macho"
+args = "-aq x1e-dpu-ubwc=2 -v vc-text=1 x1e-power=1 x1e-smc=1 x1e-ext=1 x1e-typec-pan=3 x1e-dp-auto=1 acer-uvc=5 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-flip=2 x1e-cdsp-fw=1 x1e-scale=1 x1e-gpu-va-gib=7 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-gpu-slumber=2 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-gpu-anim-opp=10"
+enabled = true
+
+[[entry]]
+id = "macos-text"
+title = "macOS 27.3, text log"
+type = "xnu"
+path = "Payloads/acer-core.macho"
+args = "x1e-dpu-ubwc=2 -v vc-text=1 x1e-power=1 x1e-smc=1 x1e-ext=1 x1e-typec-pan=3 x1e-dp-auto=1 acer-uvc=5 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-120hz=1 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-flip=2 x1e-cdsp-fw=1 x1e-scale=1 x1e-gpu-va-gib=7 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-gpu-slumber=2 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-gpu-anim-opp=10"
 enabled = true
 
 [[entry]]
 id = "macos-safe"
-title = "Acer macOS 27.3 - Adreno GOP diagnostic"
+title = "macOS 27.3, text log, firmware display mode"
 type = "xnu"
-path = "Payloads/kc-x1e.macho"
-args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "test-uau"
-title = "Acer macOS 27.3 - Adreno desktop (no UAU)"
-type = "xnu"
-path = "Payloads/kc-x1e.macho"
-args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/System/Library/CoreServices/UserAccountUpdater x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-wifi"
-title = "Acer macOS 27.3 - Adreno + Wi-Fi (no UAU)"
-type = "xnu"
-path = "Payloads/acer.macho"
-args = "x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/System/Library/CoreServices/UserAccountUpdater x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-daily"
-title = "Acer macOS 27.3 - Adreno + Wi-Fi + HID"
-type = "xnu"
-path = "Payloads/acer-hid.macho"
-args = "x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-time"
-title = "Acer macOS 27.3 - Adreno + Wi-Fi + RTC"
-type = "xnu"
-path = "Payloads/acer-time.macho"
-args = "x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-offline"
-title = "Acer macOS 27.3 - Adreno + offline RTC test"
-type = "xnu"
-path = "Payloads/acer-time.macho"
-args = "x1e-efi-clock=1 x1e-batt=1 x1e-wifi=0 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-pwm"
-title = "Acer macOS 27.3 - Adreno + Wi-Fi + RTC + PWM"
-type = "xnu"
-path = "Payloads/acer-pwm.macho"
-args = "acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-panel"
-title = "Acer macOS 27.3 - Adreno + Wi-Fi + RTC + PWM + 2560x1600"
-type = "xnu"
-path = "Payloads/acer-panel.macho"
-args = "acer-panel=1 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-hidpi"
-title = "Acer macOS 27.3 - HiDPI 1512x945 / 2560x1600"
-type = "xnu"
-path = "Payloads/acer-hidpi.macho"
-args = "acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-m4"
-title = "Acer macOS 27.3 - M4 Pro 14-inch / HiDPI 60-120 Hz"
-type = "xnu"
-path = "Payloads/acer-m4.macho"
-args = "x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-dsp"
-title = "Acer macOS 27.3 - M4 Pro - Hexagon + HiDPI 120 Hz"
-type = "xnu"
-path = "Payloads/acer-dsp.macho"
-args = "acer-uvc=5 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-cdsp-fw=1 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-m4-fixed"
-title = "Acer macOS 27.3 - M4 Pro / fixed 1512x945 60 Hz"
-type = "xnu"
-path = "Payloads/acer-m4.macho"
-args = "acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-bt"
-title = "Acer macOS 27.3 - Bluetooth + AWDL test"
-type = "xnu"
-path = "Payloads/acer-bt.macho"
-args = "x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-ir"
-title = "Acer macOS 27.3 - Sunplus USB host"
-type = "xnu"
-path = "Payloads/acer-bt.macho"
-args = "acer-uvc=5 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-live"
-title = "Acer macOS 27.3 - Sunplus live MJPEG"
-type = "xnu"
-path = "Payloads/acer-bt.macho"
-args = "acer-uvc=4 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-iso"
-title = "Acer macOS 27.3 - Sunplus MJPEG test"
-type = "xnu"
-path = "Payloads/acer-bt.macho"
-args = "acer-uvc=3 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-uvc"
-title = "Acer macOS 27.3 - Internal UVC USB test"
-type = "xnu"
-path = "Payloads/acer-bt.macho"
-args = "acer-uvc=2 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-flip"
-title = "Acer macOS 27.3 - Direct flip"
-type = "xnu"
-path = "Payloads/acer-bt.macho"
-args = "x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=2 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
-enabled = true
-
-[[entry]]
-id = "acer-ext"
-title = "Acer macOS 27.3 - HDMI / USB-C - Direct flip"
-type = "xnu"
-path = "Payloads/acer-dsp.macho"
-args = "-aq -v vc-text=1 x1e-power=1 x1e-smc=1 x1e-ext=1 x1e-typec-pan=3 x1e-dp-auto=1 x1e-dpu-ubwc=2 acer-uvc=5 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-hidpi=1 acer-120hz=1 acer-panel=2 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-flip=2 x1e-cdsp-fw=1 x1e-scale=1 x1e-gpu-va-gib=7 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-gpu-slumber=2 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-gpu-anim-opp=10"
+path = "Payloads/acer-core.macho"
+args = "enable_skstb=1 x1e-dpu-ubwc=2 -v vc-text=1 x1e-power=1 x1e-smc=1 x1e-typec-pan=3 x1e-dp-auto=1 acer-uvc=5 x1e-bt=4 x1e-awdl=1 x1e-awdl-dp=4 x1e-bt-coex=1 x1e-sleep=1 acer-pwm=1 x1e-backlight=1 x1e-efi-clock=1 x1e-batt=1 x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-cdsp-fw=1 x1e-scale=1 x1e-gpu-va-gib=7 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-gpu-slumber=1 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-gpu-anim-opp=10 x1e-dpu-flip=0"
 enabled = true
 
 [[entry]]

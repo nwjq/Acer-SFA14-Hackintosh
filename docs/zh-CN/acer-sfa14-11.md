@@ -1369,9 +1369,13 @@ PCIe4 两端都支持 L1，原配置为 0x48、0x40，均未启用。按 [PCIe �
 
 **12 月 28 日，自定义开机图。** 前半段由 UniXNU 读取与 `unixnu.toml` 同目录的 `Boot.bmp`。后半段由内屏驱动读取当前启动项 `.gpuaddon` 中的 `boot-picture.bin`。两份文件由 [boot-picture.sh](../../tools/acer-sfa14-11/boot-picture.sh) 从同一张图生成。每次重建启动包都要通过 `ACER_BOOT_PICTURE` 指定后者的绝对路径。漏打包会在驱动接管时显示默认字母 A。保留原来的 `Boot.bmp`，补入配套图片后重启，`AppleParavirtDisplay` 的 `AcerBootPicture` 从 `none` 变为 `drawn`。
 
-[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第十一项 `acer-m4` 使用 `Payloads/acer-m4.macho` 和 `Drivers/DarwinBoot-rtc.efi`，提供四档 HiDPI、60/120 Hz、全屏与 PWM 调光。建议在系统设置的显示器页面选从左数第三档 1512×945。第十三项 `acer-m4-fixed` 保留固定 1512×945 和 60 Hz。第十项 `acer-hidpi` 保留相同分辨率和原机型。要查看 1∶1 物理像素，选第九项 `acer-panel`（1280×800 HiDPI）。若画面异常，选第八项 `acer-pwm` 回退至 1360×779。若调光异常，选第六项 `acer-time`。第六、七项共用原版 `Payloads/acer-time.macho`，第七项关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。第五至第十一项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
+**1 月 1 日，启动菜单模板改成实机在用的几项。** [UniXNU 菜单](../../config/acer-sfa14-11.toml)默认启动 `acer-core.macho`，另有备用内核 `acer-side.macho`、文字日志和固件显示模式三项。`build.sh` 生成的 `acer-dsp.macho` 和三个配套文件安装时改名为 `acer-core.macho`。更新前先把能用的一套复制成 `acer-side.macho`。开机看到标志时按 Esc 或方向键展开菜单。
 
-**测试机默认第 20 项 `acer-ext`。** GRUB 隐藏 1 秒，随后 UniXNU 显示居中标志 3 秒，按 Esc 或方向键可展开菜单。保留原 UniXNU、旧内核和其他回退入口。仓库模板仍默认第十一项。
+下文的“第三项”到“第二十项”指 12 月的[旧模板](https://github.com/nwjq/Acer-SFA14-Hackintosh/blob/9e700f2770686013399c65adba6497315ee72a91/config/acer-sfa14-11.toml)，只用于对照当时的记录。
+
+旧模板默认第十一项 `acer-m4` 使用 `Payloads/acer-m4.macho` 和 `Drivers/DarwinBoot-rtc.efi`，提供四档 HiDPI、60/120 Hz、全屏与 PWM 调光。建议在系统设置的显示器页面选从左数第三档 1512×945。第十三项 `acer-m4-fixed` 保留固定 1512×945 和 60 Hz。第十项 `acer-hidpi` 保留相同分辨率和原机型。要查看 1∶1 物理像素，选第九项 `acer-panel`（1280×800 HiDPI）。若画面异常，选第八项 `acer-pwm` 回退至 1360×779。若调光异常，选第六项 `acer-time`。第六、七项共用原版 `Payloads/acer-time.macho`，第七项关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。第五至第十一项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
+
+**测试机默认第 20 项 `acer-ext`。** GRUB 隐藏 1 秒，随后 UniXNU 显示居中标志 3 秒，按 Esc 或方向键可展开菜单。保留原 UniXNU、旧内核和其他回退入口。
 
 **不要在宏碁上升级系统。** 我们的内核只配 26C62，系统升到别的版本就启动不了。12 月 24 日发现系统已自动排上 27.3.1，便关掉了自动下载和自动安装，只保留恶意软件特征库的更新。“软件更新”里的手动升级按钮仍在，不要点。
 

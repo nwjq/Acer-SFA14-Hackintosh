@@ -1,5 +1,7 @@
 # 宏碁 SFA14-11 實機基準
 
+> 本頁是 2026 年 12 月 19 日的首輪記錄。目前狀態見 [README](../../README.zh-TW.md) 和[更新說明](../../CHANGELOG.md)，完整實測記錄見[簡體中文版](../zh-CN/acer-sfa14-11.md)。選單編號指[舊啟動選單](https://github.com/nwjq/Acer-SFA14-Hackintosh/blob/9e700f2770686013399c65adba6497315ee72a91/config/acer-sfa14-11.toml)。
+
 2026-12-19 在一台 X1E-78-100、32 GB、1 TB 機器上實測，內建 NVMe 可啟動 macOS 27.3（26C62）。保留 Adreno 加速，採用 GOP 時序和 sRGB，修正了只有游標可見時的主畫面每列位元組數。透過 USB 集線器連接的 ESP32 鍵盤和滑鼠可操作桌面。WCN7850 連上 5 GHz 後，IPv4 和 IPv6 的 HTTPS 測試均回傳 200。重新開機登入後自動重新連線。內建鍵盤與觸控板的可靠性、睡眠喚醒和漫遊仍待驗證。
 
 ## 獨立維護目標
@@ -14,7 +16,7 @@
 
 ## 啟動與回復
 
-[UniXNU 選單](../../config/acer-sfa14-11.toml)預設第四項使用 `Payloads/acer.macho`。第三項使用原有的 `Payloads/kc-x1e.macho` 及配套檔案，保留無 Wi-Fi 的桌面。兩個入口都暫時略過會卡住的 UserAccountUpdater，仍需正常登入。升級前應重新檢查此設定。選單包含放寬系統保護的實驗性啟動參數，僅供測試機使用。
+[UniXNU 選單](https://github.com/nwjq/Acer-SFA14-Hackintosh/blob/9e700f2770686013399c65adba6497315ee72a91/config/acer-sfa14-11.toml)預設第四項使用 `Payloads/acer.macho`。第三項使用原有的 `Payloads/kc-x1e.macho` 及配套檔案，保留無 Wi-Fi 的桌面。兩個入口都暫時略過會卡住的 UserAccountUpdater，仍需正常登入。升級前應重新檢查此設定。選單包含放寬系統保護的實驗性啟動參數，僅供測試機使用。
 
 ## 在 macOS 上重建
 

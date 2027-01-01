@@ -2,11 +2,11 @@
   <img src="docs/assets/elite-circuit.webp" alt="Snapdragon X Elite" width="100%">
 </p>
 
-<h1 align="center">Snapdragon Hackintosh</h1>
+<h1 align="center">Acer SFA14 Hackintosh</h1>
 
 <p align="center">
-  <b>macOS 27 booting straight from UEFI on a Snapdragon X Elite laptop</b><br>
-  Lenovo Yoga Slim 7x · X1E-78-100 · 12-core Oryon · Adreno X1-85 · macOS 27.3 (26C60)
+  <b>macOS 27 booting straight from UEFI on the Acer SFA14-11</b><br>
+  Snapdragon X Elite X1E-78-100 · 32 GB · 1 TB · macOS 27.3 (26C62)
 </p>
 
 <p align="center">
@@ -14,105 +14,93 @@
 </p>
 
 <p align="center">
-  <a href="https://apple.sqlsec.com/">Website</a> ·
-  <a href="docs/en/install.md">Install guide</a> ·
-  <a href="docs/en/benchmarks.md">Benchmarks</a> ·
-  <a href="docs/en/architecture.md">How it works</a> ·
-  <a href="CONTRIBUTING.en.md">Contributing</a>
+  <a href="CHANGELOG.md">Changelog (Chinese)</a> ·
+  <a href="docs/zh-CN/acer-sfa14-11.md">Test log (Chinese)</a> ·
+  <a href="https://github.com/sqlsec/Snapdragon-Hackintosh">Upstream (Lenovo Yoga Slim 7x)</a>
 </p>
 
 ---
 
 > [!WARNING]
-> This is experimental software, provided as is. Installing it can leave your device unbootable or lose data, so back up first and only try it on a spare machine. This is an independent, open-source, non-profit community project with no affiliation to Apple, Qualcomm or Lenovo. It does **not** distribute any Apple system files or Qualcomm/Lenovo firmware.
-
-[Acer SFA14-11 branch results, rebuild and recovery](docs/en/acer-sfa14-11.md) · [Acer product milestones (Chinese)](MILESTONES.md)
+> This is experimental software, provided as is. Installing it changes the partition table and boot entries, and can leave your device unbootable or lose data. Back up first and only try it on a spare machine. This is an independent, open-source, non-profit community project with no affiliation to Apple, Qualcomm, Acer or Lenovo. The repository holds **source code only**: no Apple system files, no vendor firmware and no ready-made images.
 
 ## What is it
 
-Snapdragon Hackintosh runs macOS 27 **directly on a Snapdragon X Elite laptop**, with no virtual machine and no Linux host. The boot chain is:
+[Snapdragon Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) runs macOS 27 directly on Snapdragon X Elite laptops, with no virtual machine and no Linux host. It targets the Lenovo Yoga Slim 7x. This repository is a fork for the Acer SFA14-11. It is maintained on its own and takes upstream fixes as needed.
 
 ```
-Stock Insyde UEFI → UniXNU boot menu → DarwinBoot → XNU (EL1, Gunyah at EL2) + native drivers
+Stock UEFI → UniXNU boot menu → DarwinBoot → XNU (EL1, Gunyah at EL2) + native drivers
 ```
 
-The kernel is based on Apple's open-source XNU 12377.121.6. The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C60` profile uses matching 27.3 drivers. `26C60-control` uses the 27.2 drivers for comparison. [Hardware results from December 16](docs/en/benchmarks.md#dec16)
-
-## Benchmarks (Geekbench 7 best results, same Yoga Slim 7x 32 GB)
-
-| Test | macOS 27.3 (this project) | Windows 11 (same machine) | Ratio |
-| --- | ---: | ---: | ---: |
-| CPU single-core | **2,219** | 2,119 | +4.7% |
-| CPU multi-core | **16,025** | 14,967 | +7.1% |
-| GPU Metal | **20,999** | — | ≈ 1.3× the Win11 GPU score |
-| GPU OpenCL | **15,984** | 15,910 | 100.5% |
-
-Smoothness: dragging a frosted-glass window over the Safari start page averages **90.02 FPS**, with a 1% low of 87.58 FPS and 0% of frames over 16 ms. With Maps and Photos launching at the same time, the drag still averages **86.35 FPS**. GPU memory bandwidth is **97 GB/s** and CPU memory bandwidth is **115 GB/s** (on par with Win11). See [Benchmarks](docs/en/benchmarks.md) for the method and the optimization history.
+**Tested on one SFA14-11 only (X1E-78-100, 32 GB, 1 TB).** The display, keyboard, camera, boot and disk settings are written for that machine. For other models use upstream.
 
 ## Hardware support
 
 | Feature | Status | Notes |
 | --- | :---: | --- |
-| Oryon CPU (3 clusters, 12 cores) | ✅ | All-core SMP, per-cluster DVFS, TSENS thermal control |
-| Adreno X1-85 GPU | ✅ | Native Metal desktop compositing, OpenCL compute |
-| Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, auto-brightness, True Tone |
-| NVMe SSD / APFS | ✅ | Boots from the internal SSD, APFS read/write, LBA write whitelist |
-| Keyboard / trackpad / touchscreen | ✅ | Native multi-finger gestures; touchscreen mapped to the built-in display |
-| USB (xHCI) | ✅ | USB 2/3 peripherals |
-| Wi-Fi (WCN7850) | ✅ | WPA2 / WPA3, menu-bar network picker, auto-join at boot |
-| Bluetooth | ✅ | Headphones, mice and other peripherals |
-| AirDrop | ✅ | Fast two-way transfers with Macs |
-| Speakers / microphone | ✅ | Four speakers, built-in mic recording |
-| Battery | ✅ | Charge, cycles, health, maximum capacity and PowerLog records. The 80% charge limit returned after a cold boot |
-| OV02C10 front camera | ✅ | Optional driver and CMIO extension. Photo Booth and FaceTime received frames. The shutter controls sensor power |
-| Hexagon NPU | 🔧 | Live Text detection and some Chinese recognition. Mixed execution, with some characters still misread |
-| 4K video hardware acceleration | ✅ | H.264 / HEVC encode and decode, VP9 / AV1 decode |
-| External display (USB-C DP) | ✅ | All 3 USB-C ports, up to 2560×1600 144 Hz; mirror or extend, 60 / 120 / 144 Hz switching, 10 HiDPI scales |
-| Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |
-| Thunderbolt / USB4 tunneling | 🔧 | In progress |
-| Sleep and wake | ⏳ | Not yet verified |
-| iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
+| CPU | ✅ | 12 cores, per-cluster frequency scaling, thermal control, normal and low power modes |
+| Adreno X1-85 GPU | ✅ | Metal 3, mesh shading, ray tracing, tile shading. All 5,168 regression checks pass |
+| Built-in display, 2560×1600 | ✅ | 60 / 120 Hz, four HiDPI sizes, brightness control |
+| Keyboard and trackpad | ✅ | Multi-finger gestures, switchable backlight |
+| SSD | ✅ | Boots from the internal drive, APFS read and write |
+| Wi-Fi | ✅ | Connects at boot and after sleep |
+| AirDrop | ✅ | Both directions with a Mac |
+| Sleep and wake | ✅ | 0.96 W on average overnight, about 2% per hour |
+| Battery | ✅ | Level, health, time remaining, system charge limit |
+| Speakers and microphone | ✅ | Stereo output and recording |
+| Camera | ✅ | Works in Photo Booth |
+| Video acceleration | ✅ | H.264, HEVC, VP9 and AV1 decoding up to 4K 120 fps, hardware export |
+| External displays | ✅ | USB-C and HDMI, mirrored or extended, can charge at the same time |
+| Live Text | ✅ | Chinese and English text in Photos can be selected and copied |
+| Fingerprint reader | 🔧 | Unlocks the lock screen only. Login after boot, the keychain and app authorization need the password |
+| Dictation | 🔧 | The project's own offline Mandarin dictation. Apple dictation does not work |
+| Bluetooth accessories | ⏳ | Bluetooth works, headphones and input devices have not been tested systematically |
+| Headphone jack | ⏳ | The driver is in place, sound quality and headset microphones are untested |
+| Sleep by closing the lid | ⏳ | Not fully tested |
+| Apple Account, App Store, FaceTime, Handoff, Sidecar, iPhone Mirroring | ⏳ | Untested |
+| Thunderbolt / USB4 | ❌ | No driver. USB and display output on the same ports work |
 
-✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. Only the Yoga Slim 7x (83ED, 32 GB) has been tested; other Snapdragon X laptops are unconfirmed.
+✅ tested on the machine · 🔧 works in part · ⏳ not fully tested · ❌ not supported
 
-## Quick start
+## Performance
 
-The full walkthrough is in the **[install guide](docs/en/install.md)**. In short:
+| Item | Result | Conditions |
+| --- | ---: | --- |
+| Geekbench 7 single / multi-core | 2,226 / 15,423 | December 27 |
+| Geekbench 7 Metal | 21,058 | January 1, on battery |
+| Idle desktop | about 3.8 W | Lowest brightness, keyboard backlight off |
+| Keyboard backlight | about 1.55 W | On top of the above |
 
-1. Keep Windows on the Yoga and install an aarch64 Linux next to it for building and deploying.
-2. Back up the ESP and partition table: `sudo tools/backup-boot.sh`.
-3. Free about 100 GB and create an APFS partition plus an iSC partition.
-4. Use [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) to build the kernelcache and system disk from a macOS 27.3 IPSW that you download yourself, then write the disk into the new partitions.
-5. Generate a **unique** serial number and disk config for your machine: `tools/gen-identity.py` and `sudo tools/detect-disk-layout.py --write`.
-6. Build the bootloader and kernel: `tools/build-unixnu-efi.sh` and `tools/stage1-kc/build-kc-x1e.sh`.
-7. Deploy to the ESP and arm a one-time boot: `sudo tools/deploy-esp.sh`, then reboot.
+## Known issues
+
+- **Do not update macOS.** The kernel only matches 27.3 (26C62). The machine will not boot after an update to 27.3.1 or any other version. Turn off automatic downloads and installs in System Settings.
+- HiDPI sizes for an external display have to be added by hand for each monitor model.
+- Bluetooth keyboards and mice cannot wake the machine.
+- The graphics driver has no Metal 4 and no sparse textures.
+- On December 31 the machine restarted once by itself while locked and idle. It left no log and the cause is unknown.
+
+## Install and build
+
+**There is no complete step-by-step install guide for the Acer yet.** It is planned for 1.0. If you know your way around a terminal:
+
+1. Partitioning, IPSW and toolchain: follow the upstream [install guide](docs/en/install.md). The Acer documents take priority for disk layout and boot entries.
+2. Boot payload: `tools/acer-sfa14-11/build.sh`, with [config/acer-sfa14-11.toml](config/acer-sfa14-11.toml) as the boot menu. It needs a kernel that is already built. The scripts that build the kernel on a Mac are not in the repository yet.
+3. Graphics driver: [development notes (Chinese)](tools/stage4-native-metal/dev/README.md).
+4. Control panel and background service: [install and rollback (Chinese)](tools/acer-sfa14-11/helper/README.md).
 
 > [!IMPORTANT]
-> Every machine must generate its own serial number, MLB and MAC with `tools/gen-identity.py`. Never copy someone else's `config/machine.env`, and never commit yours (`.gitignore` already excludes it).
+> Generate your own serial number, MLB and MAC for every machine with `tools/gen-identity.py`. Never commit `config/machine.env`.
 
-## Repository layout
+## Branches
 
-| Path | Contents |
-| --- | --- |
-| [patches/xnu-x1e/](patches/xnu-x1e/) | xnu-12377 kernel patches (SMP, console, PSCI, memory layout, macOS 27 compatibility, sleep, …) |
-| [patches/efi/](patches/efi/) | DarwinBoot patches (8 GiB memory window, EBS diagnostics) |
-| [patches/drivers/](patches/drivers/) | Upstream driver patches (16 CPUs, RTC clock, the full Ath12kWifi changes) |
-| [tools/stage1-kc/](tools/stage1-kc/) | **Native kext sources** and the Kernel Collection build |
-| [tools/stage1-kernel/](tools/stage1-kernel/) | XNU kernel build and Apple Device Tree (ADT) generator |
-| [tools/stage4-native-metal/](tools/stage4-native-metal/) | Full patches and build scripts for the native Adreno X1-85 Metal plugin (`v59`) |
-| [tools/stage5-wifi/](tools/stage5-wifi/), [tools/stage5-bt/](tools/stage5-bt/) | Wi-Fi / Bluetooth userland components |
-| [tools/perf-suite/](tools/perf-suite/), [tools/frame-pacing/](tools/frame-pacing/) | Benchmark and smoothness suites (required for PRs) |
-| [config/](config/) | Boot menu template and per-machine config template |
-| [docs/](docs/) | Documentation in three languages |
-
-## Contributing
-
-PRs are welcome. **Every PR must include before/after benchmark numbers**, or it will not be merged. See [CONTRIBUTING.en.md](CONTRIBUTING.en.md).
+`main` holds released versions, each with a tag. Development happens on `dev` and may be unstable.
 
 ## Credits
 
-This project builds on the work of these communities (alphabetical): [UniXNU](https://github.com/UniXNU) (boot, DarwinBoot, driver framework), [Snapintosh](https://github.com/Snapintosh) (X2 Elite, SnapI2CHID), [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) (k27 kernel and KC toolchain), [xnulinux](https://github.com/AFK-surf/xnulinux), [lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro), [yzddmr6](https://github.com/yzddmr6), [CyberK1911](https://github.com/CyberK1911), [mccding](https://github.com/mccding), [Mesa](https://gitlab.freedesktop.org/mesa/mesa), and Apple's open-source [XNU](https://github.com/apple-oss-distributions/xnu). The full list is in [tools/fetch-refs.sh](tools/fetch-refs.sh).
+Thanks first of all to [sqlsec/Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) and its contributors, which this repository is built on.
+
+Thanks also to (alphabetical): [UniXNU](https://github.com/UniXNU) (boot, DarwinBoot, driver framework, NativeMetal), [Snapintosh](https://github.com/Snapintosh) (X2 Elite, SnapI2CHID), [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) (kernel and toolchain), [xnulinux](https://github.com/AFK-surf/xnulinux), [lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro), [yzddmr6](https://github.com/yzddmr6), [CyberK1911](https://github.com/CyberK1911), [mccding](https://github.com/mccding), [Mesa](https://gitlab.freedesktop.org/mesa/mesa), and Apple's open-source [XNU](https://github.com/apple-oss-distributions/xnu). The full list is in [tools/fetch-refs.sh](tools/fetch-refs.sh).
 
 ## License
 
-The project's original code is released under the [MIT License](LICENSE); see [NOTICE](NOTICE) for third-party code. Each source file is governed by the license in its header. Code adapted from third parties keeps the original copyright notice (MIT / BSD / APSL). GPL components such as Ath12k Wi-Fi are built as separate components under their original license. This repository contains no Apple, Qualcomm or Lenovo binaries.
+Original code is released under the [MIT License](LICENSE). See [NOTICE](NOTICE) for third-party code. The license in each file's header applies, and adapted code keeps its original copyright notice. GPL components such as the Ath12k Wi-Fi driver are built as separate components under their own license.

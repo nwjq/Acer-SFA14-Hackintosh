@@ -20,5 +20,5 @@ file's header or in the upstream project, for example:
   under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream
   and applies them
 
-No Apple, Qualcomm or Lenovo binaries are included or licensed here.
+No Apple, Qualcomm, Acer or Lenovo binaries are included or licensed here.
 
