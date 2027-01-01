@@ -84,6 +84,13 @@ def main():
             if opp != '0':   # each time, because another comparison may have ended meanwhile
                 nm['root'](f'sysctl debug.x1e_gpu_opp_lock={opp}')
             code, seconds, resets, lines = run(which, name, args)
+            for _ in range(4):   # not valid if somebody has changed the clock meanwhile
+                if opp == '0' or nm['root']('sysctl -n debug.x1e_gpu_opp_lock').stdout.strip() == opp:
+                    break
+                nm['root'](f'sysctl debug.x1e_gpu_opp_lock={opp}')
+                code, seconds, resets, lines = run(which, name, args)
+            else:
+                sys.exit('the GPU clock does not stay where it was set')
             log.write(json.dumps({'t': time.time(), 'which': which, 'digest': nm['digest'](paths[which])[:8], 'name': name,
                                   'args': args, 'code': code, 's': seconds, 'resets': resets, 'lines': lines}) + '\n')
             log.flush()
