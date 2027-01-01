@@ -2,6 +2,10 @@
 
 只发布源码。成品包含 Apple 内核和厂商固件，不能分发，需要自己构建。
 
+## 未发布
+
+- “关于本机”和应用里显示真实的芯片名：Snapdragon X Elite (X1E-78-100) 和 Qualcomm Adreno X1-85，不再写成 Apple M4 Pro。
+
 ## v1.0-rc1（候选版）
 
 宏碁 SFA14-11 的第一个发布版本，配 macOS 27.3（26C62）。从上游 [Snapdragon Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 分出，之后独立维护。连续几天日常使用没有崩溃和意外重启，再发布 1.0 正式版。
