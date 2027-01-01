@@ -101,6 +101,26 @@ static void publishPerfStats(IOService *svc, uint32_t utilPct, uint64_t allocByt
 	d->release();
 }
 
+// Unreal Engine does not ask Metal which GPUs there are. It looks for an AppleARMIODevice whose device_type is "sgx" and takes
+// the IOAccelerator below it, then reads the first entry of the list without checking that there is one. So games crash at
+// start if the GPU hangs elsewhere. This is an empty device of that class, with the accelerator as its second parent. It has
+// no name that a driver matches, so nothing asks it for registers or clocks.
+static void publishAppleNub(IOService *accelerator, IOService *provider)
+{
+	OSObject *object = OSMetaClass::allocClassWithName("AppleARMIODevice");
+	IOService *nub = OSDynamicCast(IOService, object);
+	if (nub && nub->init()) {
+		nub->setName("x1e-gpu");
+		char type[] = "sgx";
+		nub->setProperty("device_type", type, sizeof(type));
+		if (nub->attach(provider)) {
+			accelerator->attach(nub);
+			nub->registerService();
+		}
+	}
+	OSSafeReleaseNULL(object);
+}
+
 bool XnuCpuMetalAccelerator::start(IOService *provider)
 {
 	if (!IOService::start(provider)) return false;
@@ -154,8 +174,12 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 	setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
 	setProperty("NativeSandboxGrantProcess", "*");
 	setProperty("X1EUtilizationSource", "GMU XO busy ticks");
+	// What AGXAccelerator reports on every Apple silicon Mac. Unreal Engine picks its Apple silicon path by it.
+	const uint32_t vendor = 0x106b;
+	setProperty("vendor-id", const_cast<uint32_t *>(&vendor), sizeof(vendor));
 	publishPerfStats(this, 0xFFFFFFFFu, 0);
 	registerService();
+	publishAppleNub(this, provider);
 	// SPDisplaysReporter (macOS 27) checks IORegistryEntryGetChildEntry(sgx, "IOService") == 0
 	// before accepting an "sgx" GPU node into System Information -> Graphics/Displays.
 	// Attach a lightweight child IOService so SPDisplaysDataType populates GPU & Display info.

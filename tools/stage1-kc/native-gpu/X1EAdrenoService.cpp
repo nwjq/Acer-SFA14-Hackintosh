@@ -15,7 +15,7 @@
 #include "X1EClientDrain.h"
 #include "X1EFrameHold.h"
 #include "X1EGpuTlbBatch.h"
-#include "X1EHandleIndex.h"
+#include "X1EBoTable.h"
 #include "X1EPlatformShared.h"
 #include "X1EScanoutUbwc.h"
 #include "X1ESurfaceCache.h"
@@ -34,7 +34,6 @@ extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, i
 
 namespace {
 
-static constexpr uint32_t kMaxClientBos = 4096u;
 static constexpr uint64_t kMaxBoBytes       = 1024ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kMaxBoBytesBigVa  = 2048ULL * 1024ULL * 1024ULL; // When x1e-gpu-va-gib >= 6 (32 GiB UMA)
 // Per-client GPU VA slice (2026-12-04): was a fixed 1 GiB. At native 2944x1840 every full-screen surface is ~21.7 MB and
@@ -448,14 +447,16 @@ public:
 private:
     task_t fTask = nullptr;
     IOLock *fLock = nullptr;
-    ClientBo *fBos = nullptr;
-    X1EHandleIndex *fHandleIndex = nullptr;
+    X1EBoTable<ClientBo> fBos;
     uint64_t fNextHandle = 1;
     uint32_t fNextToken = 1;
     uint64_t fNextQueue = 1;
     uint32_t fSliceIdx = 0;
     uint64_t fVaStart = 0;
     uint64_t fVaSize = 0;
+    uint64_t fGrowSlices = 0;      // bits of gSliceBitmap, for an app that filled its own slice
+    uint64_t fGrowStart = 0;
+    uint64_t fGrowSize = 0;
     // VA accounting (2026-12-04): GPU-mapped bytes of this client now / peak, map failures; published on the user client
     // as `X1EGpuClientVa` (ioreg -c NativeAdrenoUserClient shows the owning process via IOUserClientCreator).
     uint64_t fMappedBytes = 0;
@@ -468,7 +469,6 @@ private:
     uint64_t fPeakImported = 0;
     uint64_t fVaDumpAbs = 0;
     uint32_t fVaDumps = 0;
-    uint32_t fFreeSlotHint = 0;
     uint64_t fClientId = 0;
     int32_t  fPriorityFg = -1;
     int32_t  fPriorityBg = -1;
@@ -495,7 +495,6 @@ private:
     void dumpVaLocked(const char *why);
     void accountUnmapLocked(ClientBo *bo);
 
-    ClientBo *allocBoSlotLocked();
     ClientBo *findBoLocked(uint64_t handle);
     ClientBo *findBoByTokenLocked(uint32_t token);
     void detachBoSlotLocked(ClientBo *bo, DetachedBo &out);
@@ -686,11 +685,8 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
     fLock = IOLockAlloc();
     fGate = IORWLockAlloc();
     fEndLock.mutex = IOLockAlloc();
-    fBos = static_cast<ClientBo *>(IOMallocZero(sizeof(ClientBo) * kMaxClientBos));
-    fHandleIndex = static_cast<X1EHandleIndex *>(IOMallocZero(sizeof(X1EHandleIndex)));
-    if (!fLock || !fGate || !fEndLock.mutex || !fBos || !fHandleIndex)
+    if (!fLock || !fGate || !fEndLock.mutex || !fBos.init())
         return false;
-    fHandleIndex->clear();
     // Assign a recyclable 1 GiB VA slice within 39-bit TTBR0 (slots 1..64) so
     // concurrent desktop processes never collide and reconnecting clients reuse PT pages.
     if (!gSliceLock) gSliceLock = IOLockAlloc();
@@ -747,22 +743,9 @@ void NativeAdrenoUserClient::detachBoSlotLocked(ClientBo *bo, DetachedBo &out)
         bo->mapped = false;
         accountUnmapLocked(bo);
     }
-    if (fHandleIndex && bo->handle)
-        fHandleIndex->remove(bo->handle);
-    memset(bo, 0, sizeof(*bo));
-    fFreeSlotHint = static_cast<uint32_t>(bo - fBos);
-}
-
-ClientBo *NativeAdrenoUserClient::allocBoSlotLocked()
-{
-    for (uint32_t step = 0; step < kMaxClientBos; step++) {
-        uint32_t idx = (fFreeSlotHint + step) % kMaxClientBos;
-        if (!fBos[idx].inUse) {
-            fFreeSlotHint = (idx + 1u) % kMaxClientBos;
-            return &fBos[idx];
-        }
-    }
-    return nullptr;
+    if (bo->handle)
+        fBos.handles.remove(bo->handle);
+    fBos.give(bo);
 }
 
 void NativeAdrenoUserClient::publishVa(bool force)
@@ -829,7 +812,7 @@ void NativeAdrenoUserClient::dumpVaLocked(const char *why)
     uint64_t impN[6] = {}, impB[6] = {}, ownN[6] = {}, ownB[6] = {};
     uint64_t dupBos = 0, dupBytes = 0;
     struct Top { uint64_t addr, bytes, n; } top[4] = {};
-    for (uint32_t i = 0; i < kMaxClientBos; i++) {
+    for (uint32_t i = 0; i < fBos.capacity(); i++) {
         const ClientBo &b = fBos[i];
         if (!b.inUse || !b.mapped) continue;
         int k = 0;
@@ -842,7 +825,7 @@ void NativeAdrenoUserClient::dumpVaLocked(const char *why)
             if (fBos[j].inUse && fBos[j].mapped && fBos[j].imported && fBos[j].userAddr == b.userAddr) first = false;
         if (!first) continue;
         uint64_t n = 0, bytes = 0;
-        for (uint32_t j = i; j < kMaxClientBos; j++)
+        for (uint32_t j = i; j < fBos.capacity(); j++)
             if (fBos[j].inUse && fBos[j].mapped && fBos[j].imported && fBos[j].userAddr == b.userAddr) { n++; bytes += fBos[j].bytes; }
         if (n < 2) continue;
         dupBos += n - 1;
@@ -872,14 +855,15 @@ void NativeAdrenoUserClient::dumpVaLocked(const char *why)
 
 void NativeAdrenoUserClient::cleanupAllBos()
 {
-    if (!fLock || !fBos) return;
+    if (!fLock) return;
     const uint64_t cid = fClientId;
-    for (;;) {
+    bool hasPinned = false;
+    for (uint32_t i = 0;;) {
         DetachedBo batch[64];
         uint32_t n = 0u;
-        bool hasPinned = false;
+        if (i == 0u) hasPinned = false;
         IOLockLock(fLock);
-        for (uint32_t i = 0; i < kMaxClientBos; i++) {
+        for (; i < fBos.capacity(); i++) {
             if (!fBos[i].inUse) continue;
             if (fBos[i].pinCount > 0u) {
                 fBos[i].pendingFree = true;
@@ -895,10 +879,11 @@ void NativeAdrenoUserClient::cleanupAllBos()
         IOLockUnlock(fLock);
         for (uint32_t k = 0u; k < n; k++)
             finalizeDetachedBo(batch[k]);
-        if (n == 0u) {
+        if (n == 0u) { // the whole table was looked at
             if (!hasPinned)
                 break;
             IOSleep(1);
+            i = 0u;
         }
     }
     x1eGpuFlushPendingTlb();
@@ -970,18 +955,12 @@ void NativeAdrenoUserClient::releaseClientStorage()
 {
     if (fSliceIdx && gSliceLock) {
         IOLockLock(gSliceLock);
-        gSliceBitmap &= ~(1ULL << (fSliceIdx - 1u));
+        gSliceBitmap &= ~(1ULL << (fSliceIdx - 1u) | fGrowSlices);
         IOLockUnlock(gSliceLock);
         fSliceIdx = 0;
+        fGrowSlices = 0;
     }
-    if (fBos) {
-        IOFree(fBos, sizeof(ClientBo) * kMaxClientBos);
-        fBos = nullptr;
-    }
-    if (fHandleIndex) {
-        IOFree(fHandleIndex, sizeof(X1EHandleIndex));
-        fHandleIndex = nullptr;
-    }
+    fBos.destroy();
     if (fLock) {
         IOLockFree(fLock);
         fLock = nullptr;
@@ -998,23 +977,16 @@ IOReturn NativeAdrenoUserClient::clientClose()
 ClientBo *NativeAdrenoUserClient::findBoLocked(uint64_t handle)
 {
     if (!handle) return nullptr;
-    if (fHandleIndex) {
-        const uint32_t idx = fHandleIndex->find(handle);
-        if (idx < kMaxClientBos && fBos[idx].inUse && !fBos[idx].pendingFree && fBos[idx].handle == handle)
-            return &fBos[idx];
-        return nullptr;
-    }
-    for (uint32_t i = 0; i < kMaxClientBos; i++) {
-        if (fBos[i].inUse && !fBos[i].pendingFree && fBos[i].handle == handle)
-            return &fBos[i];
-    }
+    const uint32_t idx = fBos.handles.find(handle);
+    if (idx < fBos.capacity() && fBos[idx].inUse && !fBos[idx].pendingFree && fBos[idx].handle == handle)
+        return &fBos[idx];
     return nullptr;
 }
 
 ClientBo *NativeAdrenoUserClient::findBoByTokenLocked(uint32_t token)
 {
     if (!token) return nullptr;
-    for (uint32_t i = 0; i < kMaxClientBos; i++) {
+    for (uint32_t i = 0; i < fBos.capacity(); i++) {
         if (fBos[i].inUse && fBos[i].cpuToken == token)
             return &fBos[i];
     }
@@ -1249,7 +1221,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         }
 
         IOLockLock(fLock);
-        ClientBo *slot = allocBoSlotLocked();
+        ClientBo *slot = fBos.take();
         if (!slot) {
             IOLockUnlock(fLock);
             if (gotContig2m)
@@ -1258,15 +1230,12 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
             bmd->release();
             return kIOReturnNoResources;
         }
-        memset(slot, 0, sizeof(*slot));
-        slot->inUse      = true;
         slot->contig2m   = gotContig2m;
         slot->handle     = fNextHandle++;
         slot->bytes      = in->bytes;
         slot->allocBytes = allocBytes;
         slot->md         = bmd;
-        if (fHandleIndex)
-            fHandleIndex->insert(slot->handle, static_cast<uint32_t>(slot - fBos));
+        fBos.handles.insert(slot->handle, fBos.indexOf(slot));
         out->handle  = slot->handle;
         IOLockUnlock(fLock);
         __atomic_fetch_add(&gLiveAllocBytes, in->bytes, __ATOMIC_RELAXED);
@@ -1310,14 +1279,12 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
             __atomic_fetch_add(&gImportsNotHeld, 1ULL, __ATOMIC_RELAXED);
 
         IOLockLock(fLock);
-        ClientBo *slot = allocBoSlotLocked();
+        ClientBo *slot = fBos.take();
         if (!slot) {
             IOLockUnlock(fLock);
             x1eGpuUnpin({imd, readOnly, hold, nullptr});
             return kIOReturnNoResources;
         }
-        memset(slot, 0, sizeof(*slot));
-        slot->inUse    = true;
         slot->imported = true;
         slot->readOnly = readOnly;
         slot->handle   = fNextHandle++;
@@ -1325,12 +1292,45 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         slot->userAddr = in->address;
         slot->md       = imd;
         slot->hold     = hold;
-        if (fHandleIndex)
-            fHandleIndex->insert(slot->handle, static_cast<uint32_t>(slot - fBos));
+        fBos.handles.insert(slot->handle, fBos.indexOf(slot));
         out->handle    = slot->handle;
         IOLockUnlock(fLock);
         __atomic_fetch_add(&gPerfImports, 1, __ATOMIC_RELAXED);
         args->structureOutputSize = sizeof(*out);
+        return kIOReturnSuccess;
+    }
+
+    // A game may need more than one slice. New clients take the lowest free slice, so this takes up to three in a row
+    // from the top, and leaves eight for others.
+    case NativeAdrenoMethodGrowVa: {
+        if (args->structureOutputSize < 2 * sizeof(uint64_t) || !args->structureOutput) return kIOReturnBadArgument;
+        auto *out = static_cast<uint64_t *>(args->structureOutput);
+        IOLockLock(gSliceLock);
+        if (!fGrowSlices) {
+            const uint32_t spare = kMaxSlices - static_cast<uint32_t>(__builtin_popcountll(gSliceBitmap));
+            for (uint32_t n = 3; n && !fGrowSlices; n--) {
+                if (spare < n + 8u) continue;
+                const uint64_t run = (1ULL << n) - 1ULL;
+                for (int at = static_cast<int>(kMaxSlices - n); at >= 0; at--) {
+                    if (gSliceBitmap & (run << at)) continue;
+                    fGrowSlices = run << at;
+                    gSliceBitmap |= fGrowSlices;
+                    __atomic_store_n(&fGrowStart, (static_cast<uint64_t>(at) + 1ULL) * gSliceBytes, __ATOMIC_RELEASE);
+                    __atomic_store_n(&fGrowSize, n * gSliceBytes, __ATOMIC_RELEASE);
+                    break;
+                }
+            }
+        } else {
+            IOLockUnlock(gSliceLock);
+            return kIOReturnNoSpace; // once
+        }
+        IOLockUnlock(gSliceLock);
+        if (!fGrowSize) return kIOReturnNoSpace;
+        IOLog("[x1e-gpu] client filled its %llu GiB, %llu GiB more\n", (unsigned long long)(fVaSize >> 30),
+              (unsigned long long)(fGrowSize >> 30));
+        out[0] = fGrowStart;
+        out[1] = fGrowSize;
+        args->structureOutputSize = 2 * sizeof(uint64_t);
         return kIOReturnSuccess;
     }
 
@@ -1340,7 +1340,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
             return kIOReturnBadArgument;
         const auto *in = static_cast<const NativeAdrenoAbiBoMap *>(args->structureInput);
         auto *out = static_cast<NativeAdrenoAbiBoMapReply *>(args->structureOutput);
-        if (in->iova < fVaStart || in->iova >= fVaStart + fVaSize || (in->iova & 4095ULL))
+        if (!(in->iova - fVaStart < fVaSize || in->iova - fGrowStart < fGrowSize) || (in->iova & 4095ULL))
             return kIOReturnBadArgument;
 
         IOLockLock(fLock);
@@ -1349,7 +1349,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
             IOLockUnlock(fLock);
             return kIOReturnNotFound;
         }
-        const uint32_t slotIdx = static_cast<uint32_t>(bo - fBos);
+        const uint32_t slotIdx = fBos.indexOf(bo);
         bo->pinCount++;
         IOMemoryDescriptor *md = bo->md;
         const uint64_t bytes = bo->bytes;
@@ -1418,7 +1418,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
                 __atomic_store_n(&fMappedPeak, fMappedBytes, __ATOMIC_RELAXED);
                 fPeakImported = fMappedImported;
             }
-            if (fMappedBytes >= fVaSize - fVaSize / 4)
+            if (fMappedBytes >= (fVaSize + fGrowSize) / 4 * 3)
                 dumpVaLocked("75%");
         } else {
             oldBytes = 0ULL;
@@ -1453,8 +1453,8 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         ClientBo *bo = findBoLocked(in->handle);
         if (bo) {
             found = true;
-            if (fHandleIndex && bo->handle)
-                fHandleIndex->remove(bo->handle);
+            if (bo->handle)
+                fBos.handles.remove(bo->handle);
             bo->handle = 0;
             bo->pendingFree = true;
             if (bo->pinCount == 0u) {
@@ -1882,7 +1882,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
                 if (firstPa && (firstPa & 0xFFFULL) == 0ULL) {
                     md = bo->md;
                     md->retain();
-                    slotIdx = static_cast<uint32_t>(bo - fBos);
+                    slotIdx = fBos.indexOf(bo);
                     bo->pinCount++;
                     pinned = true;
                 }
@@ -2019,6 +2019,15 @@ static int sysctl_x1e_surface_sync_stats(struct sysctl_oid *, void *, int, struc
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_sync_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, sysctl_x1e_surface_sync_stats, "A", "CPU users of IOSurfaces that waited for the GPU");
+
+static int sysctl_x1e_gpu_hang(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const uint8_t *data = nullptr;
+    const uint32_t bytes = x1eGpuGetHang(&data);
+    return SYSCTL_OUT(req, data, bytes);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_hang, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, sysctl_x1e_gpu_hang, "S", "commands and registers of the last GPU hang");
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_max_opp,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -2405,6 +2414,7 @@ void x1eAdrenoServicePublish()
     if (!gGpuSysctlsRegistered) {
         sysctl_register_oid(&sysctl__debug_x1e_gpu_opp_lock);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_max_opp);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_hang);
         sysctl_register_oid(&sysctl__debug_x1e_frame_hold);
         sysctl_register_oid(&sysctl__debug_x1e_surface_sync);
         sysctl_register_oid(&sysctl__debug_x1e_surface_sync_stats);

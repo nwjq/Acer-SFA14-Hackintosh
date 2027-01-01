@@ -37,6 +37,7 @@ enum {
     NativeAdrenoMethodBindScanoutUbwc = 22,
     NativeAdrenoMethodFrameHold = 23,
     NativeAdrenoMethodBindSurface = 24,
+    NativeAdrenoMethodGrowVa = 25, // no input, replies with the start and size of a second address range
     NativeAdrenoAbiMaxManifestAccesses = 40,
     NativeAdrenoAbiMaxManifestFlexBuffers = 32,
     NativeAdrenoAbiMaxManifestFlexAccesses = 160,

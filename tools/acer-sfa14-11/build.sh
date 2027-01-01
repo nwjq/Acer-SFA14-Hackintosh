@@ -70,6 +70,8 @@ clang++ -std=c++17 tools/stage1-kc/native-gpu/test_frame_hold.cpp -o "$out/test-
 "$out/test-frame-hold"
 clang++ -std=c++17 tools/stage1-kc/native-gpu/test_client_drain.cpp -o "$out/test-client-drain"
 "$out/test-client-drain"
+clang++ -std=c++17 tools/stage1-kc/native-gpu/test_bo_table.cpp -o "$out/test-bo-table"
+"$out/test-bo-table"
 clang++ -std=c++17 tools/stage1-kc/native-gpu/test_scanout_fences.cpp -o "$out/test-scanout-fences"
 "$out/test-scanout-fences"
 clang++ -std=c++17 tools/stage1-kc/native-gpu/test_surface_sync.cpp -o "$out/test-surface-sync"

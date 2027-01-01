@@ -313,7 +313,7 @@ struct GpuPtArena {
     IOBufferMemoryDescriptor *md = nullptr;
     IOMemoryMap *ncMap = nullptr;
     uint64_t *base = nullptr;
-    uint64_t pagePhys[MaxPages];
+    uint64_t *pagePhys = nullptr; // heap-allocated too
     int16_t *hashIdx = nullptr; // heap-allocated in init() to keep kext __DATA compact
     uint32_t used = 0;
     uint64_t l2Blocks = 0;
@@ -339,6 +339,8 @@ struct GpuPtArena {
         if (!ncMap) return false;
         base = reinterpret_cast<uint64_t *>(ncMap->getVirtualAddress());
         memset(base, 0, MaxPages * 4096u);
+        if (!pagePhys) pagePhys = static_cast<uint64_t *>(IOMallocData(MaxPages * sizeof(uint64_t)));
+        if (!pagePhys) return false;
         if (!hashIdx)
             hashIdx = static_cast<int16_t *>(IOMallocData(kHashCap * sizeof(int16_t)));
         if (hashIdx) {
@@ -411,7 +413,7 @@ struct GpuPtArena {
 
 struct CpState {
     GpuPtArena<32>   kernPt;   // TTBR1: kernel SQE / Rings[2] / Memptrs[2] / Pwrup / Scratch / SmmuInfo[2] / PreemptRec[2]
-    x1e_gpu_pt::ClientArena<GpuPtArena<8192>, 8192> clientPt; // TTBR0: client BOs (up to ~16 GiB mapped across clients; 2026-12-04: was 4096, slices grew to 4 GiB)
+    x1e_gpu_pt::ClientArena<GpuPtArena<16384>, 16384> clientPt; // TTBR0: client BOs (up to ~32 GiB mapped across clients; 2026-12-04: was 4096, slices grew to 4 GiB)
     GpuBuf sqe, ring[2], memptrs[2], pwrup, scratch, smmuInfo[2], preemptRec[2];
     volatile uint32_t *smmu = nullptr;
     volatile uint32_t *gpu  = nullptr;
@@ -1004,12 +1006,12 @@ static bool setupGpuSmmuCb0(volatile uint32_t *smmu, bool allocPreempt)
 {
     const bool ptWb = (__atomic_load_n(&gX1EGpuPtWb, __ATOMIC_ACQUIRE) != 0);
     // CPU-only scratch has the same lifetime as the boot GPU arena. Keep
-    // the 48 KiB workspace out of the fixed-size KC __DATA segment.
+    // the 96 KiB workspace out of the fixed-size KC __DATA segment.
     if (!gCp.clientPt.idle) {
-        auto *workspace = static_cast<uint32_t *>(IOMallocZero(8192u * (sizeof(uint32_t) + sizeof(uint16_t))));
+        auto *workspace = static_cast<uint32_t *>(IOMallocZero(16384u * (sizeof(uint32_t) + sizeof(uint16_t))));
         if (!workspace) return false;
         gCp.clientPt.owner = workspace;
-        gCp.clientPt.idle = reinterpret_cast<uint16_t *>(workspace + 8192u);
+        gCp.clientPt.idle = reinterpret_cast<uint16_t *>(workspace + 16384u);
     }
     gCp.clientPt.count = 0;
     if (!gCp.kernPt.init(ptWb) || !gCp.clientPt.init(ptWb)) {
@@ -1622,6 +1624,73 @@ static void haltGpuLocked(bool keepIfpc)
     }
 }
 
+// What the GPU was executing when it hung, for `sysctl -b debug.x1e_gpu_hang`: registers, the last 4 KiB of the ring and
+// the command buffers from their start. CP_IBn_REM_SIZE counts back from the end, whose place the ring has. The last hang stays.
+static uint8_t *gX1EGpuHang;
+static uint32_t gX1EGpuHangBytes;
+static constexpr uint32_t kHangHeader = 8192u, kHangRing = 4096u, kHangIb[2] = {4u << 20, 1u << 20};
+
+// Reads client memory through the page tables. The app may be gone, its pages stay mapped until the work has retired.
+static uint32_t readGpuMemoryLocked(uint64_t va, uint8_t *to, uint32_t bytes)
+{
+    uint32_t done = 0;
+    while (done < bytes) {
+        const uint64_t at = va + done;
+        if (at >> 39) break;
+        uint64_t *table = gCp.clientPt.pageVa(0);
+        uint64_t pa = 0;
+        for (unsigned shift = 30; ; shift -= 9) {
+            const uint64_t e = table[(at >> shift) & 511u];
+            if ((e & 1u) == 0) return done;
+            if (shift == 12 || (e & 3u) == 1u) {
+                const uint64_t mask = (1ULL << shift) - 1ULL;
+                pa = (e & x1e_gpu_pt::kAddrMask48 & ~mask) | (at & mask);
+                break;
+            }
+            const int next = gCp.clientPt.findPageByPhys(e & x1e_gpu_pt::kAddrMask48);
+            if (next <= 0) return done;
+            table = gCp.clientPt.pageVa(next);
+        }
+        uint32_t n = 4096u - static_cast<uint32_t>(at & 4095u);
+        if (n > bytes - done) n = bytes - done;
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, n, kIODirectionInOut);
+        const bool ok = md && md->readBytes(0, to + done, n) == n;
+        OSSafeReleaseNULL(md);
+        if (!ok) break;
+        done += n;
+    }
+    return done;
+}
+
+static void keepHangLocked(volatile uint32_t *gpu, uint64_t fault)
+{
+    if (!gX1EGpuHang) gX1EGpuHang = static_cast<uint8_t *>(IOMallocData(kHangHeader + kHangRing + kHangIb[0] + kHangIb[1]));
+    if (!gX1EGpuHang) return;
+    bzero(gX1EGpuHang, kHangHeader);
+    auto *h = reinterpret_cast<uint32_t *>(gX1EGpuHang);
+    uint32_t at = kHangHeader;
+    const unsigned ring = gCp.preempt.loadedRing & 1u;
+    const uint32_t rptr = gpuRd(gpu, kRegCpRbRptr), words = gCp.ring[ring].bytes / 4u;
+    for (uint32_t i = 0; i < kHangRing / 4u; i++, at += 4u)  // ends at the read pointer
+        *reinterpret_cast<uint32_t *>(gX1EGpuHang + at) = gCp.ring[ring].cpu[(rptr + words - kHangRing / 4u + i) % words];
+    for (unsigned ib = 0; ib < 2u; ib++) {
+        const uint32_t r = 0x928u + 3u * ib;
+        const uint64_t base = gpuRd(gpu, r) | static_cast<uint64_t>(gpuRd(gpu, r + 1u)) << 32;
+        const uint32_t n = readGpuMemoryLocked(base, gX1EGpuHang + at, kHangIb[ib]);
+        h[1 + ib * 6] = static_cast<uint32_t>(base); h[2 + ib * 6] = static_cast<uint32_t>(base >> 32);
+        h[3 + ib * 6] = gpuRd(gpu, r + 2u); h[6 + ib * 6] = n;
+        at += n;
+    }
+    h[13] = static_cast<uint32_t>(fault); h[14] = static_cast<uint32_t>(fault >> 32); h[15] = static_cast<uint32_t>(gCp.recoveries);
+    static const uint16_t ranges[][2] = {{0x200, 0x40}, {0x800, 0x40}, {0x8a0, 0x10}, {0x908, 0x40}, {0x928, 0x10}, {0xc00, 0x40}, {0xe10, 0x30}};
+    uint32_t w = 16;
+    for (const auto &r : ranges) for (uint32_t i = 0; i < r[1]; i++) { h[w++] = r[0] + i; h[w++] = gpuRd(gpu, r[0] + i); }
+    gpuWr(gpu, 0x90au, 0u);
+    for (uint32_t i = 0; i < 0x100u; i++) { h[w++] = 0x10000u + i; h[w++] = gpuRd(gpu, 0x90bu); } // draw states
+    h[0] = at;
+    __atomic_store_n(&gX1EGpuHangBytes, at, __ATOMIC_RELEASE);
+}
+
 // After a hang the GPU goes through a cut of its power and the wake that follows every sleep. Page tables, buffers and
 // queues stay. What was submitted counts as done from then on, and an app that waits for it is told, see fenceResult().
 // Caller must hold gCp.lock.
@@ -1651,6 +1720,8 @@ static bool recoverHungGpuLocked(const char *reason)
                   reg(kRegRbbmStatus), reg(kRegRbbmStatus3), reg(kRegRbbmInt0Status), reg(kRegCpHwFault),
                   rd32(smmu, gCp.cb0Off + 0x58u), static_cast<unsigned long long>(far), rd32(smmu, gCp.cb0Off + 0x68u), gx.on);
         }
+        if (!attempt && x1eGmuIsGxPowered())
+            keepHangLocked(gpu, rd32(smmu, gCp.cb0Off + 0x60u) | (static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x64u)) << 32));
         // An app that hangs the GPU is no reason to stop saving power. The firmware not answering, or no end of hangs, is.
         haltGpuLocked(gx.on && gCp.recoveries < 3u);
         ok = x1eGmuCutPower() && wakeOnceLocked();
@@ -3324,6 +3395,13 @@ bool x1eGpuGetScanoutUbwcEnabled()
     return __atomic_load_n(&gCp.scanoutUbwcFlag, __ATOMIC_RELAXED) != 0u;
 }
 
+uint32_t x1eGpuGetHang(const uint8_t **out)
+{
+    const uint32_t bytes = __atomic_load_n(&gX1EGpuHangBytes, __ATOMIC_ACQUIRE);
+    *out = gX1EGpuHang;
+    return bytes;
+}
+
 void x1eGpuGetPtStats(uint32_t *outUsed, uint32_t *outMax, uint64_t *outL2Blocks)
 {
     if (gCp.ptLock)
@@ -3331,7 +3409,7 @@ void x1eGpuGetPtStats(uint32_t *outUsed, uint32_t *outMax, uint64_t *outL2Blocks
     if (outUsed)
         *outUsed = gCp.clientPt.inUse();
     if (outMax)
-        *outMax = 8192u;
+        *outMax = 16384u;
     if (outL2Blocks)
         *outL2Blocks = gCp.clientPt.l2Blocks;
     if (gCp.ptLock)
