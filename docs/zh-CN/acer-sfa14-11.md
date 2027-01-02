@@ -12,6 +12,13 @@
 
 下文按日期和[验收编号](../../MILESTONES.md#逐项验收)保留实测依据。相同项目先看最近的记录。
 
+### 1 月 2 日，系统报告只列一块显卡
+
+- **现象。** 系统报告的“图形卡／显示器”里有两块显卡。先以为是处理器和显卡名字不同，改成同名后仍是两条。
+- **原因。** 系统报告列出名字能匹配 `sgx`、带 `AAPL,phandle` 和子设备的每个服务，`AppleARMIODevice` 的 `device_type` 也算名字。加速器自己叫 `sgx`，1 月 1 日为虚幻引擎加的占位设备 `device_type` 也是 `sgx`，于是列了两次。
+- **修改。** 照真 Mac 的结构，只有占位设备叫 `sgx`，加速器叫 `AGXAccelerator`，挂在它下面。为系统报告加的假子设备已删除。按用户选择，显卡保留与处理器相同的名字 Snapdragon X Elite (X1E-78-100)，不再显示 Qualcomm Adreno X1-85。
+- **验证。** 内核 m736 上系统报告只有一条。按虚幻引擎的找法能找到加速器，Metal 计算结果正确。还没有实际打开《异环》。
+
 ### 1 月 2 日，NPU 服务合入上游修正，空闲内存从 191 MB 降到 15 MB
 
 - **合入。** 上游 [#243](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/243)、[#248](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/248)：矩阵乘法在某些尺寸下算错、1024³ 让 NPU 停止响应、系统模型被拒、更新服务后识别为空，以及照片文字搜索所需的算子。
