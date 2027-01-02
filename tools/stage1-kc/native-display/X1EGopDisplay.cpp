@@ -148,6 +148,9 @@ extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <kern/thread_call.h>
+#include <machine/machine_routines.h>
+#include <arm/thread.h>
+#include "X1EThreadLoad.h"
 
 extern "C" void proc_selfname(char *, int);
 
@@ -2351,6 +2354,129 @@ static void x1eUseCores(uint32_t cores, bool quick = false)
     IOLockUnlock(gX1ECpuFreqLock);
 }
 
+static_assert(sizeof(x1e_load::ThreadLoad) <= sizeof(perfcontrol_state));
+static x1e_load::Tracker gX1EThreadLoad;
+static x1e_load::Gate gX1EThreadGate;
+static int gX1EThreadEnabled = 1;
+static bool gX1EThreadOnline;
+
+static x1e_load::ThreadLoad *x1eThreadState(perfcontrol_thread_data *thread)
+{
+    return thread->perfctl_class == PERFCONTROL_CLASS_IDLE ? nullptr :
+        static_cast<x1e_load::ThreadLoad *>(thread->perfctl_state);
+}
+
+static void x1eThreadSwitch(perfcontrol_event, uint32_t cpu, uint64_t time, uint32_t,
+                            perfcontrol_thread_data *off, perfcontrol_thread_data *on,
+                            perfcontrol_cpu_counters *, uint64_t *)
+{
+    x1e_load::CallbackScope scope(gX1EThreadGate);
+    if (!scope.admitted || cpu >= 12) return;
+    gX1EThreadLoad.update(cpu, time, x1eThreadState(off), x1eThreadState(on),
+                         __atomic_load_n(&gX1EClusterCurKhz[cpu >> 2], __ATOMIC_RELAXED));
+}
+
+static void x1eThreadUpdate(perfcontrol_event event, uint32_t cpu, uint64_t time, uint32_t,
+                            perfcontrol_thread_data *thread, uint64_t *)
+{
+    // Attribute and group updates need not describe the running thread.
+    if (event != QUANTUM_EXPIRY) return;
+    x1eThreadSwitch(event, cpu, time, 0, thread, thread, nullptr, nullptr);
+}
+
+// Serialize registration with other control paths. Callouts never take this lock.
+static void x1eSyncThreadLoad()
+{
+    if (!gX1ECpuFreqLock) return;
+    IOLockLock(gX1ECpuFreqLock);
+    static bool installed;
+    const bool enable = __atomic_load_n(&gX1EThreadOnline, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&gX1EThreadEnabled, __ATOMIC_ACQUIRE) &&
+                        !__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) == 3;
+    if (enable && !installed) {
+        sched_perfcontrol_callbacks callbacks = {};
+        callbacks.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_5;
+        callbacks.csw = x1eThreadSwitch;
+        callbacks.state_update = x1eThreadUpdate;
+        uint64_t half;
+        nanoseconds_to_absolutetime(x1e_load::kHalfLifeNs, &half);
+        sched_perfcontrol_register_callbacks(&callbacks, sizeof(x1e_load::ThreadLoad));
+        // XNU takes the event timestamp before dispatch. Reject late calls across restart.
+        gX1EThreadLoad.reset(mach_absolute_time(), half);
+        gX1EThreadGate.open();
+    } else if (!enable && installed) {
+        gX1EThreadGate.close();
+        sched_perfcontrol_register_callbacks(nullptr, 0);
+        while (!gX1EThreadGate.drained()) IOSleep(1);
+    }
+    installed = enable;
+    IOLockUnlock(gX1ECpuFreqLock);
+}
+
+static int x1eThreadSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&gX1EThreadEnabled, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value != 0 && value != 1) return EINVAL;
+    __atomic_store_n(&gX1EThreadEnabled, value, __ATOMIC_RELEASE);
+    x1eSyncThreadLoad();
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_thread, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eThreadSysctl, "I", "Track CPU demand across thread migrations");
+
+struct X1ECpuDecision {
+    uint32_t raw[3], active[3], work[3], cap[3], level[3], frame, recoveryMs, tracked;
+};
+static X1ECpuDecision gX1ECpuDecision;
+
+static int x1eDecisionSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (!gX1ECpuFreqLock) return ENXIO;
+    IOLockLock(gX1ECpuFreqLock);
+    const auto s = gX1ECpuDecision;
+    IOLockUnlock(gX1ECpuFreqLock);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "tracked=0x%x maxU=%u,%u,%u active=%u,%u,%u work_khz=%u,%u,%u "
+             "frame=%u recovery_ms=%u cap=%u,%u,%u level=%u,%u,%u",
+             s.tracked, s.raw[0], s.raw[1], s.raw[2], s.active[0], s.active[1], s.active[2],
+             s.work[0], s.work[1], s.work[2], s.frame, s.recoveryMs,
+             s.cap[0], s.cap[1], s.cap[2], s.level[0], s.level[1], s.level[2]);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_decision, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eDecisionSysctl, "A", "Last cluster governor sample and selected OPPs");
+
+// PERF_DESCRIBE_FASTCHANNEL for LEVEL_SET. Never map the returned addresses.
+static int x1eFastChannelSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (!gX1ECpuFreqLock) return ENXIO;
+    char buf[224];
+    unsigned used = 0;
+    IOLockLock(gX1ECpuFreqLock);
+    if (!gX1ECpuFreqReady || __atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gX1ECpuFreqLock);
+        return EBUSY;
+    }
+    for (unsigned d = 0; d < 3; ++d) {
+        const uint32_t args[] = {d, x1e_cpufreq::kMsgLevelSet};
+        const auto r = x1e_cpufreq::scmiXfer(gX1ECpucpTxBase, gX1EScmiShmemBase, x1e_cpufreq::kProtoPerf,
+                                             0x0b, args, 2, gX1EScmiToken++, x1eAuxDelayUs);
+        const bool bell = r.rx[0] & 1u;
+        const bool valid = !r.rc && r.rxWords >= 5 && (r.rx[2] || r.rx[3]) && r.rx[4] == 4 &&
+                           (!bell || (r.rxWords >= 11 && (r.rx[5] || r.rx[6])));
+        used += snprintf(buf + used, sizeof(buf) - used, "%sc%u rc=%d status=%d valid=%u rate_us=%u db=%u",
+                         d ? " " : "", d, r.rc, r.scmiStatus, unsigned(valid), r.rx[1] & 0xfffffu, unsigned(bell));
+        if (r.rc && r.rc != -6) break;
+    }
+    IOLockUnlock(gX1ECpuFreqLock);
+    return SYSCTL_OUT(req, buf, used + 1);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_fastchannel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eFastChannelSysctl, "A", "SCMI LEVEL_SET fast channel descriptors");
+
 // Frames of the desktop on the built-in panel that came a beat or two late in a 120 Hz stream.
 static uint32_t gX1EFramesLate;
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_frames_late, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, &gX1EFramesLate, 0, sysctl_handle_int, "IU",
@@ -2507,13 +2633,32 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                     top2Cluster = d;
             }
 
+            X1ECpuDecision decision = {};
+            uint32_t peak[3], framePeak[3], frameWork[3];
+            {
+                x1e_load::CallbackScope scope(gX1EThreadGate);
+                for (unsigned d = 0; d < 3; ++d) {
+                    const uint32_t clock = kX1EOppKhz[gX1EClusterHwLvl[d]];
+                    decision.raw[d] = peak[d] = framePeak[d] = maxU[d];
+                    frameWork[d] = clock / 100u * maxU[d];
+                    if (!mode || !scope.admitted || sampleTime <= gX1EThreadLoad.base) continue;
+                    const auto load = gX1EThreadLoad.cluster(d, sampleTime, clock);
+                    if (!load.seen) continue;
+                    decision.tracked |= 1u << d;
+                    // Keep the immediate response to a cold start. A frame already
+                    // has a shared peak window, so feed it the smoothed work alone.
+                    if (peak[d] < load.peak) peak[d] = load.peak;
+                    decision.active[d] = framePeak[d] = load.peak;
+                    decision.work[d] = frameWork[d] = load.khz;
+                }
+            }
             static uint32_t saturatedUs[3];
             static x1e_power::FrameClock frameClock;
             uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
             bool anyChange = false;
             for (uint32_t d = 0; d < 3u; ++d) {
                 const uint64_t fullUs = saturatedUs[d] + elapsedNs / 1000u;
-                saturatedUs[d] = !x1e_power::saturated(maxU[d]) ? 0u : fullUs < 1000000u ? static_cast<uint32_t>(fullUs) : 1000000u;
+                saturatedUs[d] = !x1e_power::saturated(peak[d]) ? 0u : fullUs < 1000000u ? static_cast<uint32_t>(fullUs) : 1000000u;
                 climbing |= mode && saturatedUs[d];
             }
 #if X1E_POWER_LAB
@@ -2523,8 +2668,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             frameClock.high = gX1ELabPace[0] >> 8 ? gX1ELabPace[0] >> 12 & 0xfu : 9u;
 #endif
             const uint32_t late = __atomic_load_n(&gX1EFramesLate, __ATOMIC_RELAXED);
-            uint32_t frameL = mode ? frameClock.step(mode, kX1EOppKhz, nextL, maxU, saturatedUs, animBoost, uiActive,
-                                                     elapsedNs, late) : 0u;
+            uint32_t frameL = mode ? frameClock.step(mode, kX1EOppKhz, nextL, framePeak, saturatedUs, animBoost, uiActive,
+                                                     elapsedNs, late, decision.tracked ? frameWork : nullptr) : 0u;
 #if X1E_POWER_LAB
             if (gX1ELabPace[0] == 1u) frameL = 0u;
 #endif
@@ -2532,8 +2677,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 uint32_t curL = gX1EClusterHwLvl[d];
                 const bool paced = frameL && saturatedUs[d] < x1e_power::FrameClock::longUs;
                 uint32_t wantL = paced ? frameL : mode ?
-                    x1e_power::cpuLevel(mode, kX1EOppKhz, curL, maxU[d], sumU[d],
-                                        d == top1Cluster, inputBoost, animBoost, saturatedUs[d]) :
+                    x1e_power::cpuLevel(mode, kX1EOppKhz, curL, peak[d], sumU[d],
+                                        d == top1Cluster, inputBoost, animBoost, saturatedUs[d], decision.work[d]) :
                     x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
                                         inputBoost, animBoost, top1Cluster, top2Cluster);
                 uint32_t cap = budget.limit(mode, d == top1Cluster);
@@ -2583,8 +2728,17 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 } else {
                     gX1EClusterDownDiv[d] = 0u;
                 }
+                decision.cap[d] = cap;
+                decision.level[d] = nextL[d];
                 if (nextL[d] != curL)
                     anyChange = true;
+            }
+            decision.frame = frameL;
+            decision.recoveryMs = uint32_t(frameClock.recoveryNs / 1000000u);
+            if (gX1ECpuFreqLock) {
+                IOLockLock(gX1ECpuFreqLock);
+                gX1ECpuDecision = decision;
+                IOLockUnlock(gX1ECpuFreqLock);
             }
             if (anyChange && gX1ECpuFreqReady) {
                 (void)x1eCpuFreqSetClusterLevels(nextL, false);
@@ -2694,6 +2848,7 @@ static int x1eCpuFreqGovSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
             thread_call_enter_delayed(gX1ECpuGovCall, dl);
         }
     }
+    x1eSyncThreadLoad();
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_gov, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -5639,6 +5794,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         x1eUseCores(x1e_power::CoreSpan::all);
         if (gX1ECpuFreqReady)
             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[x1e_power::cpuFloor]);
+        x1eSyncThreadLoad();
         if (messageArgument)
             acknowledgeSleepWakeNotification(messageArgument);
         return kIOReturnSuccess;
@@ -5650,6 +5806,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         const int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
         if (gX1ECpuFreqReady && gov >= 1)
             (void)x1eCpuFreqSetAllClustersKhz(gov == 2 ? gX1ECpuMaxKhz : 2515200u);
+        x1eSyncThreadLoad();
         x1eUsbPhyStandby(false);
 #if X1E_POWER_LAB
         if (gX1ELabLid) --gX1ELabLid;
@@ -5766,6 +5923,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_probe);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_gov);
+    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_thread);
+    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_decision);
+    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_fastchannel);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_max_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_clusters);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c0_khz);
@@ -5909,6 +6069,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
             }
         }
     }
+    __atomic_store_n(&gX1EThreadOnline, true, __ATOMIC_RELEASE);
+    x1eSyncThreadLoad();
     {
         uint32_t mlMode = 0u;
         PE_parse_boot_argn("x1e-memlat", &mlMode, sizeof(mlMode));
@@ -6221,6 +6383,11 @@ void XnuDisplay::stop(IOService *provider)
         if (gX1ECursorSysctlCall)
             thread_call_cancel_wait(gX1ECursorSysctlCall);
         if (gX1ECursorSysctlsRegistered) {
+            __atomic_store_n(&gX1EThreadOnline, false, __ATOMIC_RELEASE);
+            x1eSyncThreadLoad();
+            sysctl_unregister_oid(&sysctl__debug_x1e_cpufreq_thread);
+            sysctl_unregister_oid(&sysctl__debug_x1e_cpufreq_decision);
+            sysctl_unregister_oid(&sysctl__debug_x1e_cpufreq_fastchannel);
             sysctl_unregister_oid(&sysctl__debug_x1e_cursor_model);
             sysctl_unregister_oid(&sysctl__debug_x1e_cursor_test);
             sysctl_unregister_oid(&sysctl__debug_x1e_cursor_regs);

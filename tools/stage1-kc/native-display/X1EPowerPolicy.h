@@ -103,7 +103,7 @@ struct FrameBeat {
 inline bool saturated(uint32_t peak) { return peak >= 85u; }
 inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current,
                          uint32_t peak, uint32_t sum, bool first,
-                         bool input, bool animation, uint32_t runUs)
+                         bool input, bool animation, uint32_t runUs, uint32_t workKhz = 0)
 {
     const bool eco = mode == saver;
     // Only a sustained busy core can use the saver burst. CpuBudget
@@ -120,7 +120,9 @@ inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current
     // so step down until the load is seen at a moderate clock. Work that does
     // need more saturates the core there and climbs again below.
     const uint32_t margin = eco ? 135u : khz[current] > 1500000u ? 110u : 135u;
-    const uint64_t need = (uint64_t)khz[current] * peak * margin / 10000u;
+    const uint64_t measured = uint64_t(khz[current]) * peak;
+    const uint64_t carried = uint64_t(workKhz) * 100;
+    const uint64_t need = (measured > carried ? measured : carried) * margin / 10000u;
     uint32_t level = cpuFloor;
     while (level < cap && khz[level] < need)
         ++level;
@@ -156,7 +158,8 @@ struct FrameClock {
 
     // The level for all clusters, 0 without frames. animation: frames keep coming, frame: there was one since the last call.
     uint32_t step(uint32_t mode, const uint32_t khz[13], const uint32_t current[3], const uint32_t peak[3],
-                  const uint32_t runUs[3], bool animation, bool frame, uint64_t elapsedNs, uint32_t lateFrames = 0)
+                  const uint32_t runUs[3], bool animation, bool frame, uint64_t elapsedNs, uint32_t lateFrames = 0,
+                  const uint32_t *workKhz = nullptr)
     {
         // A missed refresh in a fast desktop animation can mean that the
         // 2.19 GHz saver ceiling is too low. Allow one more step while the
@@ -177,7 +180,9 @@ struct FrameClock {
         uint32_t most = 0;
         for (unsigned c = 0; c < 3; ++c) { // a full core hides how much more it wanted
             if (runUs[c] >= longUs) continue;
-            const uint32_t u = khz[current[c]] / 100u * (saturated(peak[c]) ? 125u : peak[c]);
+            uint32_t u = workKhz ? workKhz[c] : khz[current[c]] / 100u * peak[c];
+            const uint32_t full = khz[current[c]] / 100u * 125u;
+            if (saturated(peak[c]) && u < full) u = full;
             if (most < u) most = u;
         }
         used[at++ % samples] = most;
