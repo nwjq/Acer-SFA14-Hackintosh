@@ -33,7 +33,7 @@ Chrome 每遇到一个毛玻璃元素，就把它所在的整层重画一遍，�
 - **着色器缓存。** 只有会受益的片段着色器重新编译，其他旧缓存照用，因此大部分旧着色器要等下次编译才用上新的分支写法。
 - **试过不行的。** 用 16 位浮点清 D16 深度图会挂住显卡，硬件只接受 32 位浮点。试验中显卡复位 5 次，都自动恢复。
 - **还差的。** 每帧约 9 毫秒，超过 120 帧需要的 8.3 毫秒。剩下的主要是 Chrome 重复叠加完全透明的层。窗口高度不是 4 的倍数时，第一遍不能在片上内存里画。
-- **测试。** [draw_parameters](../../tools/stage4-native-metal/probes/draw_parameters.mm)、[partial_depth_clear](../../tools/stage4-native-metal/probes/partial_depth_clear.mm)、[window_passes](../../tools/stage4-native-metal/probes/window_passes.mm)，共 51 项，两台机器都全过。全量回归没有跑完：第一次停在 `argument_buffers`，因为显卡改名后测试认不出宏碁，少跑一项，已改正并单独补测通过。第二次跑到深度和视图类测试后由用户叫停，到那里没有失败，之后的光线追踪、分块着色和随机绘制等没有用这一版跑。驱动 SHA-256 以 `3ac8fe2c` 开头。
+- **测试。** [draw_parameters](../../tools/stage4-native-metal/probes/draw_parameters.mm)、[partial_depth_clear](../../tools/stage4-native-metal/probes/partial_depth_clear.mm)、[window_passes](../../tools/stage4-native-metal/probes/window_passes.mm)，共 51 项，两台机器都全过。全量回归没有跑完：第一次停在 `argument_buffers`，因为显卡改名后测试认不出宏碁，少跑一项，已改正并单独补测通过。第二次由用户叫停，跑过的部分没有失败。随机绘制、分块着色的多遍组合、着色器循环等约 50 个程序没有用这一版跑。驱动 SHA-256 以 `3ac8fe2c` 开头。
 
 ### 1 月 2 日，处理器频率跟着线程走
 
