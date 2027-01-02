@@ -48,10 +48,6 @@ private:
 	uint64_t fLastAllocBytes = 0xFFFFFFFFFFFFFFFFULL;
 };
 
-class X1EAcceleratorChild : public IOService {
-	OSDeclareDefaultStructors(X1EAcceleratorChild)
-};
-
 // OpenGL windows (X1EGlSurface.h). One connection per window surface, plus the Metal driver's own.
 static IOLock *gGlLock;
 static x1e_gl::Table gGlSurfaces;
@@ -80,7 +76,6 @@ private:
 };
 
 OSDefineMetaClassAndStructors(X1EGlSurfaceClient, IOUserClient)
-OSDefineMetaClassAndStructors(X1EAcceleratorChild, IOService)
 OSDefineMetaClassAndStructors(XnuCpuMetalAccelerator, IOAccelerator)
 
 static void publishPerfStats(IOService *svc, uint32_t utilPct, uint64_t allocBytes)
@@ -103,14 +98,17 @@ static void publishPerfStats(IOService *svc, uint32_t utilPct, uint64_t allocByt
 
 // Unreal Engine does not ask Metal which GPUs there are. It looks for an AppleARMIODevice whose device_type is "sgx" and takes
 // the IOAccelerator below it, then reads the first entry of the list without checking that there is one. So games crash at
-// start if the GPU hangs elsewhere. This is an empty device of that class, with the accelerator as its second parent. It has
-// no name that a driver matches, so nothing asks it for registers or clocks.
+// start if the GPU hangs elsewhere. This is an empty device of that class, with the accelerator as its second parent.
+// System Information lists every service that the name "sgx" matches, which for this class covers device_type as well, if it
+// has a child and an "AAPL,phandle". So this one alone is "sgx", as on a Mac, and not the accelerator.
 static void publishAppleNub(IOService *accelerator, IOService *provider)
 {
 	OSObject *object = OSMetaClass::allocClassWithName("AppleARMIODevice");
 	IOService *nub = OSDynamicCast(IOService, object);
 	if (nub && nub->init()) {
-		nub->setName("x1e-gpu");
+		nub->setName("sgx");
+		uint32_t phandle = 0x58475055u; // 'XGPU'
+		nub->setProperty("AAPL,phandle", &phandle, sizeof(phandle));
 		char type[] = "sgx";
 		nub->setProperty("device_type", type, sizeof(type));
 		if (nub->attach(provider)) {
@@ -125,13 +123,7 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 {
 	if (!IOService::start(provider)) return false;
 	if (!gGlLock) gGlLock = IOLockAlloc();
-	// System Information (SPDisplaysReporter) discovers Apple Silicon GPUs via IOServiceNameMatching("sgx") and
-	// requires an "AAPL,phandle" OSData property plus "model" and "gpu-core-count" on that service. Naming this
-	// IOAccelerator "sgx" satisfies SPDisplaysReporter and aligns MTLDevice.registryID directly with the GPU node
-	// so Metal family support and online CGS displays are populated under Graphics/Displays.
-	setName("sgx");
-	uint32_t phandle = 0x58475055u; // 'XGPU'
-	setProperty("AAPL,phandle", &phandle, sizeof(phandle));
+	setName("AGXAccelerator");
 	uint32_t useNativeMetal = 0;
 	PE_parse_boot_argn("x1e-native-metal", &useNativeMetal, sizeof(useNativeMetal));
 	if (useNativeMetal) {
@@ -180,20 +172,7 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 	publishPerfStats(this, 0xFFFFFFFFu, 0);
 	registerService();
 	publishAppleNub(this, provider);
-	// SPDisplaysReporter (macOS 27) checks IORegistryEntryGetChildEntry(sgx, "IOService") == 0
-	// before accepting an "sgx" GPU node into System Information -> Graphics/Displays.
-	// Attach a lightweight child IOService so SPDisplaysDataType populates GPU & Display info.
-	if (X1EAcceleratorChild *child = OSTypeAlloc(X1EAcceleratorChild)) {
-		if (child->init()) {
-			child->setName("AGXAccelerator");
-			child->setProperty("model", modelStr);
-			if (child->attach(this)) {
-				child->registerService();
-			}
-		}
-		child->release();
-	}
-	IOLog("xnucpumetal: Metal accelerator (sgx, %u cores, %s) published on %s\n", gpuCores, modelStr, provider->getName());
+	IOLog("xnucpumetal: Metal accelerator (%u cores, %s) published on %s\n", gpuCores, modelStr, provider->getName());
 	fPerfWL = IOWorkLoop::workLoop();
 	if (fPerfWL) {
 		fPerfTimer = IOTimerEventSource::timerEventSource(this, &XnuCpuMetalAccelerator::perfTimerFired);

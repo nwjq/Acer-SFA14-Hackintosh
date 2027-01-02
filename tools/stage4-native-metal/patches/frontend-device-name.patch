@@ -5,7 +5,7 @@ diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
-+    if (st && st->_devInfo.chip_id == 0x43050C01u) return @"Qualcomm Adreno X1-85";
++    if (st && st->_devInfo.chip_id == 0x43050C01u) return @"Snapdragon X Elite (X1E-78-100)";
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750 (NativeMetal V2)"
          : @"Qualcomm Adreno 740 (NativeMetal V2)";

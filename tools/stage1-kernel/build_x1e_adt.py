@@ -112,8 +112,8 @@ def empty_nvram_proxy():
 # revisions 11/10/11/10) for Mac17,6..9 (11/10/11/10). The model / regulatory numbers of the M5 Pro are not known: kept from Mac16,1.
 IDENTITIES = {
     "Mac16,8": dict(
-        # The model decides how macOS lays out the screen. The names shown to the user are those of the real chip.
-        desc="MacBook Pro (14-inch, 2024)", soc="Snapdragon X Elite (X1E-78-100)", gpu="Qualcomm Adreno X1-85",
+        # The model decides how macOS lays out the screen. The GPU has the name of the chip, as on a Mac.
+        desc="MacBook Pro (14-inch, 2024)", soc="Snapdragon X Elite (X1E-78-100)", gpu="Snapdragon X Elite (X1E-78-100)",
         target_type="J614s", target_sub_type="J614sAP", unique_model="J614sAP", regulatory="A3401",
     ),
     "Mac16,1": dict(desc="MacBook Pro (14-inch, Nov 2024)", soc="Apple M4 Pro", gpu="Apple M4 Pro GPU (Adreno X1-85)"),
