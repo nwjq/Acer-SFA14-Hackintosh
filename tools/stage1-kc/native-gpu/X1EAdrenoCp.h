@@ -104,6 +104,8 @@ uint32_t x1eGpuGetPreemptAgingUs();
 void     x1eGpuSetScanoutUbwcEnabled(bool enabled);
 bool     x1eGpuGetScanoutUbwcEnabled();
 uint32_t x1eGpuGetHang(const uint8_t **out);
+bool x1eGpuTakeFault(uint32_t *fsr, uint64_t *address, uint32_t *syndrome, uint32_t *fence);
+uint32_t x1eGpuPeek(uint64_t va, uint8_t *to, uint32_t bytes);
 void     x1eGpuGetPtStats(uint32_t *outUsed, uint32_t *outMax, uint64_t *outL2Blocks);
 bool     x1eGpuGet2mPages();
 void     x1eGpuSet2mPages(bool enable);

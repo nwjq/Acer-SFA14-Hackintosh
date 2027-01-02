@@ -2029,6 +2029,34 @@ static int sysctl_x1e_gpu_hang(struct sysctl_oid *, void *, int, struct sysctl_r
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_hang, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
                   nullptr, 0, sysctl_x1e_gpu_hang, "S", "commands and registers of the last GPU hang");
 
+static int sysctl_x1e_gpu_fault(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    uint32_t fsr = 0, syndrome = 0, fence = 0;
+    uint64_t address = 0;
+    char text[128] = "none";
+    if (x1eGpuTakeFault(&fsr, &address, &syndrome, &fence))
+        snprintf(text, sizeof(text), "address=%#llx fsr=%#x syndrome=%#x fence=%u", static_cast<unsigned long long>(address), fsr, syndrome, fence);
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_fault, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, sysctl_x1e_gpu_fault, "A", "first GPU access outside of its memory since the last read");
+
+// Takes an address and returns as many bytes of GPU memory from there as the caller has room for, up to 1 MiB.
+static int sysctl_x1e_gpu_peek(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    uint64_t va = 0;
+    if (!req->newptr || !req->oldptr) return 22; // EINVAL
+    if (int e = SYSCTL_IN(req, &va, sizeof(va))) return e;
+    const uint32_t room = req->oldlen < (1u << 20) ? static_cast<uint32_t>(req->oldlen) : 1u << 20;
+    auto *data = static_cast<uint8_t *>(IOMallocData(room));
+    if (!data) return 12; // ENOMEM
+    const int e = SYSCTL_OUT(req, data, x1eGpuPeek(va, data, room));
+    IOFreeData(data, room);
+    return e;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_peek, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, sysctl_x1e_gpu_peek, "S", "GPU memory at an address, for decoding a hang");
+
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_max_opp,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuMaxOpp), 0, x1eGpuOppSysctl, "I",
@@ -2415,6 +2443,8 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_opp_lock);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_max_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_hang);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_fault);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_peek);
         sysctl_register_oid(&sysctl__debug_x1e_frame_hold);
         sysctl_register_oid(&sysctl__debug_x1e_surface_sync);
         sysctl_register_oid(&sysctl__debug_x1e_surface_sync_stats);

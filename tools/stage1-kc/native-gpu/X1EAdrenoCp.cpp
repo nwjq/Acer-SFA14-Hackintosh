@@ -3395,6 +3395,33 @@ bool x1eGpuGetScanoutUbwcEnabled()
     return __atomic_load_n(&gCp.scanoutUbwcFlag, __ATOMIC_RELAXED) != 0u;
 }
 
+// The first access since the last call that no app had memory for. Such reads give zeros and do not stop the GPU by themselves.
+bool x1eGpuTakeFault(uint32_t *fsr, uint64_t *address, uint32_t *syndrome, uint32_t *fence)
+{
+    if (!gCp.lock || !gCp.ready) return false;
+    IOLockLock(gCp.lock);
+    const bool awake = !__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
+    if (awake) {
+        const auto smmu = [](uint32_t off) { return rd32(gCp.smmu, gCp.cb0Off + off); };
+        *fsr = smmu(0x58u);
+        *address = smmu(0x60u) | (static_cast<uint64_t>(smmu(0x64u)) << 32);
+        *syndrome = smmu(0x68u);
+        *fence = static_cast<uint32_t>(gCp.seqno);
+        if (*fsr) wr32(gCp.smmu, gCp.cb0Off + 0x58u, *fsr);
+    }
+    IOLockUnlock(gCp.lock);
+    return awake && *fsr;
+}
+
+uint32_t x1eGpuPeek(uint64_t va, uint8_t *to, uint32_t bytes)
+{
+    if (!gCp.ptLock || !gCp.ready) return 0;
+    IOLockLock(gCp.ptLock);
+    const uint32_t n = readGpuMemoryLocked(va, to, bytes);
+    IOLockUnlock(gCp.ptLock);
+    return n;
+}
+
 uint32_t x1eGpuGetHang(const uint8_t **out)
 {
     const uint32_t bytes = __atomic_load_n(&gX1EGpuHangBytes, __ATOMIC_ACQUIRE);
