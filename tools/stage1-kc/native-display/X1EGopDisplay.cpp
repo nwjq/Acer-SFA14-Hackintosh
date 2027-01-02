@@ -5119,7 +5119,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vtpv_armio_compat, CTLTYPE_INT | CTLFLAG
 static int x1eVpuStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char out[320];
+    char out[560];
     x1e_vpu33::formatStatus(out, sizeof(out));
     return SYSCTL_OUT(req, out, strlen(out) + 1u);
 }

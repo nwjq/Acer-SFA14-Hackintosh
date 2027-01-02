@@ -242,6 +242,7 @@ struct EngineState {
     uint8_t           sampleHdr[24] = {};
     char              fwVersion[96] = {};
     char              detail[192]   = {};
+    char              fault[224]    = {}; /* the last system error since boot, in the words of the firmware */
 
     bool     clocksUp  = false;
     bool     smmuReady = false;
@@ -1800,6 +1801,8 @@ static void drainDebugQueueLocked(uint8_t *scratch)
 
 /* 从硬件 MSG 队列读取最多 1 条消息，按 header.session_id 路由到各 session 邮箱。
  * 返回：1=读到并路由了1条，0=队列空，-110=看门狗，<0=队列错误。 */
+static void noteSystemErrorLocked(uint32_t sid);
+
 static int dispatchHfiOnceLocked()
 {
     uint8_t *raw = gVpu.msgScratch;
@@ -1810,6 +1813,7 @@ static int dispatchHfiOnceLocked()
         gVpu.vpu.wr32(X1E_VPU_CPU_A2HSOFTINTCLR, 1u);
         IOLog("[x1e-vpu33] WATCHDOG interrupt! intr=%#x\n", intr);
         gVpu.sysErrCode = 0xDEAD0001u;
+        noteSystemErrorLocked(0u);
         return -110;
     }
     if (intr & (X1E_VPU_INTR_A2H | X1E_VPU_CTRL_IDLE_MSG)) {
@@ -1835,8 +1839,10 @@ static int dispatchHfiOnceLocked()
             if (pkt.size < sizeof(X1EHfiPacket) || pkt.size > hdr.size - off) break;
             if ((pkt.flags & X1E_HFI_FW_FLAG_SYSTEM_ERR) ||
                 (pkt.type >= X1E_HFI_SYSTEM_ERR_BEGIN && pkt.type <= X1E_HFI_SYSTEM_ERR_END)) {
+                const bool first = gVpu.sysErrCode == 0u;
                 gVpu.sysErrCode = pkt.type;
                 IOLog("[x1e-vpu33] SYSTEM_ERR type=%#x sid=%#x\n", pkt.type, hdr.session_id);
+                if (first) noteSystemErrorLocked(hdr.session_id);
             }
             off += pkt.size;
         }
@@ -2096,6 +2102,24 @@ static void retireSessionLocked(EncSession &session)
     IOLog("[x1e-vpu33] no CLOSE confirmation sid=%#x, keeping DMA pinned\n", session.sessionId);
 }
 
+/* What the firmware wrote before it gave up. */
+static void readSfrLocked(char *text, uint32_t cap)
+{
+    if (gVpu.qctx.sfr_va) {
+        cacheInvRange(reinterpret_cast<void *>(const_cast<uint32_t *>(gVpu.qctx.sfr_va)), X1E_HFI_SFR_BYTES);
+    }
+    const volatile uint8_t *sfrBytes = reinterpret_cast<const volatile uint8_t *>(gVpu.qctx.sfr_va ? gVpu.qctx.sfr_va + 1 : nullptr);
+    uint32_t si = 0u;
+    if (sfrBytes) {
+        for (uint32_t k = 0u; k < 256u && si + 1u < cap; ++k) {
+            const uint8_t ch = sfrBytes[k];
+            if (ch == 0u) break;
+            if (ch >= 32u && ch < 127u) text[si++] = static_cast<char>(ch);
+        }
+    }
+    text[si] = '\0';
+}
+
 static void dumpHfiDiagLocked(const char *tag)
 {
     const volatile X1EHfiQueueTable *tbl = reinterpret_cast<const volatile X1EHfiQueueTable *>(gVpu.qctx.base_va);
@@ -2103,20 +2127,8 @@ static void dumpHfiDiagLocked(const char *tag)
     const uint32_t fsr   = gVpu.smmu.rd32(cbOff + 0x58u);
     const uint64_t far   = static_cast<uint64_t>(gVpu.smmu.rd32(cbOff + 0x60u)) |
                            (static_cast<uint64_t>(gVpu.smmu.rd32(cbOff + 0x64u)) << 32);
-    if (gVpu.qctx.sfr_va) {
-        cacheInvRange(reinterpret_cast<void *>(const_cast<uint32_t *>(gVpu.qctx.sfr_va)), X1E_HFI_SFR_BYTES);
-    }
-    const volatile uint8_t *sfrBytes = reinterpret_cast<const volatile uint8_t *>(gVpu.qctx.sfr_va ? gVpu.qctx.sfr_va + 1 : nullptr);
     char sfrTxt[128];
-    uint32_t si = 0u;
-    if (sfrBytes) {
-        for (uint32_t k = 0u; k < 256u && si + 1u < sizeof(sfrTxt); ++k) {
-            const uint8_t ch = sfrBytes[k];
-            if (ch == 0u) break;
-            if (ch >= 32u && ch < 127u) sfrTxt[si++] = static_cast<char>(ch);
-        }
-    }
-    sfrTxt[si] = '\0';
+    readSfrLocked(sfrTxt, sizeof(sfrTxt));
     IOLog("[x1e-vpu33] DIAG(%s) cmd=%u/%u msg=%u/%u dbg=%u/%u ctrl=%#x pwr=%#x ist=%#x gdsc=%#x gdscCfg=%#x mvs0Clk=%#x mvs0cClk=%#x axi0=%#x idle=%#x/%#x/%#x/%#x tzCpu=%#x aonLpi=%#x cpuLpi=%#x fsr=%#x far=%#llx sfr='%s'\n",
           tag,
           tbl ? tbl->q_hdr[0].read_idx : 0u, tbl ? tbl->q_hdr[0].write_idx : 0u,
@@ -2747,7 +2759,21 @@ namespace x1e_vpu33 {
 static uint32_t gLabResetFails;
 #endif
 
-/* Forgets every session. Their owners get an error with the next call. */
+/* The kernel's messages are gone after some minutes. This stays in debug.x1e_vpu_status until the next one. */
+static void noteSystemErrorLocked(uint32_t sid)
+{
+    char sfr[128];
+    readSfrLocked(sfr, sizeof(sfr));
+    uint32_t open = 0u;
+    for (uint32_t i = 0; i < kMaxDecSessions; ++i) open += gDecSess[i] && gDecSess[i]->active;
+    const uint32_t cb = (gVpu.smmuPages + gVpu.smmuBank) * gVpu.smmuPgSz;
+    snprintf(gVpu.fault, sizeof(gVpu.fault), "%#x sid=%#x at=%llus frames=%llu decoders=%u fsr=%#x far=%#x after '%s' sfr '%s'",
+             gVpu.sysErrCode, sid, (unsigned long long)(nowUs() / 1000000ULL), (unsigned long long)gVpu.decFrames, open,
+             gVpu.smmu.rd32(cb + 0x58u), gVpu.smmu.rd32(cb + 0x60u), gVpu.detail, sfr);
+}
+
+/* Forgets every session. Their owners get an error with the next call, and until they close a decoder its slot is theirs: it must
+ * not become that of another program meanwhile. */
 static void dropSessionsLocked()
 {
     for (uint32_t i = 0; i < kMaxSessions; ++i) {
@@ -2763,9 +2789,12 @@ static void dropSessionsLocked()
         DecSession &ds = *gDecSess[i];
         vpuSyncBwFloor(ds.bwVoted, false);
         ds.freeBuffers();
-        ds.active = false;
-        ds.quarantined = false;
-        ds.stage = DecStage::Closed;
+        ds.room = DecRoom{};
+        ds.sid = ds.rawCount = ds.outCount = 0u;
+        ds.outputStarted = ds.direct = ds.quarantined = false;
+        ds.closed = ds.stopRaw = ds.stopBs = true; /* nothing to tell the firmware */
+        ds.stage = ds.active ? DecStage::Faulted : DecStage::Closed;
+        ds.errCode = -5;
     }
     for (uint32_t i = 0; i < EngineState::kMaxMailboxes; ++i) {
         gVpu.mboxes[i].inUse = false;
@@ -2783,7 +2812,8 @@ static int resetVpuHardwareLocked(bool force)
             if (gVpu.sess[i].active) return -16; /* EBUSY */
         }
         for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
-            if (gDecSess[i] && gDecSess[i]->active && gDecSess[i]->stage != DecStage::Faulted)
+            // After a system error none of them goes on. A paused one does not ask, so it does not know yet.
+            if (gDecSess[i] && gDecSess[i]->active && gDecSess[i]->stage != DecStage::Faulted && gVpu.sysErrCode == 0u)
                 return -16;
         }
     }
@@ -2915,6 +2945,12 @@ static inline int handleSysctlCtrl(int32_t cmd)
     } else if (cmd >= 200 && cmd < 210) {
         gLabResetFails = static_cast<uint32_t>(cmd) - 200u;
 #endif
+    } else if (cmd == 98) { /* as if the firmware had reported an error, to test what follows */
+        rc = ensureReadyLocked();
+        if (rc == 0) {
+            gVpu.sysErrCode = X1E_HFI_SYSTEM_ERR_BEGIN;
+            noteSystemErrorLocked(0u);
+        }
     } else if (cmd == 99) {
         rc = resetVpuHardwareLocked(true);
     } else if (cmd == 0) {
@@ -2941,13 +2977,13 @@ static inline void formatStatus(char *buf, size_t cap)
     const uint64_t f = p->encFrames;
     const uint32_t avgUs = f ? static_cast<uint32_t>(p->encTotalUs / f) : 0u;
     snprintf(buf, cap,
-             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u irq=%u [%s]",
+             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u irq=%u [%s]%s%s",
              p->stage, p->lastErr, p->smmuBank, p->mvs0Mhz, p->ctrlStatus, p->sysErrCode,
              __atomic_load_n(&p->resetCount, __ATOMIC_RELAXED),
              p->fwVersion[0] ? p->fwVersion : "-",
              (unsigned long long)f, avgUs, p->lastEncUs, p->lastEncSz,
              p->selfTestOk, (unsigned long long)p->decFrames, p->decSelfTestOk, gVpuIrqs,
-             p->detail);
+             p->detail, p->fault[0] ? " fault " : "", p->fault);
 }
 
 static inline bool isReady()

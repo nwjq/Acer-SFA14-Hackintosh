@@ -865,6 +865,7 @@ static int decCompleteFirstPscLocked(DecSession &s)
 
 static int decPumpUntilLocked(DecSession &s, uint64_t deadlineUs)
 {
+    if (s.stage == DecStage::Faulted && s.closed) return s.errCode; /* lost in a reset */
     uint8_t *raw = gVpu.msgScratch;
     if (!raw) return -12;
     (void)drainHfiMsgToMailboxesLocked();
