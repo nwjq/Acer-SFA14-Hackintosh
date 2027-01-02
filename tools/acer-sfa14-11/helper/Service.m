@@ -35,6 +35,11 @@ static BOOL consoleUser(uid_t uid) {
         reply(consoleUser(self.uid) ? acerTopRowRequest(swapped) : EPERM);
     });
 }
+- (void)setThreadClock:(int)on reply:(AcerReply)reply {
+    dispatch_async(controls, ^{
+        reply(consoleUser(self.uid) ? acerThreadClockRequest(on) : EPERM);
+    });
+}
 - (void)setGPU:(int)curve live:(BOOL)live startup:(BOOL)startup reply:(AcerReply)reply {
     dispatch_async(controls, ^{
         // Match the existing root:admin permissions on the curve file.

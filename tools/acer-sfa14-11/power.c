@@ -177,6 +177,34 @@ int acerTopRowRequest(int swapped)
     return rc;
 }
 
+// Whether the processor clock follows each thread across cores, or looks at the cores alone as before.
+static const char threadClockKey[] = "debug.x1e_cpufreq_thread", threadClockFile[] = "/Library/Preferences/org.x1e.threadclock";
+
+static int restoreThreadClock(void)
+{
+    int fd = open(threadClockFile, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    char c = 0;
+    struct stat st;
+    const ssize_t n = fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid ? -1 : read(fd, &c, 1);
+    close(fd);
+    const int on = c - '0';
+    if (n != 1 || (on != 0 && on != 1)) return 0;
+    return sysctlbyname(threadClockKey, NULL, NULL, (void *)&on, sizeof(on)) && errno != ENOENT ? errno : 0;
+}
+
+int acerThreadClockRequest(int on)
+{
+    if (on != 0 && on != 1) return EINVAL;
+    if (sysctlbyname(threadClockKey, NULL, NULL, &on, sizeof(on))) return errno;
+    int fd = open(threadClockFile, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+    if (fd < 0) return errno;
+    const char c = '0' + on;
+    const int rc = pwrite(fd, &c, 1, 0) == 1 ? 0 : EIO;
+    close(fd);
+    return rc;
+}
+
 int acerModeRequest(int mode)
 {
     if (mode != 1 && mode != 2) return EINVAL;
@@ -243,6 +271,8 @@ void acerPowerStart(dispatch_queue_t queue)
         });
         const int row = restoreTopRow();
         if (row) os_log_error(OS_LOG_DEFAULT, "AcerHelper: top row restore %d", row);
+        const int clock = restoreThreadClock();
+        if (clock) os_log_error(OS_LOG_DEFAULT, "AcerHelper: thread clock restore %d", clock);
         saved = acerSavedLamp();
         curveError = lampError = EAGAIN;
         restore(0);

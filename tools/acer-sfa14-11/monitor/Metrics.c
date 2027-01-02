@@ -29,6 +29,11 @@ int acerTopRow(void) {
     return integer("debug.x1e_top_row");
 }
 
+// 1: the processor clock follows each thread. Negative on a kernel that cannot change it.
+int acerThreadClock(void) {
+    return integer("debug.x1e_cpufreq_thread");
+}
+
 static int stringValue(const char *key, char *value, size_t capacity) {
     size_t n = capacity;
     if (sysctlbyname(key, value, &n, NULL, 0) || !n || n > capacity) return 0;

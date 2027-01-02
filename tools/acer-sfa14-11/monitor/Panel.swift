@@ -237,6 +237,15 @@ struct Panel: View {
                 modeButton(1, "正常", "bolt.fill", blue, "按负载动态提速，优先流畅")
                 modeButton(2, "省电", "leaf.fill", mint, "优先降低 CPU 和 GPU 频率，风扇策略改为节能，同时打开系统的低电量模式")
             }
+            if model.threadClock >= 0 {
+                HStack(spacing: 8) {
+                    icon("cpu", blue, 14).frame(width: 22)
+                    Text("处理器调频").font(body13)
+                    Spacer()
+                    Choice(items: [(Int32(1), "一加"), (Int32(0), "原来")], selected: model.threadClock, pick: model.setThreadClock)
+                }.padding(.horizontal, 3)
+                    .help("一加：线程换核后，用量记录跟着走，提频更准。原来：只看每个核有多忙。点一下立即生效，正常和省电两种模式都适用。")
+            }
             if model.keyLight >= 0 {
                 HStack(spacing: 8) {
                     icon("keyboard", model.keyLight == 1 ? blue : soft, 14).frame(width: 22)

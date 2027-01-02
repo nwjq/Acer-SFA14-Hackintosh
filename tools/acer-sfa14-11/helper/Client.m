@@ -33,6 +33,9 @@ int acerSetKeyboardLight(int value) {
 int acerSetTopRow(int swapped) {
     return request(^(id<AcerControls> service, AcerReply reply) { [service setTopRow:swapped reply:reply]; });
 }
+int acerSetThreadClock(int on) {
+    return request(^(id<AcerControls> service, AcerReply reply) { [service setThreadClock:on reply:reply]; });
+}
 int acerGPUSet(int curve, int live, int startup) {
     return request(^(id<AcerControls> service, AcerReply reply) {
         [service setGPU:curve live:live != 0 startup:startup != 0 reply:reply];

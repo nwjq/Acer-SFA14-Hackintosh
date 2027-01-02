@@ -35,5 +35,7 @@ int acerKeyboardLight(void);
 int acerSetKeyboardLight(int on);
 int acerTopRow(void);
 int acerSetTopRow(int swapped);
+int acerThreadClock(void);
+int acerSetThreadClock(int on);
 
 #include "GPU.h"

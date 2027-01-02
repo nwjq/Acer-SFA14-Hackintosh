@@ -25,7 +25,7 @@
 | 新 | 1.9%（4、1、1、1、2） | 6.34 W |
 
 - **开销。** 两个线程来回交接，中位数都是 12.4 微秒。
-- **开关。** `debug.x1e_cpufreq_thread=0` 切回旧做法。`debug.x1e_cpufreq_decision` 显示每簇的判断依据。
+- **开关。** 宏碁控制台「常用」页的「处理器调频」可选“一加”或“原来”，立即生效，重启后保留。命令行用 `debug.x1e_cpufreq_thread=0` 切回旧做法。`debug.x1e_cpufreq_decision` 显示每簇的判断依据。
 - **还没做。** 提频仍由定时器发出，最多晚 8 或 16 毫秒。三个簇都支持 SCMI 快速通道（`debug.x1e_cpufreq_fastchannel` 均为 valid=1），以后可以在切换线程时立即提频。正常模式、视频和静止没有单独比。
 
 <a id="kernel-27-3"></a>

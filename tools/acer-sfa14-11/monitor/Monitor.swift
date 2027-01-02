@@ -159,6 +159,7 @@ final class Monitor: ObservableObject {
     @Published var settingLight = false
     @Published var topRow: Int32 = -1
     @Published var settingTopRow = false
+    @Published var threadClock: Int32 = -1
     @Published var tab: Tab {
         didSet {
             guard tab != oldValue else { return }
@@ -205,11 +206,13 @@ final class Monitor: ObservableObject {
         if preview != nil {
             keyLight = 1
             topRow = 1
+            threadClock = 1
             modules = Module.all
             gpu = AcerGPU(requested: acerGPUDaily(), applied: acerGPUDaily(), startup: acerGPUDaily())
         } else {
             gpu = acerGPURead()
             topRow = acerTopRow()
+            threadClock = acerThreadClock()
         }
         draft = max(0, gpu.requested)
         self.samples = samples
@@ -313,6 +316,15 @@ final class Monitor: ObservableObject {
             if error == 0 { self.topRow = symbols ? 1 : 0 }
             else { self.report(error, "功能键设置") }
             self.update()
+        }
+    }
+
+    func setThreadClock(_ on: Int32) {
+        guard on != threadClock else { return }
+        meter.submit({ acerSetThreadClock(on) }) { [weak self] error in
+            guard let self else { return }
+            self.threadClock = acerThreadClock()
+            if error != 0 { self.report(error, "调频切换") }
         }
     }
 
