@@ -1,0 +1,232 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10343,6 +10343,9 @@ static void nm_v2_gpu_use_wait(__unsafe_unretained id obj, __unsafe_unretained N
+ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
+ @public
+     NMV2Lock _lock;
++    // See _windowPass:. Under _lock.
++    uint32_t _windowWidth, _windowHeight, _windowIdle;
++    NMV2Texture *_windowCopy;
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     dispatch_queue_t _submitQueue;
+@@ -10641,6 +10644,11 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     NMV2BackendBox *_backendBox;
+     NMV2CommandQueue *_queue;
+     NmV2CommandBatch *_batch;
++    // The linear surface that the passes of this command buffer draw to a compressed copy of, see _windowPass:.
++    NMV2Texture *_windowSurface, *_windowCopy;
++    __unsafe_unretained NMV2Texture *_windowSeen;
++    uint32_t _windowSeenWidth, _windowSeenHeight, _windowPasses;
++    BOOL _windowBusy;
+     NSMutableArray *_indirectEdits;
+     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
+     BOOL _renderSlotTableInUse;
+@@ -22646,6 +22654,10 @@ - (NSData *)resolveCounterRange:(NSRange)range {
+ 
+ static id<MTLRenderPipelineState> nm_v2_swap_copy_pipeline(id<MTLDevice> dev, MTLPixelFormat format);
+ 
++static inline NMV2Texture *nm_window_texture(__unsafe_unretained NMV2CommandBuffer *cb, __unsafe_unretained NMV2Texture *t) {
++    return __builtin_expect(cb && cb->_windowSurface && t == cb->_windowSurface && !cb->_windowBusy, 0) ? cb->_windowCopy : t;
++}
++
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+ // Runs inside -commit, before the command buffer can be submitted, so that a caller which asks
+@@ -23085,6 +23097,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable options:(NSDictionary *)option
+ }
+ - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
++    if (_windowSurface) [self _windowFlush];
+     BOOL hasPendingShadowWrite = NO;
+     NMV2_LOCK(self) {
+         if (_status >= MTLCommandBufferStatusCommitted) return;
+@@ -24523,6 +24536,7 @@ - (void)_x1eCloseFrameHold {
+ }
+ - (void)_executeCommitOnSubmitQueue {
+     [self _waitForActiveEncodersBeforeCommit];
++    if (_windowPasses) [self _windowDone];
+     [self _x1eExecuteCommit];
+     [self _x1eCloseFrameHold];
+ }
+@@ -25567,8 +25581,106 @@ - (void)_waitForActiveEncodersBeforeCommit {
+     }
+     [_waitCond unlock];
+ }
++// Chrome composites a page with glass elements as many passes over its window, one or two for each element, and each of
++// them loads and blends. The window is a linear surface, where blending costs 4.5 times what it does in a compressed
++// texture: all of it goes through memory twice. When the last frame had that many passes, the passes of this command
++// buffer draw to a compressed copy instead. It is made before the first one and written back at the end, or before others
++// may look at the surface. Whatever names the surface in between gets the copy.
++- (MTLRenderPassDescriptor *)_windowPass:(MTLRenderPassDescriptor *)desc {
++    static const BOOL on = [] {
++        const char *e = getenv("NATIVE_METAL_WINDOW_COPY");
++        return (!e || e[0] != '0') && !nm_v2_is_window_server_proc();
++    }();
++    if (!on || !_queue) return desc;
++    MTLRenderPassColorAttachmentDescriptor *color = desc.colorAttachments[0];
++    id<MTLTexture> target = color.texture;
++    if (![(id)target isKindOfClass:[NMV2Texture class]]) return desc;
++    NMV2Texture *t = (NMV2Texture *)target;
++    if (!t->_iosurface) return desc;
++    const uint32_t w = (uint32_t)t.width, h = (uint32_t)t.height;
++    if (_windowSurface && t != _windowSurface) {
++        if (t->_iosurface == _windowSurface->_iosurface) [self _windowFlush]; // another view of it
++        return desc;
++    }
++    if (!_windowSurface) {
++        // A command buffer with passes over several surfaces: the one that has many counts.
++        if (_windowPasses >= 4u && t != _windowSeen) return desc;
++        if (t->_layout != NM_LAYOUT_LINEAR || t->_parentTexture || (uint64_t)w * h < 1000000u || t.mipmapLevelCount > 1 ||
++            t.textureType != MTLTextureType2D || t.sampleCount > 1 ||
++            (t.pixelFormat != MTLPixelFormatBGRA8Unorm && t.pixelFormat != MTLPixelFormatRGBA8Unorm) ||
++            desc.colorAttachments[1].texture || desc.renderTargetArrayLength > 1 || color.resolveTexture ||
++            color.storeAction != MTLStoreActionStore)
++            return desc;
++        _windowPasses = t == _windowSeen ? _windowPasses + 1u : 1u;
++        _windowSeen = t;
++        _windowSeenWidth = w;
++        _windowSeenHeight = h;
++        if (_windowPasses > 1u) return desc; // the copy is made before the first pass or not at all
++        NMV2Texture *copy = nil;
++        BOOL wanted = NO;
++        NMV2_LOCK(_queue) {
++            wanted = _queue->_windowWidth == w && _queue->_windowHeight == h;
++            copy = _queue->_windowCopy;
++        }
++        if (!wanted) return desc;
++        if (copy && (copy.width != w || copy.height != h || copy.pixelFormat != t.pixelFormat)) copy = nil;
++        if (!copy) {
++            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:w height:h mipmapped:NO];
++            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++            d.storageMode = MTLStorageModePrivate;
++            copy = (NMV2Texture *)[_device newTextureWithDescriptor:d];
++            if (!copy) return desc;
++            copy.label = @"window copy";
++            NMV2_LOCK(_queue) { _queue->_windowCopy = copy; }
++        }
++        const BOOL cleared = color.loadAction == MTLLoadActionClear && desc.renderTargetWidth == 0 && desc.renderTargetHeight == 0;
++        if (!cleared) {
++            id<MTLBlitCommandEncoder> blit = [self blitCommandEncoder];
++            [blit copyFromTexture:t toTexture:copy];
++            [blit endEncoding];
++        }
++        _windowCopy = copy;
++        _windowSurface = t;
++    } else {
++        ++_windowPasses;
++    }
++    MTLRenderPassDescriptor *changed = [desc copy];
++    changed.colorAttachments[0].texture = (id<MTLTexture>)_windowCopy;
++    return changed;
++}
++- (void)_windowFlush {
++    if (!_windowSurface) return;
++    NMV2Texture *surface = _windowSurface, *copy = _windowCopy;
++    _windowBusy = YES;
++    id<MTLBlitCommandEncoder> blit = [self blitCommandEncoder];
++    [blit copyFromTexture:copy toTexture:surface];
++    [blit endEncoding];
++    _windowBusy = NO;
++    _windowSurface = nil;
++    _windowCopy = nil;
++}
++// At the end: whether the next command buffer of the queue draws to a copy.
++- (void)_windowDone {
++    [self _windowFlush];
++    if (!_windowPasses || !_queue) return;
++    NMV2_LOCK(_queue) {
++        if (_windowPasses >= 4u) {
++            _queue->_windowWidth = _windowSeenWidth;
++            _queue->_windowHeight = _windowSeenHeight;
++            _queue->_windowIdle = 0u;
++        } else if (_queue->_windowWidth == _windowSeenWidth && _queue->_windowHeight == _windowSeenHeight) {
++            // A frame now and then has fewer. Memory goes back after a while without.
++            if (++_queue->_windowIdle >= 4u) _queue->_windowWidth = _queue->_windowHeight = 0u;
++        } else if (_queue->_windowCopy && ++_queue->_windowIdle > 240u) {
++            _queue->_windowCopy = nil;
++        }
++    }
++    _windowPasses = 0u;
++    _windowSeen = nil;
++}
+ - (void)commit {
+     [self _waitForActiveEncodersBeforeCommit];
++    if (_windowPasses) [self _windowDone];
+     if (_indirectEdits && !_error) nm_icb::commitEdits(self);
+     if (_gpuTsState == 1u) [self _nmGpuTsEnd];
+     if (_queue) {
+@@ -25673,6 +25785,7 @@ - (void)commitWithDeadline:(uint64_t)deadline {
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
+     [self _waitForActiveEncodersBeforeCommit];
++    if (_windowPasses) [self _windowDone];
+     if (_indirectEdits && !_error) nm_icb::commitEdits(self);
+     if (_gpuTsState == 1u) [self _nmGpuTsEnd];
+     // The frame's last command buffer: hand it to the submit thread and let the swap follow at once. The display
+@@ -26157,6 +26270,7 @@ fragment Out nmDepthFragment(Vertex v [[stage_in]], SOURCE t [[texture(0)]]
+     return YES;
+ }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
++    if (desc && _batch) desc = [self _windowPass:desc];
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+             _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"renderCommandEncoderWithDescriptor: invalid descriptor or batch");
+@@ -28562,8 +28676,10 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         sourceSize.depth == 0) {
+         return;
+     }
+-    NMV2Texture *s = (NMV2Texture *)sourceTexture;
+-    NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    NMV2Texture *s = nm_window_texture(_cmdBuf, (NMV2Texture *)sourceTexture);
++    NMV2Texture *d = nm_window_texture(_cmdBuf, (NMV2Texture *)destinationTexture);
++    sourceTexture = (id<MTLTexture>)s;
++    destinationTexture = (id<MTLTexture>)d;
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+@@ -29267,7 +29383,8 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+         return;
+     }
+     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+-    NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    NMV2Texture *d = nm_window_texture(_cmdBuf, (NMV2Texture *)destinationTexture);
++    destinationTexture = (id<MTLTexture>)d;
+     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+@@ -29769,7 +29886,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         }
+         return;
+     }
+-    NMV2Texture *s = (NMV2Texture *)sourceTexture;
++    NMV2Texture *s = nm_window_texture(_cmdBuf, (NMV2Texture *)sourceTexture);
++    sourceTexture = (id<MTLTexture>)s;
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+@@ -31317,6 +31435,7 @@ - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    t = nm_window_texture(_cmdBuf, t);
+     if (t->_videoY && !nm_prepare_video(self, t)) return;
+     if (nm_is_packed422(t) && !(t = nm_prepare_packed422(self, t))) return;
+     if (_boundTextures[index] == t) return;
+@@ -33862,6 +33981,7 @@ - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    t = nm_window_texture(_cmdBuf, t);
+     if (t->_videoY && !nm_prepare_video(self, t)) return;
+     if (nm_is_packed422(t) && !(t = nm_prepare_packed422(self, t))) return;
+     if (_slots->vertexTextures[index] == t) return;
+@@ -34031,6 +34151,7 @@ - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    t = nm_window_texture(_cmdBuf, t);
+     if (t->_videoY && !nm_prepare_video(self, t)) return;
+     if (nm_is_packed422(t) && !(t = nm_prepare_packed422(self, t))) return;
+     if (_slots->fragmentTextures[index] == t) return;

@@ -1,0 +1,278 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -428,11 +428,17 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
+                                 uint64_t expected_as_generation, const IbLimits &limits,
+                                 SegmentedBatch &out);
+ 
++// x1, y1 are behind the last pixel.
++struct PixelRect {
++    uint32_t x0, y0, x1, y1;
++};
++
+ // Phase 3 Layer 1 + Layer 5 + Layer 7: Sysmem 3D graphics emission helpers (sysmem_3d.cpp),
+ // register-for-register cross-checked against golden A740 captures 07_api_boundary__pid2909__sub1/sub3
+ // and 02_window_drag__pid487__sub1 (Multi-MRT).
+ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                            const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
++// depth_clear: the part of the depth that the pass needs cleared, when not all.
+ // raster_order_feedback: fragment shaders of this pass read the pass's own attachments (Metal framebuffer fetch /
+ // programmable blending). GRAS_SC_CNTL then serializes overlapping primitives so each fragment sees the previous
+ // primitive's write (FLUSH_PER_OVERLAP_AND_OVERWRITE, Mesa turnip's sysmem feedback-loop setting).
+@@ -440,7 +446,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+                                                const NmRenderPassAttachmentDesc *resolve_colors,
+                                                uint32_t resolve_mask,
+                                                bool raster_order_feedback = false,
+-                                               const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
++                                               const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
++                                               const PixelRect *depth_clear = nullptr);
+ // X1E_SYSMEM_TURBO_API
+ uint32_t x1e_ws_gmem_live_mode();
+ NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -990,6 +990,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint32_t rt_h = 0u;
+         bool has_depth_plane = false;
+         bool has_stencil_plane = false;
++        bool keep_depth = false; // test against the cleared depth without writing, see one_quad_over_clean_depth
+         bool ds_is_s8_only = false;
+         uint32_t color_count = 0u;
+         // Colour attachments the pass actually binds (bit i = colors[i] has a texture); 0xFF = not known, mask nothing.
+@@ -1093,6 +1094,92 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     uint64_t batch_sysmem_emitted = 0ULL;
+     uint64_t batch_a740_high_tile_demoted = 0ULL;
+     uint64_t batch_msaa_gmem_emitted = 0ULL;
++    // Chrome draws every glass element of a page in a pass of its own over the whole window, and each of them clears the
++    // depth of the window, 0.17 ms. Most of it is not needed when the pass draws in a part and the next one clears again.
++    auto part_of_depth_to_clear = [&](uint32_t begin, const NmRenderPassBeginPayload &rp, bool separate_stencil, PixelRect &area, bool &next_clears) -> bool {
++        next_clears = false;
++        const auto &ds = rp.depth_stencil;
++        if (!rp.has_depth_stencil || separate_stencil || rp.sample_count > 1u || rp.reserved > 1u || ds.va == 0ULL ||
++            ds.load_action != NM_LOAD_ACTION_CLEAR || (ds.pixel_format != NM_FMT_DEPTH16_UNORM && ds.pixel_format != NM_FMT_DEPTH32_FLOAT) ||
++            uint64_t(ds.width) * ds.height < 500000u) {
++            return false;
++        }
++        area = {UINT32_MAX, UINT32_MAX, 0u, 0u};
++        PixelRect cut{0u, 0u, rp.render_width, rp.render_height};
++        uint32_t j = begin + 1u;
++        for (; j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
++            const auto &c = commands[j];
++            switch (c.opcode) {
++                case NM_CMD_SET_VIEWPORT_SCISSOR: {
++                    if (c.payload_bytes != sizeof(NmViewportScissorPayload)) return false;
++                    NmViewportScissorPayload vp;
++                    std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
++                    const uint32_t x = std::min(vp.scissor_x, rp.render_width), y = std::min(vp.scissor_y, rp.render_height);
++                    cut = {x, y, x + std::min(vp.scissor_w, rp.render_width - x), y + std::min(vp.scissor_h, rp.render_height - y)};
++                    break;
++                }
++                case NM_CMD_DRAW_PRIMITIVES: case NM_CMD_DRAW_INDEXED_PRIMITIVES:
++                case NM_CMD_DRAW_PRIMITIVES_INDIRECT: case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
++                    if (cut.x1 <= cut.x0 || cut.y1 <= cut.y0) break;
++                    area = {std::min(area.x0, cut.x0), std::min(area.y0, cut.y0), std::max(area.x1, cut.x1), std::max(area.y1, cut.y1)};
++                    break;
++                case NM_CMD_BEGIN_PASS: return false;
++                default: break;
++            }
++        }
++        if (area.x1 > area.x0) {
++            // Whole blocks of the compression.
++            area = {area.x0 & ~31u, area.y0 & ~31u, (area.x1 + 31u) & ~31u, (area.y1 + 31u) & ~31u};
++            if (uint64_t(area.x1 - area.x0) * (area.y1 - area.y0) * 10u > uint64_t(ds.width) * ds.height * 9u) return false;
++        } else {
++            area = {};
++        }
++        const bool discarded = ds.store_action == NM_STORE_ACTION_DONT_CARE;
++        // The stored depth does not matter if the next command that names it is a pass that clears it.
++        const uint64_t last = ds.va + std::max<uint64_t>(ds.size_bytes, 1u);
++        const auto touches = [&](const NmResourceDescriptor &r) {
++            return r.gpu_addr.va < last && ds.va < r.gpu_addr.va + std::max<uint64_t>(r.gpu_addr.size_bytes, 1u);
++        };
++        const uint32_t end = std::min(hdr.command_count, j + 1024u);
++        for (uint32_t k = j + 1u; k < end; ++k) {
++            const auto &c = commands[k];
++            if (c.opcode == NM_CMD_BEGIN_PASS && c.payload_bytes >= sizeof(NmRenderPassBeginPayload)) {
++                NmRenderPassBeginPayload next;
++                std::memcpy(&next, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(next));
++                if (next.has_depth_stencil && next.depth_stencil.va == ds.va) {
++                    next_clears =
++                           next.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR && next.depth_stencil.size_bytes == ds.size_bytes &&
++                           next.depth_stencil.width == ds.width && next.depth_stencil.height == ds.height &&
++                           next.depth_stencil.pixel_format == ds.pixel_format && next.sample_count <= 1u && next.reserved <= 1u;
++                    return next_clears || discarded;
++                }
++            }
++            for (uint32_t r = 0u; r < c.resource_count; ++r) if (touches(resources[c.resource_start + r])) return discarded;
++            for (const auto &rel : relocs_by_cmd[k]) if (touches(resources[rel.resource_index])) return discarded;
++        }
++        return discarded;
++    };
++    // A run of such passes with a single rectangle each, as above. It cannot hide a part of itself, and nobody sees the
++    // depth it would leave, so it is tested but not written. Then the depth stays clear for the next ones.
++    struct CleanDepth {
++        uint64_t va = 0u;
++        uint32_t format = 0u, value = 0u;
++        PixelRect area{};
++    } clean_depth;
++    auto one_quad = [&](uint32_t begin) -> bool {
++        uint32_t quads = 0u;
++        for (uint32_t j = begin + 1u; j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
++            const auto &c = commands[j];
++            const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
++            if (c.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT || c.opcode == NM_CMD_BARRIER) return false;
++            if (!indexed && c.opcode != NM_CMD_DRAW_PRIMITIVES) continue;
++            const uint32_t type = static_cast<uint32_t>(indexed ? c.inline_args[1] : c.inline_args[0]);
++            const uint32_t vertices = static_cast<uint32_t>(indexed ? c.inline_args[2] : c.inline_args[1] >> 32);
++            const uint32_t instances = static_cast<uint32_t>(indexed ? c.inline_args[2] >> 32 : c.inline_args[2]);
++            if (type != NM_PRIM_TRIANGLE_STRIP || vertices > 4u || instances != 1u || ++quads > 1u) return false;
++        }
++        return quads == 1u;
++    };
+     auto invalidate_lrz_va = [&](uint64_t va) {
+         if (!limits.lrz_tracker || va == 0ULL) return;
+         for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+@@ -1828,6 +1915,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     ds.depth_test_enable = 0u;
+                     ds.depth_write_enable = 0u;
+                 }
++                if (pstate.keep_depth) ds.depth_write_enable = 0u;
+                 // Metal semantics + A740/A750 RB safety: when the pass has no stencil plane
+                 // (color-only or depth-only pass), force stencil test/read/write disabled so
+                 // RB never reads from an unbound RB_STENCIL_BUFFER_INFO=0 plane (fixes Cyberpunk 2077 3D hang!).
+@@ -2757,6 +2845,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     }
+                     const NmRenderPassAttachmentDesc *sep_stencil_ptr =
+                         has_sep_stencil ? &sep_stencil : nullptr;
++                    // Put back below by a pass in system memory that leaves it alone.
++                    const CleanDepth was_clean = clean_depth;
++                    clean_depth.va = 0u;
+                     const bool has_rate = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_RASTER_RATE) != 0ULL;
+                     NmRasterRatePayload rate{};
+                     if (has_rate) {
+@@ -3017,6 +3108,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     NmA740GmemTilePlan plan{};
+                     bool fetch_in_gmem = false;
+                     bool tile_single = false;
++                    // The clear of a linear target costs as much memory traffic as a draw over all of it, and GMEM writes it once.
++                    // Chrome draws a mask for each rounded layer of a page like this: 1006x1338, 300 -> 150 us.
++                    const bool linear_clear = rp.sample_count <= 1u && rp.color_count == 1u && rp.colors[0].layout == NM_LAYOUT_LINEAR &&
++                                              rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR;
+                     uint32_t gmem_end_ci = hdr.command_count;
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
+@@ -3136,7 +3231,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             if (rp.reserved > 1u) return "layers";
+                             if (custom_samples) return "sample positions";
+                             if (!cur_pass_oq.slots.empty()) return "query";
+-                            if (plan.total_tiles <= 2u) return "few tiles";
++                            if (plan.total_tiles <= 2u && !linear_clear) return "few tiles";
+                             uint32_t draws = 0u;
+                             for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
+                                 const auto &c = commands[j];
+@@ -3151,7 +3246,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if (c.opcode == NM_CMD_BIND_RENDER_PIPELINE) continue;
+                                 for (const auto &rel : relocs_by_cmd[j]) if ((rel.access_flags & 2u) != 0u) return "shader write";
+                             }
+-                            if (draws < 3u) return "few draws";
++                            if (draws < (linear_clear ? 1u : 3u)) return "few draws";
+                             if (tile_single_mode() != '2') {
+                                 // GMEM saves the memory traffic of every layer after the first, about half of the time of a
+                                 // blended layer and two thirds at 64 bits per pixel. It costs a load and a store of the whole
+@@ -4794,7 +4889,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 batch_a740_high_tile_demoted += 1ULL;
+                             }
+                             fallback_sysmem = true;
+-                        } else if (tile_single && !use_binning && can_fallback_to_sysmem(rp)) {
++                        } else if (tile_single && !use_binning && !(linear_clear && pass_draw_count * plan.total_tiles <= 32u) && can_fallback_to_sysmem(rp)) {
+                             fallback_sysmem = true; // without streams one sample is faster there
+                         } else if (has_general_midpass_barrier || fb_fetch_gmem_unsupported) {
+                             if (can_fallback_to_sysmem(rp)) {
+@@ -5475,7 +5570,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         if (x1e_prof_armed) x1e_prof_coal_p++;
+                     } else {
+                         const bool was_fast_chain = writer.sysmem_fast_chain();
+-                        st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask, sys_fb_raster_order, sep_stencil_ptr);
++                        PixelRect depth_clear{};
++                        bool next_clears = false;
++                        const bool part = part_of_depth_to_clear(ci, rp, sep_stencil_ptr != nullptr, depth_clear, next_clears);
++                        const auto &ds = rp.depth_stencil;
++                        if (!rp.has_depth_stencil || ds.va != was_clean.va) clean_depth = was_clean;
++                        if (part && next_clears && !sys_has_any_barrier && depth_clear.x1 > depth_clear.x0 && one_quad(ci)) {
++                            cur_pass_state.keep_depth = true;
++                            cur_sysmem_pass_has_depth = false; // not dirty afterwards
++                            auto &c = clean_depth;
++                            c = was_clean;
++                            if (c.va == ds.va && c.format == ds.pixel_format && c.value == ds.clear_value[0] && c.area.x0 <= depth_clear.x0 &&
++                                c.area.y0 <= depth_clear.y0 && c.area.x1 >= depth_clear.x1 && c.area.y1 >= depth_clear.y1) {
++                                depth_clear = {};
++                            } else {
++                                c = {ds.va, ds.pixel_format, ds.clear_value[0], depth_clear};
++                            }
++                        }
++                        st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask, sys_fb_raster_order, sep_stencil_ptr,
++                                                               part ? &depth_clear : nullptr);
+                         if (st != NM_EMIT_OK) return st;
+                         if (was_fast_chain && writer.sysmem_fast_chain() && x1e_prof_armed) {
+                             x1e_prof_fast_p++;
+@@ -5524,7 +5637,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         return e && e[0] != '\0' && e[0] != '0';
+                     }();
+                     const bool lrz_pass_env_ok =
+-                        !sDisableLrz && !custom_samples && !sys_fb_raster_order &&
++                        !sDisableLrz && !cur_pass_state.keep_depth && !custom_samples && !sys_fb_raster_order &&
+                         !sys_has_any_barrier && !need_msaa_gmem_clear_prepass;
+                     if (limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u) {
+                         if (lrz_pass_env_ok && rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -656,7 +656,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+                                                const NmRenderPassAttachmentDesc *resolve_colors,
+                                                uint32_t resolve_mask,
+                                                bool raster_order_feedback,
+-                                               const NmRenderPassAttachmentDesc *sep_stencil) {
++                                               const NmRenderPassAttachmentDesc *sep_stencil,
++                                               const PixelRect *depth_clear) {
+     // Phase 3 Layer 1/5/7: Sysmem direct rendering (Multi-MRT 1..8, MSAA 2x/4x + post-pass A2D resolve).
+     if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 8u) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+@@ -1093,7 +1094,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (st != NM_EMIT_OK) return st;
+     }
+     bool emitted_ds_clear = false;
+-    if (pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
++    if (pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR &&
++        !(depth_clear && depth_clear->x1 <= depth_clear->x0)) {
+         const auto &ds = pl.depth_stencil;
+         const bool ubwc = ds_is_ubwc;
+         // A740 HW depth is always TILE6_3 (TILE6_LINEAR rejected above, #228.2).
+@@ -1101,6 +1103,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         const uint64_t pixel_va = ds_pixel_va;
+         const uint32_t d_w = ds.width ? ds.width : pl.render_width;
+         const uint32_t d_h = ds.height ? ds.height : pl.render_height;
++        const PixelRect area = depth_clear ? PixelRect{depth_clear->x0, depth_clear->y0, std::min(depth_clear->x1, d_w), std::min(depth_clear->y1, d_h)}
++                                           : PixelRect{0u, 0u, d_w, d_h};
+         emitted_clear = true;
+         emitted_ds_clear = true;
+ 
+@@ -1160,14 +1164,14 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
+         if (st != NM_EMIT_OK) return st;
+ 
+-        const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
+-        const auto br = GRAS_A2D_DEST_BR(A7XX, .x = d_w - 1, .y = d_h - 1);
++        const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = area.x0, .y = area.y0);
++        const auto br = GRAS_A2D_DEST_BR(A7XX, .x = area.x1 - 1, .y = area.y1 - 1);
+         const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
+         st = writer.emit_pkt4(tl.reg, rect, 2);
+         if (st != NM_EMIT_OK) return st;
+ 
+-        const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+-        const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = d_w - 1, .y = d_h - 1);
++        const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = area.x0, .y = area.y0);
++        const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = area.x1 - 1, .y = area.y1 - 1);
+         const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
+         st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+         if (st != NM_EMIT_OK) return st;

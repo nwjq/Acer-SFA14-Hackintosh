@@ -1,0 +1,331 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/X1EDrawConstants.hpp b/cpp/air-to-nir/include/air_to_nir/X1EDrawConstants.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/X1EDrawConstants.hpp
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++
++// Fragment functions that read the parameters of their draw as buffer[index], with an index that is flat over the
++// primitive, fetch the same few vectors for every pixel. Each fetch costs about as much as a third of a blended pixel
++// on an X1-85. When all lanes of a wave have the same index, which is nearly always, one fetch into shared registers
++// does for the wave. Skia writes all its shaders like this.
++namespace x1e_draw_constants {
++
++// Local reflection extension, next to x1e_mip::binding (11) and x1e_stage::tileArgument (12): desc_slot is a free
++// buffer slot that gets a constant buffer descriptor of the buffer at metal_index, since only constant buffers can be
++// read into shared registers. buffer_size 0: the function was looked at and there is nothing to do.
++constexpr uint32_t binding = 15;
++constexpr uint32_t bufferSlots = 31;
++constexpr uint32_t maxTables = 2;
++constexpr uint32_t maxStride = 1024;
++constexpr uint32_t maxBytes = 0x7FFF * 16; // of a constant buffer descriptor
++
++struct Table {
++    uint8_t source, slot;
++};
++
++struct Layout {
++    Table table[maxTables] = {};
++    uint32_t count = 0;
++
++    bool append(uint32_t source, uint32_t slot) {
++        if (count >= maxTables || source >= bufferSlots || slot >= bufferSlots || slot == source) return false;
++        table[count++] = {uint8_t(source), uint8_t(slot)};
++        return true;
++    }
++    bool matches(const Layout &other) const {
++        if (count != other.count) return false;
++        for (uint32_t i = 0; i < count; ++i)
++            if (table[i].source != other.table[i].source || table[i].slot != other.table[i].slot) return false;
++        return true;
++    }
++};
++
++} // namespace x1e_draw_constants
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -13,6 +13,7 @@
+ #include <fcntl.h>
+ #include <map>
+ #include "air_to_nir/X1EMipWrite.hpp"
++#include "air_to_nir/X1EDrawConstants.hpp"
+ 
+ #include <string>
+ #include <memory>
+@@ -1085,6 +1086,17 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+         }
+     }
+ 
++    // Fragment functions of older builds that may read the parameters of a draw with a fetch per pixel.
++    if (r.stage == NM_AIR_STAGE_FRAGMENT) {
++        bool reads = false, known = false, flat = false;
++        for (uint32_t i = 0; i < n_bind; ++i) {
++            reads |= r.bindings[i].kind == NM_AIR_BIND_BUFFER_DEVICE && !(r.bindings[i].access & NM_AIR_ACCESS_WRITE);
++            known |= r.bindings[i].kind == x1e_draw_constants::binding;
++        }
++        for (uint32_t i = 0; i < n_in; ++i) flat |= r.inputs[i].flat != 0u;
++        if (reads && flat && !known) return fail_load(NM_AIR_CACHE_ERR_MISMATCH);
++    }
++
+     if ((ast = alloc_arr(r.outputs, n_out, 1024u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+     r.output_count = n_out;
+     for (uint32_t i = 0; i < n_out; ++i) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_internal.hpp b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+--- a/cpp/air-to-nir/src/air_to_nir_internal.hpp
++++ b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+@@ -57,6 +57,10 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
+ // shuffles with an index below 32. Reductions have a cluster size of 32. This pass turns them into operations on the
+ // wave, for `count` groups at most. Relative shuffles, four-word ballots and quad operations mean the wave as usual.
+ bool lower_simd_groups(nir_shader *nir, unsigned count);
++
++// The parameters that a fragment function reads as buffer[flat index], fetched once per wave. After ir3_finalize_nir,
++// which joins neighbouring loads. See X1EDrawConstants.hpp.
++void preload_draw_constants(nir_shader *nir, LoweredReflectionMeta &meta);
+ #endif
+ 
+ } // namespace nm::air
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -4242,6 +4242,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+ 
+     struct ir3_shader_nir_options ir3_nir_opts{};
+     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
++    preload_draw_constants(nir, res.meta);
+     struct FreeNir { void operator()(nir_shader *n) const { ralloc_free(n); } };
+     std::unique_ptr<nir_shader, FreeNir> before_hoist(has_loop(&nir_shader_get_entrypoint(nir)->body) ? nir_shader_clone(nullptr, nir) : nullptr);
+     if (before_hoist) {
+diff --git a/cpp/air-to-nir/src/x1e_draw_constants.cpp b/cpp/air-to-nir/src/x1e_draw_constants.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/air-to-nir/src/x1e_draw_constants.cpp
+@@ -0,0 +1,226 @@
++// SPDX-License-Identifier: MIT
++// Parameters of a draw, fetched once per wave. See X1EDrawConstants.hpp.
++#include "air_to_nir_internal.hpp"
++#include "air_to_nir/X1EDrawConstants.hpp"
++
++#ifdef NM_AIR_HAS_MESA
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++namespace nm::air {
++namespace {
++
++using namespace x1e_draw_constants;
++
++struct Load {
++    nir_intrinsic_instr *instr;
++    uint32_t offset;
++};
++
++struct Group {
++    nir_def *buffer;
++    uint32_t slot, desc_set;
++    nir_intrinsic_instr *index; // load_input
++    unsigned component;
++    uint32_t stride;
++    std::vector<Load> loads;
++};
++
++bool buffer_slot(nir_src src, uint32_t &slot, uint32_t &desc_set) {
++    nir_instr *parent = nir_def_instr(src.ssa);
++    if (parent->type != nir_instr_type_intrinsic) return false;
++    auto *handle = nir_instr_as_intrinsic(parent);
++    if (handle->intrinsic != nir_intrinsic_bindless_resource_ir3 || !nir_src_is_const(handle->src[0])) return false;
++    slot = nir_src_as_uint(handle->src[0]);
++    desc_set = nir_intrinsic_desc_set(handle);
++    return slot < bufferSlots;
++}
++
++// offset = index * stride + constant
++bool split_offset(nir_def *offset, Group &group, uint32_t &constant) {
++    nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(offset, 0));
++    constant = 0;
++    for (int depth = 0; depth < 4 && nir_scalar_is_alu(s); ++depth) {
++        const nir_op op = nir_scalar_alu_op(s);
++        if (op != nir_op_iadd && op != nir_op_ior && op != nir_op_imul && op != nir_op_ishl && op != nir_op_amul)
++            return false;
++        nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
++        nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
++        if (nir_scalar_is_const(a) && op != nir_op_ishl) std::swap(a, b);
++        if (!nir_scalar_is_const(b)) return false;
++        const uint32_t value = nir_scalar_as_uint(b);
++        if (op == nir_op_iadd || op == nir_op_ior) {
++            if (value >= maxStride) return false;
++            // The bits of an or must be free: only behind a product with a power of two, checked below.
++            if (op == nir_op_ior) {
++                if (!nir_scalar_is_alu(a) || nir_scalar_alu_op(a) != nir_op_ishl) return false;
++                nir_scalar shift = nir_scalar_chase_movs(nir_scalar_chase_alu_src(a, 1));
++                if (!nir_scalar_is_const(shift) || (value >> (nir_scalar_as_uint(shift) & 31u))) return false;
++            }
++            constant += value;
++            s = a;
++            continue;
++        }
++        if (op == nir_op_ishl && value > 10u) return false;
++        group.stride = op == nir_op_ishl ? 1u << value : value;
++        if (!nir_scalar_is_intrinsic(a) || nir_scalar_intrinsic_op(a) != nir_intrinsic_load_input) return false;
++        group.index = nir_instr_as_intrinsic(nir_def_instr(a.def));
++        group.component = a.comp;
++        return nir_src_is_const(group.index->src[0]) && a.def->bit_size == 32u;
++    }
++    return false;
++}
++
++} // namespace
++
++static bool preload(nir_shader *nir, LoweredReflectionMeta &meta) {
++    static const bool on = [] {
++        const char *e = std::getenv("NM_AIR_DRAW_CONSTANTS");
++        return !e || e[0] != '0';
++    }();
++    if (!on || nir->info.stage != MESA_SHADER_FRAGMENT) return false;
++
++    uint32_t used = 0, readable = 0, twice = 0;
++    for (const auto &b : meta.bindings) {
++        // Argument buffers and the address table can reach any slot.
++        if (b.kind == NM_AIR_BIND_ARGUMENT_BUFFER) return false;
++        const bool buffer = b.kind == NM_AIR_BIND_BUFFER_DEVICE || b.kind == NM_AIR_BIND_BUFFER_CONSTANT ||
++                            b.kind == NM_AIR_BIND_BUFFER_THREADGROUP || b.kind == NM_AIR_BIND_VISIBLE_FN_TABLE;
++        if (buffer && b.metal_index < bufferSlots) {
++            twice |= used & 1u << b.metal_index;
++            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == b.metal_index && !(b.access & NM_AIR_ACCESS_WRITE))
++                readable |= 1u << b.metal_index;
++            used |= 1u << b.metal_index;
++        }
++        if (b.desc_slot < bufferSlots) used |= 1u << b.desc_slot;
++    }
++    readable &= ~twice;
++    if (!readable) return false;
++
++    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++    std::vector<Group> groups;
++    nir_foreach_block (block, impl) {
++        nir_foreach_instr (instr, block) {
++            if (instr->type != nir_instr_type_intrinsic) continue;
++            auto *load = nir_instr_as_intrinsic(instr);
++            if (load->intrinsic != nir_intrinsic_load_ssbo || load->def.bit_size != 32u || load->def.num_components > 4u ||
++                !(nir_intrinsic_access(load) & ACCESS_CAN_REORDER) || nir_intrinsic_offset_shift(load) != 0u)
++                continue;
++            Group group{};
++            uint32_t offset = 0;
++            if (!buffer_slot(load->src[0], group.slot, group.desc_set) || !(readable & 1u << group.slot) ||
++                !split_offset(load->src[1].ssa, group, offset))
++                continue;
++            if (group.stride < 16u || group.stride > maxStride || (group.stride & 15u) || (offset & 3u) ||
++                offset + load->def.num_components * 4u > group.stride)
++                continue;
++            group.buffer = load->src[0].ssa;
++            Group *known = nullptr;
++            for (auto &g : groups)
++                if (g.slot == group.slot) known = &g;
++            if (!known) {
++                groups.push_back(group);
++                known = &groups.back();
++            } else if (known->stride != group.stride || known->component != group.component ||
++                       nir_intrinsic_base(known->index) != nir_intrinsic_base(group.index) ||
++                       nir_intrinsic_component(known->index) != nir_intrinsic_component(group.index) ||
++                       nir_src_as_uint(known->index->src[0]) != nir_src_as_uint(group.index->src[0])) {
++                continue;
++            }
++            known->loads.push_back({load, offset});
++        }
++    }
++
++    bool progress = false;
++    nir_builder b = nir_builder_create(impl);
++    uint32_t tables = 0;
++    for (auto &group : groups) {
++        // One load hides behind the time that the color takes anyway.
++        uint32_t vectors = 0;
++        for (const auto &l : group.loads) vectors |= 1u << std::min(l.offset / 16u, 31u);
++        const uint32_t freeSlots = ~used & ((1u << bufferSlots) - 1u);
++        if (__builtin_popcount(vectors) < 2 || !freeSlots || tables >= maxTables) continue;
++        const uint32_t slot = uint32_t(__builtin_ctz(freeSlots));
++        used |= 1u << slot;
++        ++tables;
++
++        b.cursor = nir_before_impl(impl);
++        nir_instr *index_copy = nir_instr_clone(nir, &group.index->instr);
++        auto *copy = nir_instr_as_intrinsic(index_copy);
++        copy->src[0] = nir_src_for_ssa(nir_imm_int(&b, int(nir_src_as_uint(group.index->src[0]))));
++        nir_builder_instr_insert(&b, index_copy);
++        nir_def *index = nir_channel(&b, &copy->def, group.component);
++        nir_def *first = nir_read_first_invocation(&b, index);
++        nir_def *shared_base = nir_imul_imm(&b, first, group.stride), *base = nir_imul_imm(&b, index, group.stride);
++        struct _nir_bindless_resource_ir3_indices set{};
++        set.desc_set = group.desc_set;
++        nir_def *table = _nir_build_bindless_resource_ir3(&b, 32, nir_imm_int(&b, int(slot)), set);
++        nir_def *buffer = _nir_build_bindless_resource_ir3(&b, 32, nir_imm_int(&b, int(group.slot)), set);
++
++        std::vector<nir_def *> fast, slow;
++        nir_def *same = nir_vote_all(&b, 1, nir_ieq(&b, index, first));
++        nir_if *nif = nir_push_if(&b, nir_iand(&b, same, nir_ult_imm(&b, first, maxBytes / group.stride)));
++        for (const auto &l : group.loads) {
++            struct _nir_load_ubo_indices idx{};
++            idx.align_mul = 16u;
++            idx.align_offset = l.offset & 15u;
++            idx.range_base = 0u;
++            idx.range = ~0u; // not copied to the constant file
++            fast.push_back(_nir_build_load_ubo(&b, l.instr->def.num_components, 32, table,
++                                               nir_iadd_imm(&b, shared_base, l.offset), idx));
++        }
++        nir_push_else(&b, nif);
++        for (const auto &l : group.loads) {
++            struct _nir_load_ssbo_indices idx{};
++            idx.access = nir_intrinsic_access(l.instr);
++            idx.align_mul = 16u;
++            idx.align_offset = l.offset & 15u;
++            slow.push_back(_nir_build_load_ssbo(&b, l.instr->def.num_components, 32, buffer,
++                                                nir_iadd_imm(&b, base, l.offset), idx));
++        }
++        nir_pop_if(&b, nif);
++        for (size_t i = 0; i < group.loads.size(); ++i) {
++            nir_def *value = nir_if_phi(&b, fast[i], slow[i]);
++            nir_def_rewrite_uses(&group.loads[i].instr->def, value);
++            nir_instr_remove(&group.loads[i].instr->instr);
++        }
++
++        NmAirBinding binding_{};
++        binding_.kind = binding;
++        binding_.metal_index = group.slot;
++        binding_.access = NM_AIR_ACCESS_READ;
++        binding_.desc_set = group.desc_set;
++        binding_.desc_slot = slot;
++        binding_.address_space = 2u;
++        binding_.buffer_size = group.stride;
++        std::snprintf(binding_.name, sizeof(binding_.name), "%s", "__nm_draw_constants");
++        meta.bindings.push_back(binding_);
++        progress = true;
++    }
++    if (!progress) return false;
++    nir_progress(true, impl, nir_metadata_none);
++    nir_opt_copy_prop(nir);
++    nir_opt_cse(nir);
++    nir_opt_dce(nir);
++    nir_shader_gather_info(nir, impl);
++    return true;
++}
++
++void preload_draw_constants(nir_shader *nir, LoweredReflectionMeta &meta) {
++    if (nir->info.stage != MESA_SHADER_FRAGMENT || preload(nir, meta)) return;
++    // Tells cached functions that were looked at from those of older builds.
++    for (const auto &b : meta.bindings) {
++        if (b.kind != NM_AIR_BIND_BUFFER_DEVICE || (b.access & NM_AIR_ACCESS_WRITE)) continue;
++        NmAirBinding none{};
++        none.kind = binding;
++        none.desc_set = b.desc_set;
++        std::snprintf(none.name, sizeof(none.name), "%s", "__nm_draw_constants");
++        meta.bindings.push_back(none);
++        return;
++    }
++}
++
++} // namespace nm::air
++#endif

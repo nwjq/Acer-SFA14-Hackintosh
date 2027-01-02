@@ -995,7 +995,7 @@ int main() {
     @autoreleasepool {
         dev = MTLCreateSystemDefaultDevice();
         printf("device %s\n", dev.name.UTF8String);
-        if (![dev.name containsString:@"Adreno"]) {
+        if (![dev.name containsString:@"Snapdragon"]) {
             printf("SKIP raytracing_objects: it reads the X1E structure layout\n");
             return 0;
         }

@@ -203,7 +203,7 @@ int main() {
                             fails += !test(manual, bulk, flip, offset);
                             n++;
                         }
-        if ([dev.name containsString:@"Adreno"])
+        if ([dev.name containsString:@"Snapdragon"])
             @autoreleasepool {
                 if (!samplerPool()) {
                     printf("FAIL sampler pool\n");

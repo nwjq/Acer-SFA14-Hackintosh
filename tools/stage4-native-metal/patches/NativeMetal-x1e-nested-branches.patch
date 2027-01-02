@@ -1,0 +1,293 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -14288,7 +14288,8 @@ private:
+                               bool dag_mode,
+                               uint32_t loop_hdr,
+                               const std::unordered_set<uint32_t> *loop_members,
+-                              bool irr_loop_mode) -> bool {
++                              bool irr_loop_mode,
++                              const std::function<bool(uint32_t)> *nest = nullptr) -> bool {
+             std::unordered_map<uint32_t, AirVal> bb_vals;
+             bool has_term = false;
+             const AirInst *term_ptr = nullptr;
+@@ -14307,8 +14308,9 @@ private:
+                 nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target)), 1);
+                 if ((loop_hdr != UINT32_MAX || irr_loop_mode) && loop_members && !loop_members->count(target)) {
+                     nir_jump(&b_, nir_jump_break);
++                    return true;
+                 }
+-                return true;
++                return !nest || (*nest)(target);
+             };
+ 
+             if (!has_term || !term_ptr) {
+@@ -14585,6 +14587,29 @@ private:
+ 
+             std::vector<uint8_t> emitted_sn(nsn, 0);
+ 
++            // A child loop on its own. The block that it leaves to is in pc_var.
++            auto emit_loop_sn = [&](uint32_t sni) -> bool {
++                const uint32_t ch = snodes[sni].entry;
++                bool child_all_exits_jumped = false;
++                nir_loop *cloop = nir_push_loop(&b_);
++                if (!emit_child_loop(ch, child_all_exits_jumped)) return false;
++                if (!child_all_exits_jumped && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
++                    nir_if *ex_if = nir_push_if(
++                        &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
++                    nir_jump(&b_, nir_jump_break);
++                    nir_pop_if(&b_, ex_if);
++                }
++                nir_pop_loop(&b_, cloop);
++                for (uint32_t eb : loop_exit_bbs[sni]) {
++                    if (eb < nbb && region_set.count(eb)) live_bb[eb] = 1;
++                }
++                if (loop_exit_bbs[sni].size() == 1u) {
++                    const uint32_t only_eb = *loop_exit_bbs[sni].begin();
++                    if (!top_level_dag && (only_eb >= nbb || !region_set.count(only_eb))) nir_jump(&b_, nir_jump_break);
++                }
++                return true;
++            };
++
+             auto emit_flat_subset = [&](const std::unordered_set<uint32_t> &sub) -> bool {
+                 if (sub.empty()) return true;
+                 if (top_level_dag) ++dynamic_cf_depth_;
+@@ -14594,40 +14619,11 @@ private:
+                     const SuperNode &sn = snodes[sni];
+                     if (!live_bb[sn.entry]) continue;
+                     emitted_sn[sni] = 1;
+-                    if (!sn.is_loop) {
+-                        nir_if *nif = nir_push_if(
+-                            &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
+-                        ok = emit_block(sn.entry, top_level_dag, loop_hdr, loop_members_ptr, false);
+-                        nir_pop_if(&b_, nif);
+-                    } else {
+-                        const uint32_t ch = sn.entry;
+-                        nir_if *guard_if = nir_push_if(
+-                            &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
+-                        bool child_all_exits_jumped = false;
+-                        nir_loop *cloop = nir_push_loop(&b_);
+-                        ok = emit_child_loop(ch, child_all_exits_jumped);
+-                        if (ok && !child_all_exits_jumped &&
+-                            !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+-                            nir_if *ex_if = nir_push_if(
+-                                &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
+-                            nir_jump(&b_, nir_jump_break);
+-                            nir_pop_if(&b_, ex_if);
+-                        }
+-                        nir_pop_loop(&b_, cloop);
+-                        if (ok) {
+-                            for (uint32_t eb : loop_exit_bbs[sni]) {
+-                                if (eb < nbb && region_set.count(eb)) live_bb[eb] = 1;
+-                            }
+-                            if (loop_exit_bbs[sni].size() == 1u) {
+-                                const uint32_t only_eb = *loop_exit_bbs[sni].begin();
+-                                if (!top_level_dag &&
+-                                    (only_eb >= nbb || !region_set.count(only_eb))) {
+-                                    nir_jump(&b_, nir_jump_break);
+-                                }
+-                            }
+-                        }
+-                        nir_pop_if(&b_, guard_if);
+-                    }
++                    nir_if *nif = nir_push_if(
++                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
++                    ok = sn.is_loop ? emit_loop_sn(sni)
++                                    : emit_block(sn.entry, top_level_dag, loop_hdr, loop_members_ptr, false);
++                    nir_pop_if(&b_, nif);
+                     if (!ok) break;
+                 }
+                 if (top_level_dag) --dynamic_cf_depth_;
+@@ -14642,6 +14638,100 @@ private:
+                 return bb_to_sn.at(target_bb);
+             };
+ 
++            // A branch whose sides share blocks that do not end it, like an early return. Blocks that only one side reaches
++            // go inside that side, by the dominator tree, and only the shared ones test pc_var. The lanes of a wave that
++            // return early then skip the rest with one jump, and the others test nothing for each block in between.
++            struct Nest {
++                std::unordered_map<uint32_t, std::vector<uint32_t>> children; // by immediate dominator, in topological order
++                std::unordered_map<uint32_t, uint32_t> idom;
++            };
++            static const bool s_nested_cfg = []() {
++                const char *e = std::getenv("NM_AIR_NESTED_CFG");
++                return !e || e[0] != '0';
++            }();
++            constexpr uint32_t kMaxNest = 16u;
++            uint32_t nest_depth = 0u;
++
++            auto build_nest = [&](uint32_t root, const std::unordered_set<uint32_t> &sub, Nest &nest) -> bool {
++                if (!s_nested_cfg) return false;
++                std::unordered_map<uint32_t, uint32_t> level;
++                level[root] = 0u;
++                for (uint32_t sni : sn_topo) {
++                    if (!sub.count(sni)) continue;
++                    if (emitted_sn[sni]) return false;
++                    uint32_t dom = UINT32_MAX;
++                    for (uint32_t p : g_preds[sni]) {
++                        if (p != root && !sub.count(p)) return false; // also entered from elsewhere
++                        if (!level.count(p)) return false;
++                        if (dom == UINT32_MAX) { dom = p; continue; }
++                        uint32_t q = p;
++                        while (dom != q) {
++                            uint32_t &deep = level.at(dom) > level.at(q) ? dom : q;
++                            if (level.at(dom) == level.at(q)) {
++                                dom = nest.idom.at(dom);
++                                q = nest.idom.at(q);
++                            } else {
++                                deep = nest.idom.at(deep);
++                            }
++                        }
++                    }
++                    if (dom == UINT32_MAX) return false;
++                    nest.idom[sni] = dom;
++                    level[sni] = level.at(dom) + 1u;
++                    nest.children[dom].push_back(sni);
++                }
++                return true;
++            };
++
++            std::function<bool(uint32_t, const Nest &)> emit_nest;
++            // After the edge from u to target, with pc_var set: what only this edge leads to follows at once.
++            auto follow_edge = [&](uint32_t u, uint32_t target, const Nest &nest) -> bool {
++                const uint32_t t = resolve_sn(target);
++                if (t == EXIT || emitted_sn[t] || g_preds[t].size() != 1u || g_preds[t][0] != u || nest_depth >= kMaxNest) return true;
++                const auto it = nest.idom.find(t);
++                if (it == nest.idom.end() || it->second != u) return true;
++                // Two cases of a switch may go to the same block.
++                const auto &term = fn.blocks[snodes[u].entry].insts.back();
++                uint32_t edges = uint32_t(term.br_false_bb == target);
++                if (term.kind == InstKind::Switch) {
++                    if (term.sw_cases.size() > 4u) return true;
++                    for (const auto &sc : term.sw_cases) edges += uint32_t(sc.bb_idx == target);
++                } else {
++                    edges = 1u;
++                    if (term.br_is_cond && term.br_true_bb == term.br_false_bb) return true;
++                }
++                if (edges != 1u) return true;
++                ++nest_depth;
++                const bool ok = emit_nest(t, nest);
++                --nest_depth;
++                return ok;
++            };
++            auto emit_children = [&](uint32_t u, const Nest &nest) -> bool {
++                const auto it = nest.children.find(u);
++                if (it == nest.children.end()) return true;
++                for (uint32_t c : it->second) {
++                    if (emitted_sn[c] || !live_bb[snodes[c].entry]) continue;
++                    nir_if *nif = nir_push_if(
++                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(snodes[c].entry)));
++                    const bool ok = emit_nest(c, nest);
++                    nir_pop_if(&b_, nif);
++                    if (!ok) return false;
++                }
++                return true;
++            };
++            emit_nest = [&](uint32_t u, const Nest &nest) -> bool {
++                emitted_sn[u] = 1;
++                if (snodes[u].is_loop) {
++                    if (!emit_loop_sn(u)) return false;
++                    if (nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) return true;
++                } else {
++                    const std::function<bool(uint32_t)> follow = [&](uint32_t target) { return follow_edge(u, target, nest); };
++                    if (!emit_block(snodes[u].entry, top_level_dag, loop_hdr, loop_members_ptr, false, &follow)) return false;
++                    if (nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) return true;
++                }
++                return emit_children(u, nest);
++            };
++
+             std::function<bool(uint32_t, uint32_t)> emit_range = [&](uint32_t start_sn, uint32_t stop_sn) -> bool {
+                 uint32_t cur = start_sn;
+                 while (cur != stop_sn && cur != EXIT) {
+@@ -14915,6 +15005,10 @@ private:
+                         }
+ 
+                         // Local fallback for non-tree branch diamond
++                        std::unordered_set<uint32_t> sub = reach_t;
++                        sub.insert(reach_f.begin(), reach_f.end());
++                        Nest nest;
++                        const bool nested = build_nest(cur, sub, nest);
+                         auto emit_edge_pc = [&](uint32_t target) -> bool {
+                             if (!emit_edge_copies(bi, target, bb_vals, top_level_dag)) return false;
+                             if (target < nbb) {
+@@ -14924,24 +15018,38 @@ private:
+                             nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target)), 1);
+                             if (!top_level_dag && loop_members_ptr && !loop_members_ptr->count(target)) {
+                                 nir_jump(&b_, nir_jump_break);
++                                return true;
+                             }
+-                            return true;
++                            return !nested || follow_edge(cur, target, nest);
+                         };
++                        if (nested && top_level_dag) ++dynamic_cf_depth_;
+                         nir_if *bif = nir_push_if(&b_, dyn_cond);
+                         bool ok = emit_edge_pc(t_bb);
+                         nir_push_else(&b_, bif);
+                         if (ok) ok = emit_edge_pc(f_bb);
+                         nir_pop_if(&b_, bif);
++                        if (ok && nested) ok = emit_children(cur, nest);
++                        if (nested && top_level_dag) --dynamic_cf_depth_;
+                         if (!ok) return false;
+-                        std::unordered_set<uint32_t> sub = reach_t;
+-                        sub.insert(reach_f.begin(), reach_f.end());
+-                        if (!emit_flat_subset(sub)) return false;
++                        if (!nested && !emit_flat_subset(sub)) return false;
+                         if (M != EXIT && M != stop_sn) live_bb[snodes[M].entry] = 1;
+                         cur = M;
+                         continue;
+                     }
+ 
+                     if (inst.kind == InstKind::Switch && dyn_sval) {
++                        std::vector<uint32_t> starts;
++                        for (const auto &sc : inst.sw_cases) {
++                            const uint32_t s_sn = resolve_sn(sc.bb_idx);
++                            if (s_sn != M && s_sn != EXIT) starts.push_back(s_sn);
++                        }
++                        {
++                            const uint32_t d_sn = resolve_sn(inst.br_false_bb);
++                            if (d_sn != M && d_sn != EXIT) starts.push_back(d_sn);
++                        }
++                        const std::unordered_set<uint32_t> sub = collect_region_until(starts, M);
++                        Nest nest;
++                        const bool nested = build_nest(cur, sub, nest);
+                         auto emit_edge_pc = [&](uint32_t target) -> bool {
+                             if (!emit_edge_copies(bi, target, bb_vals, top_level_dag)) return false;
+                             if (target < nbb) {
+@@ -14951,31 +15059,27 @@ private:
+                             nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target)), 1);
+                             if (!top_level_dag && loop_members_ptr && !loop_members_ptr->count(target)) {
+                                 nir_jump(&b_, nir_jump_break);
++                                return true;
+                             }
+-                            return true;
++                            return !nested || follow_edge(cur, target, nest);
+                         };
+-                        std::vector<uint32_t> starts;
+                         std::vector<nir_if *> sw_ifs;
+                         bool ok = true;
++                        if (nested && top_level_dag) ++dynamic_cf_depth_;
+                         for (const auto &sc : inst.sw_cases) {
+-                            const uint32_t s_sn = resolve_sn(sc.bb_idx);
+-                            if (s_sn != M && s_sn != EXIT) starts.push_back(s_sn);
+                             nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, dyn_sval, static_cast<int64_t>(sc.val)));
+                             sw_ifs.push_back(sif);
+                             if (ok) ok = emit_edge_pc(sc.bb_idx);
+                             nir_push_else(&b_, sif);
+                         }
+-                        {
+-                            const uint32_t d_sn = resolve_sn(inst.br_false_bb);
+-                            if (d_sn != M && d_sn != EXIT) starts.push_back(d_sn);
+-                        }
+                         if (ok) ok = emit_edge_pc(inst.br_false_bb);
+                         for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) {
+                             nir_pop_if(&b_, *it);
+                         }
++                        if (ok && nested) ok = emit_children(cur, nest);
++                        if (nested && top_level_dag) --dynamic_cf_depth_;
+                         if (!ok) return false;
+-                        std::unordered_set<uint32_t> sub = collect_region_until(starts, M);
+-                        if (!emit_flat_subset(sub)) return false;
++                        if (!nested && !emit_flat_subset(sub)) return false;
+                         if (M != EXIT && M != stop_sn) live_bb[snodes[M].entry] = 1;
+                         cur = M;
+                         continue;

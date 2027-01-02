@@ -71,6 +71,6 @@ int main(int argc, char **argv) {
         for (int k = 0; k < 3000 && (scheduled < count || completed < count); k++) usleep(1000);
         printf("%s: %d scheduled and %d completed of %d, %d surfaces not drawn when scheduled, %d out of order, %d wrong\n",
                device.name.UTF8String, scheduled.load(), completed.load(), count, unfinished.load(), order.load(), wrong.load());
-        return scheduled != count || completed != count || order || wrong || (unfinished && [device.name containsString:@"Adreno"]);
+        return scheduled != count || completed != count || order || wrong || (unfinished && [device.name containsString:@"Snapdragon"]);
     }
 }
