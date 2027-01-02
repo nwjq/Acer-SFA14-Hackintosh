@@ -8,6 +8,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOWorkLoop.h>
 #include <mach/kmod.h>
 #include <sys/errno.h>
 #include <sys/kern_control.h>
@@ -24,13 +25,22 @@ int ACMKernCredentialDelete(void *credential);
 int LibCall_ACMCredentialSetProperty(void *credential, uint32_t property, const void *value, size_t length);
 int LibCall_ACMContexAddCredentialWithScope(void *transport, void *transportContext, void *context, void *credential, uint32_t scope);
 int ProcessRawCommand(const void *command, size_t length, void *reply, uint32_t *replyLength, uint64_t permissions);
+int Env_SetVariable(uint64_t permissions, uint32_t variable, const void *value, size_t length);
+// AppleKeyStore::copy_keybag_uuid. The keybag of a user's session has the handle -uid.
+int copyKeybagUUID(void *keyStore, uint64_t session, int handle, void **uuid, uint32_t *length)
+    __asm("__ZN13AppleKeyStore16copy_keybag_uuidEyiPPvPj");
 }
 
 namespace {
 
 constexpr uint64_t kAllPermissions = ~0ull;
 constexpr uint32_t kBiometryMatched = 3, kScopeContext = 1, kTouchID = 4;
-enum { kPropFlags = 0x65, kPropIdentity = 0x12c, kPropDBHash = 0x12d, kPropCatacomb = 0x12e, kPropUser = 0x131 };
+// The readers the machine has. ACM lets one permission change them, and refuses all permissions together.
+constexpr uint64_t kSetReaders = 1ull << 59;
+constexpr uint32_t kVariableReaders = 6;
+constexpr uint8_t kReaderTouchID = 1;
+constexpr uint64_t kAnySession = -2ull;  // 0 counts as missing
+enum { kPropKeybag = 0x64, kPropFlags = 0x65, kPropIdentity = 0x12c, kPropDBHash = 0x12d, kPropCatacomb = 0x12e, kPropUser = 0x131 };
 
 kern_ctl_ref gControl;
 IOLock *gLock;
@@ -52,6 +62,13 @@ int transport(void *, uint8_t opcode, void *, const void *in, size_t inLength, v
     return rc;
 }
 
+// AppleKeyStore handles its requests one at a time on its work loop, so this one goes there too.
+int readKeybag(OSObject *keyStore, void *uid, void *uuid, void *length, void *)
+{
+    return copyKeybagUUID(keyStore, kAnySession, -static_cast<int>(reinterpret_cast<uintptr_t>(uid)),
+                          static_cast<void **>(uuid), static_cast<uint32_t *>(length));
+}
+
 int addMatch(const acer_touchid_match &match)
 {
     if (!match.context_len || match.context_len > sizeof(match.context)) return EINVAL;
@@ -67,6 +84,21 @@ int addMatch(const acer_touchid_match &match)
     set(kPropCatacomb, match.catacomb, sizeof(match.catacomb));
     set(kPropDBHash, match.db_hash, sizeof(match.db_hash));
     set(kPropUser, &match.uid, sizeof(match.uid));
+    // A key that asks for a finger only accepts a credential that names the keybag of its user.
+    void *keybag = nullptr;
+    uint32_t keybagLength = 0;
+    int bag = -1;
+    OSDictionary *matching = IOService::serviceMatching("AppleKeyStore");
+    IOService *keyStore = IOService::copyMatchingService(matching);
+    OSSafeReleaseNULL(matching);
+    if (keyStore) bag = keyStore->getWorkLoop()->runAction(readKeybag, keyStore, reinterpret_cast<void *>(static_cast<uintptr_t>(match.uid)), &keybag, &keybagLength);
+    OSSafeReleaseNULL(keyStore);
+    if (!bag) {
+        set(kPropKeybag, keybag, keybagLength);
+        IOFreeData(keybag, keybagLength);
+    }
+    // Without a reader on its list, ACM does not look at the credential when a key asks for it.
+    int reader = Env_SetVariable(kSetReaders, kVariableReaders, &kReaderTouchID, sizeof(kReaderTouchID));
     if (!rc) {
         // The callee authenticates the callback with a constant of its own, 0xc82.
         void *callback = ptrauth_sign_unauthenticated(ptrauth_strip(reinterpret_cast<void *>(&transport), ptrauth_key_function_pointer),
@@ -76,7 +108,7 @@ int addMatch(const acer_touchid_match &match)
     }
     if (credential) ACMKernCredentialDelete(credential);
     ACMKernContextDelete(context, false);
-    IOLog("[x1e-touchid] credential for uid %u: %d\n", match.uid, rc);
+    IOLog("[x1e-touchid] credential for uid %u: %d, reader %d, keybag %d\n", match.uid, rc, reader, bag);
     return rc ? EIO : 0;
 }
 

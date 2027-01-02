@@ -596,6 +596,7 @@ compile_obj(touchid_src, touchid_out / "X1ETouchID.o",
     "stop": "_x1e_touchid_stop",
     "libraries": {
         "com.apple.driver.AppleVPCredentialManager": "1.0",
+        "com.apple.driver.AppleVPKeyStore": "1.0",
         "com.apple.kpi.bsd": "18.0.0",
         "com.apple.kpi.iokit": "18.0.0",
         "com.apple.kpi.libkern": "18.0.0",
