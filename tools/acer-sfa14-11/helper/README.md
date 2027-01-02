@@ -19,7 +19,7 @@ Acer Helper 开机运行。桌面用户登录后，系统另行启动已授权�
 
 ## 开机启动的模块
 
-Wi-Fi、蓝牙、声音、外接显示器、视频编码、图形编译文件和图片文字识别各有一个 launchd 任务。它们的配置放在 `/Library/Application Support/Acer/Modules`，由 AcerHelper 开机时交给 launchd 启动（[Modules.m](Modules.m)），所以系统的登录项里只有宏碁控制台。启动后仍由 launchd 守护，更新或重启 AcerHelper 不影响正在运行的模块。「设置」页列出已安装的模块。
+Wi-Fi、蓝牙、声音、外接显示器、视频编码、图形编译文件和 AI 芯片（NPU）各有一个 launchd 任务。它们的配置放在 `/Library/Application Support/Acer/Modules`，由 AcerHelper 开机时交给 launchd 启动（[Modules.m](Modules.m)），所以系统的登录项里只有宏碁控制台。启动后仍由 launchd 守护，更新或重启 AcerHelper 不影响正在运行的模块。「设置」页列出已安装的模块。
 
 各模块自己的安装脚本仍把配置写进 `/Library/LaunchDaemons`。装完后再运行一次 `install-helper.sh`，配置会移进上面的目录。`--rollback` 会先把配置移回原处。
 

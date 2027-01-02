@@ -78,7 +78,7 @@ struct Module {
         Module(id: "org.x1e.dp0", title: "外接显示器", detail: "处理显示器的插拔", symbol: "display"),
         Module(id: "com.x1e.vt-encoderd", title: "视频硬件编码", detail: "录屏、导出视频更快更省电", symbol: "video.fill"),
         Module(id: "org.x1e.metal-modules", title: "图形编译文件", detail: "系统更新后补齐，做完就退出", symbol: "cube.fill"),
-        Module(id: "local.acer.live-text", title: "图片文字识别", detail: "让系统用 AI 芯片认图片里的文字", symbol: "text.viewfinder"),
+        Module(id: "local.acer.live-text", title: "AI 芯片（NPU）", detail: "加速系统的 AI 识别，如图片选字", symbol: "text.viewfinder"),
     ]
     static func installed() -> [Module] {
         all.filter { FileManager.default.fileExists(atPath: "/Library/Application Support/Acer/Modules/\($0.id).plist") }

@@ -390,6 +390,12 @@ static char edgeTargetKey;
     });
 }
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
+    // We start at boot, when nobody is logged in and the catalog cannot be read. System Settings asks for the cached list only,
+    // so read it again here while the last read failed or belongs to another user.
+    dispatch_sync([self cmdDispatchQueue], ^{
+        struct stat console;
+        if (self->_catalogError || (!stat("/dev/console",&console) && console.st_uid!=self->_owner)) [self refresh];
+    });
     // Preserve Apple's entitlement and audit-token validation.
     return [super listener:listener shouldAcceptNewConnection:connection];
 }
