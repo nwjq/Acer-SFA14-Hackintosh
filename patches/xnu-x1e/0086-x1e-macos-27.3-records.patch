@@ -1,0 +1,136 @@
+Subject: [PATCH] x1e: the records macOS 27.3 expects from the kernel
+
+macOS 27.3 was built for a newer kernel than the published source.
+
+- host_statistics64(HOST_VM_INFO64): 104 words, as in the macOS 27 SDK, not
+  62. Activity Monitor's service and Chrome ask for all of them, and each
+  call logged a warning about memory corruption.
+- nstat_tcp_descriptor: 16 more bytes before persona_id (the offsets
+  NetworkStatistics.framework reads). symptomsd drops a shorter record, so
+  no TCP connection was counted for any app.
+- MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB: runningboardd asks it for every
+  process it starts. The source has it only with CONFIG_JETSAM.
+
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -9426,6 +9426,13 @@
+ 	case MEMORYSTATUS_CMD_REARM_MEMLIMIT:
+ 		error = memorystatus_cmd_rearm_memlimit(args->pid, args->flags, ret);
+ 		break;
++#else /* CONFIG_JETSAM */
++	case MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB:
++		/* runningboardd asks this for every process it starts; here only the system-wide limit applies. */
++		*ret = (int32_t)args->flags > 0 ? (int32_t)args->flags :
++		    max_task_footprint_mb ? max_task_footprint_mb : INT32_MAX;
++		error = 0;
++		break;
+ #endif /* CONFIG_JETSAM */
+ 		/* Test commands */
+ #if DEVELOPMENT || DEBUG
+--- a/bsd/net/ntstat.h
++++ b/bsd/net/ntstat.h
+@@ -501,6 +501,7 @@
+ 	uuid_t          euuid;
+ 	uuid_t          vuuid;
+ 	uuid_t          fuuid;
++	uuid_t          reserved_uuid;  /* in macOS 27.3, which drops a shorter record */
+ 	uid_t           persona_id;
+ 	uid_t           uid;
+ 	union {
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -104,6 +104,7 @@
+ #endif
+ #include <vm/vm_purgeable_xnu.h>
+ #include <vm/vm_pageout.h>
++#include <vm/vm_pageout_xnu.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_log.h>
+ 
+@@ -818,6 +819,9 @@
+ _Static_assert(HOST_VM_INFO64_COUNT <= HOST_INFO_MAX,
+     "vm_statistics64_data_t exceeds maximum host_info size");
+ 
++extern unsigned int vm_page_speculative_created;
++extern uint64_t vm_swap_get_used_space(void);
++
+ kern_return_t
+ vm_stats(void *info, unsigned int *count)
+ {
+@@ -964,7 +968,31 @@
+ 	stat->total_tagged_pages = 0;
+ #endif /* HAS_MTE */
+ 
+-	*count = HOST_VM_INFO64_REV3_COUNT;
++	if (original_count < HOST_VM_INFO64_REV6_COUNT) {
++		*count = HOST_VM_INFO64_REV3_COUNT;
++		return KERN_SUCCESS;
++	}
++	/* The counts this kernel does not keep stay zero. */
++	bzero(&stat->speculative_pages_created,
++	    sizeof(*stat) - offsetof(vm_statistics64_data_t, speculative_pages_created));
++	stat->speculative_pages_created = vm_page_speculative_created;
++	stat->speculative_pages_activated = vm_page_speculative_used;
++	stat->swap_count = vm_swap_get_used_space() / PAGE_SIZE;
++	stat->executable_count = vm_page_xpmapped_external_count;
++	stat->boot_stolen_count = vm_page_stolen_count;
++#if CONFIG_SECLUDED_MEMORY
++	stat->secluded_count = vm_page_secluded_count;
++#endif /* CONFIG_SECLUDED_MEMORY */
++	stat->purgeable_pageable_count = counter_load(&vm_page_purgeable_count);
++	stat->purgeable_wired_count = counter_load(&vm_page_purgeable_wired_count);
++	stat->background_internal_count = vm_page_background_internal_count;
++	stat->background_external_count = vm_page_background_external_count;
++	stat->realtime_count = vm_page_realtime_count;
++	stat->max_mem_count = atop_64(max_mem);
++	stat->phantom_ghosts_found = vm_pageout_vminfo.vm_phantom_cache_found_ghost;
++	stat->phantom_ghosts_added = vm_pageout_vminfo.vm_phantom_cache_added_ghost;
++
++	*count = HOST_VM_INFO64_REV6_COUNT;
+ 	return KERN_SUCCESS;
+ }
+ 
+--- a/osfmk/mach/host_info.h
++++ b/osfmk/mach/host_info.h
+@@ -248,7 +248,9 @@
+ 
+ /* size of the latest version of the structure */
+ #define HOST_VM_INFO64_LATEST_COUNT HOST_VM_INFO64_COUNT
+-#define HOST_VM_INFO64_REV3_COUNT HOST_VM_INFO64_COUNT
++#define HOST_VM_INFO64_REV6_COUNT HOST_VM_INFO64_COUNT
++#define HOST_VM_INFO64_REV3_COUNT ((mach_msg_type_number_t) \
++	 (offsetof(vm_statistics64_data_t, speculative_pages_created) / sizeof(integer_t)))
+ #define HOST_VM_INFO64_REV2_COUNT ((mach_msg_type_number_t) \
+ 	 (offsetof(vm_statistics64_data_t, total_tag_storage_pages) / sizeof(integer_t)))
+ #define HOST_VM_INFO64_REV1_COUNT ((mach_msg_type_number_t) \
+--- a/osfmk/mach/vm_statistics.h
++++ b/osfmk/mach/vm_statistics.h
+@@ -207,6 +207,28 @@
+ 	uint64_t tagged_decompressions;
+ 	/* The current number of bytes consumed by compressed tag storage data */
+ 	uint64_t compressed_tag_storage_bytes;
++	/* rev4 to rev6, from the macOS 27 SDK */
++	uint64_t speculative_pages_created;     /* since boot */
++	uint64_t speculative_pages_activated;   /* since boot */
++	uint64_t swap_count;                    /* pages in the swapfile */
++	uint64_t empty_tag_storing_tag_storage_pages;
++	uint64_t executable_count;              /* resident, file-backed, mapped executable */
++	uint64_t shared_region_count;
++	uint64_t boot_stolen_count;
++	uint64_t secluded_count;
++	uint64_t active_internal_count;
++	uint64_t inactive_internal_count;
++	uint64_t active_external_count;
++	uint64_t inactive_external_count;
++	uint64_t purgeable_pageable_count;
++	uint64_t purgeable_wired_count;
++	uint64_t background_internal_count;
++	uint64_t background_external_count;
++	uint64_t donated_count;
++	uint64_t realtime_count;
++	uint64_t max_mem_count;                 /* physical memory in pages */
++	uint64_t phantom_ghosts_found;
++	uint64_t phantom_ghosts_added;
+ } __attribute__((aligned(8)));
+ 
+ typedef struct vm_statistics64  *vm_statistics64_t;

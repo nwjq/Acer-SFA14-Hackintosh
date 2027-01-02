@@ -1,0 +1,27 @@
+Subject: [PATCH] x1e: call chain of a panic in the kernel log on disk
+
+Only the kernel log ring survives a panic on this machine, and the reason was
+the last line in it. Add the return addresses and write the ring out at once.
+
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1542,6 +1542,19 @@
+ #pragma clang diagnostic pop
+ 		}
+ 		paniclog_append_noflush("\n");
++#if defined(__arm64__)
++		/* x1e: nothing else of the panic log reaches the disk, so keep the call chain next to the reason */
++		extern void (*volatile x1e_klog_flush_fn)(void);
++		uintptr_t x1e_fp = state ? (uintptr_t)get_saved_state_fp(state) : (uintptr_t)__builtin_frame_address(0);
++		for (int i = 0; i < 24 && x1e_fp && !(x1e_fp & 7) && ml_validate_nofault(x1e_fp, 16); i++) {
++			const uintptr_t *x1e_frame = (const uintptr_t *)x1e_fp;
++			paniclog_append_noflush("  called from 0x%lx\n", (uintptr_t)VM_KERNEL_STRIP_PTR(x1e_frame[1]));
++			x1e_fp = x1e_frame[0];
++		}
++		if (x1e_klog_flush_fn) {
++			x1e_klog_flush_fn();
++		}
++#endif /* __arm64__ */
+ 	}
+ #if defined(__x86_64__)
+ 	else if (((debugger_current_op == DBOP_DEBUGGER) && debugger_is_panic)) {

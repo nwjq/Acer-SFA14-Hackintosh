@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Wrapper around xnulinux-dvm's kc-build.py using our local build/xnu-x1e/segaddrs.json."""
+import hashlib
 import importlib.util
 import json
 import os
 import re
 import struct
 import sys
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -136,6 +138,31 @@ def _stand_in_and_iomfb_compat(kc, image, keep, stand_ins, kext_sites, kext_targ
     )
 
 
+# logd keeps the log format strings of a kext under its UUID and reads them only once. kc-build derives the UUID from the bundle name
+# alone, so after a rebuild the new messages were decoded with the old strings. Make it follow the code.
+def _code_digests():
+    digests = {}
+    for arg in sys.argv[1:]:
+        if arg.endswith(".json") and Path(arg).name != SEGADDRS_JSON.name:
+            spec = json.loads(Path(arg).read_text())
+            if isinstance(spec, dict) and "bundle" in spec:
+                digest = hashlib.sha256()
+                for obj in json.loads(Path(spec["objects"]).read_text()):
+                    digest.update(Path(obj).read_bytes())
+                digests[spec["bundle"]] = digest.hexdigest()
+    return digests
+
+
+class _KextUUID:
+    NAMESPACE_URL = module.uuid.NAMESPACE_URL
+    digests = _code_digests()
+
+    @classmethod
+    def uuid5(cls, namespace, bundle):
+        return uuid.uuid5(namespace, f"{bundle} {cls.digests[bundle]}")
+
+
+module.uuid = _KextUUID
 module.plistlib.dumps = _compact_plist_dumps
 module.kc_native.link = recording_link
 module.stand_in = _stand_in_and_iomfb_compat

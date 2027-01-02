@@ -83,3 +83,6 @@
 0083-x1e-user-pointer-auth-no-trap.patch
 0084-x1e-symbol-aliasing-sdk.patch
 0085-x1e-enable-nullfs.patch
+0086-x1e-macos-27.3-records.patch
+0087-x1e-workloop-owner-hint.patch
+0088-x1e-panic-call-chain.patch
