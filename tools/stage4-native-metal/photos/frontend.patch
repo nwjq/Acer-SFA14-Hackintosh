@@ -587,7 +587,7 @@ index 1bf2fe9..9831e8b 100644
 @@ -18187,7 +18449,10 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
      if (!functionName) return nil;
      NMV2Function *proto = nil;
-     @synchronized(_functions) { proto = _functions[functionName]; }
+     @synchronized(_functions) { proto = [self _named:functionName]; }
 -    if (!proto && _appleLibrary && [_appleLibrary respondsToSelector:@selector(newFunctionWithName:)]) {
 +    if (!proto && photos_policy::permitted() && photos_policy::coreImageName(functionName) &&
 +        nm_v2_state(_device) && nm_v2_state(_device)->_devInfo.chip_id==photos_policy::adrenoX185) {
@@ -606,7 +606,7 @@ index 1bf2fe9..9831e8b 100644
          return nil;
 @@ -18239,6 +18505,7 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
      NMV2Function *proto = nil;
-     @synchronized(_functions) { proto = _functions[functionName]; }
+     @synchronized(_functions) { proto = [self _named:functionName]; }
      if (!proto) {
 +        XR_EVENT("shader", "constant-miss");
          if (error) {

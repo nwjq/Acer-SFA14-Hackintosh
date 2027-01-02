@@ -1,0 +1,290 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp b/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp
+@@ -1,6 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ 
++#include <deque>
++#include <memory>
++#include <string_view>
+ #include <cstddef>
+ #include <cstdint>
+ #include <string>
+@@ -24,6 +27,7 @@ struct MtlbFunctionEntry {
+     size_t bitcode_size = 0;
+ };
+ 
++struct MtlbIndex;
+ struct MtlbArchive {
+     uint16_t platform = 0;
+     uint16_t version_major = 0;
+@@ -38,6 +42,10 @@ struct MtlbArchive {
+     std::string install_name;
+     std::vector<std::string> dependencies;
+ 
++    // Instead of functions, if open_mtlb() found one.
++    std::shared_ptr<const MtlbIndex> index;
++    mutable std::deque<MtlbFunctionEntry> found;
++    size_t function_count() const;
+     const MtlbFunctionEntry *find_function(const std::string &name) const;
+ };
+ 
+@@ -50,6 +58,32 @@ void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]);
+ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
+                 MtlbArchive &out, std::string &err);
+ 
++// The functions of a library by name. Those of games have tens of thousands, too many to read for every shader.
++struct MtlbIndex {
++    struct Entry {
++        uint32_t name, length;
++        uint8_t type, tess, has_bitcode;
++        uint16_t air_major, air_minor, lang_major, lang_minor;
++        uint8_t sha256[32];
++        uint64_t wrapper, wrapper_size, bitcode, bitcode_size; // offsets from data
++    };
++    const uint8_t *data = nullptr;
++    MtlbArchive header; // no functions
++    std::string names;
++    std::vector<Entry> entries;
++    std::vector<uint32_t> order; // by name, equal names as in the file
++    bool plain = true;           // no name twice, and none that only refers to a visible function
++
++    std::string_view name(const Entry &e) const { return {names.data() + e.name, e.length}; }
++    const Entry *find(std::string_view want) const; // the first of equal names
++    MtlbFunctionEntry get(const Entry &e) const;
++};
++std::shared_ptr<const MtlbIndex> make_mtlb_index(const uint8_t *data, MtlbArchive &&archive);
++// Lets open_mtlb() use the index for this data as long as somebody holds it. The data must not change until then.
++void publish_mtlb_index(const std::shared_ptr<const MtlbIndex> &index, size_t size);
++// parse_mtlb() without checks of the contents, or a published index.
++bool open_mtlb(const uint8_t *data, size_t size, MtlbArchive &out, std::string &err);
++
+ // Unwraps either a 20-byte LLVM bitcode wrapper (0x0b17c0de) or raw LLVM bitstream (BC 0xc0 0xde).
+ bool unwrap_bitcode(const uint8_t *data, size_t size,
+                     const uint8_t *&bc_ptr, size_t &bc_size,
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -493,7 +493,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     const nm::air::MtlbFunctionEntry *primary_fe = nullptr;
+     if (req->metallib_bytes && req->metallib_size > 0) {
+         std::string err;
+-        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, primary_arc, err)) {
++        if (!nm::air::open_mtlb(req->metallib_bytes, req->metallib_size, primary_arc, err)) {
+             return NM_AIR_ERR_INVALID_MTLB;
+         }
+         const nm::air::MtlbFunctionEntry *fe = nullptr;
+@@ -727,7 +727,40 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     // req->linked_functions / req->stitched_functions) can be resolved as [[visible]] functions by
+     // nm_air_compile, so they are part of the key, sorted by name.
+     std::map<std::string, std::array<uint8_t, 32>> sibling_map;
+-    if (primary_fe && primary_arc.functions.size() > 1u) {
++    const nm::air::MtlbIndex *index = primary_fe ? primary_arc.index.get() : nullptr;
++    if (index && index->plain) { // the same bytes as below without sorting the library again
++        const size_t count_at = buf.size();
++        uint32_t count = 0;
++        put_u32(buf, 0);
++        buf.reserve(buf.size() + index->names.size() + index->entries.size() * 40u);
++        for (const uint32_t i : index->order) {
++            const auto &e = index->entries[i];
++            if (!e.has_bitcode || e.bitcode_size == 0 || index->name(e) == primary_fe->name) continue;
++            const std::string sym(index->name(e));
++            if (lf_map.count(sym) || sg_map.count(sym)) continue;
++            uint8_t sh[32];
++            static constexpr uint8_t kNone[32] = {};
++            if (std::memcmp(e.sha256, kNone, 32) != 0) std::memcpy(sh, e.sha256, 32);
++            else mtlb_entry_fast_hash(index->get(e), sh);
++            put_lstr(buf, sym);
++            put_bytes(buf, sh, 32u);
++            ++count;
++        }
++        std::vector<uint8_t> word;
++        put_u32(word, count);
++        std::copy(word.begin(), word.end(), buf.begin() + count_at);
++    } else if (index) {
++        for (const auto &e : index->entries) {
++            const auto sfe = index->get(e);
++            if (sfe.bitcode_ptr == primary_fe->bitcode_ptr && sfe.name == primary_fe->name) continue;
++            if (!sfe.has_bitcode || sfe.bitcode_size == 0) continue;
++            const std::string sym = strip_vis_suffix(sfe.name);
++            if (lf_map.count(sym) || sg_map.count(sym)) continue;
++            std::array<uint8_t, 32> sh{};
++            mtlb_entry_fast_hash(sfe, sh.data());
++            sibling_map[sym] = sh;
++        }
++    } else if (primary_fe && primary_arc.functions.size() > 1u) {
+         for (const auto &sfe : primary_arc.functions) {
+             if (&sfe == primary_fe || !sfe.has_bitcode || !sfe.bitcode_ptr || sfe.bitcode_size == 0) {
+                 continue;
+@@ -739,7 +772,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+             sibling_map[sym] = sh;
+         }
+     }
+-    put_u32(buf, static_cast<uint32_t>(sibling_map.size()));
++    if (!index || !index->plain) put_u32(buf, static_cast<uint32_t>(sibling_map.size()));
+     for (const auto &[sym, sh] : sibling_map) {
+         put_lstr(buf, sym);
+         put_bytes(buf, sh.data(), 32u);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -386,7 +386,7 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
+     nm::air::MtlbArchive arc;
+     std::string err;
+ 
+-    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
++    if (nm::air::open_mtlb(metallib_bytes, metallib_size, arc, err)) {
+         const nm::air::MtlbFunctionEntry *fe = nullptr;
+         if (function_name && function_name[0] != '\0') {
+             fe = arc.find_function(function_name);
+@@ -1278,7 +1278,7 @@ NmAirStatus parse_metallib_entry(const uint8_t *metallib_bytes,
+     std::string err;
+     std::string target_fn = function_name ? function_name : "";
+ 
+-    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
++    if (nm::air::open_mtlb(metallib_bytes, metallib_size, arc, err)) {
+         const nm::air::MtlbFunctionEntry *fe = nullptr;
+         if (!target_fn.empty()) {
+             fe = arc.find_function(target_fn);
+@@ -1981,11 +1981,11 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     if (req->metallib_bytes && req->metallib_size > 0) {
+         // Parse index without hashing all unrelated modules, then verify target function's exact SHA-256!
+         const bool verify = (req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0;
+-        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, arc, err)) {
++        if (!nm::air::open_mtlb(req->metallib_bytes, req->metallib_size, arc, err)) {
+             out_shader->error_detail_utf8 = dup_string(err.empty() ? "invalid MTLB container" : err);
+             return NM_AIR_ERR_INVALID_MTLB;
+         }
+-        lopts.mtlb_function_count = static_cast<uint32_t>(arc.functions.size());
++        lopts.mtlb_function_count = static_cast<uint32_t>(arc.function_count());
+         const nm::air::MtlbFunctionEntry *fe = nullptr;
+         if (!target_fn.empty()) {
+             fe = arc.find_function(target_fn);
+@@ -2118,7 +2118,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                                               bool verify_sha,
+                                               NmAirStatus &fail_st,
+                                               std::string &fail_msg) -> bool {
+-        if (src_arc.functions.size() <= 1u) return true;
++        if (src_arc.function_count() <= 1u) return true;
+         constexpr size_t kMaxSiblingResolutions = 64u;
+         std::vector<const nm::air::AirModule *> worklist;
+         worklist.push_back(&root_mod);
+diff --git a/cpp/air-to-nir/src/mtlb_parser.cpp b/cpp/air-to-nir/src/mtlb_parser.cpp
+--- a/cpp/air-to-nir/src/mtlb_parser.cpp
++++ b/cpp/air-to-nir/src/mtlb_parser.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir/mtlb_parser.hpp"
+ 
++#include <shared_mutex>
++#include <unordered_map>
+ #include <algorithm>
+ #include <cstring>
+ #include <tuple>
+@@ -115,13 +117,105 @@ void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
+     }
+ }
+ 
++size_t MtlbArchive::function_count() const { return index ? index->entries.size() : functions.size(); }
++
+ const MtlbFunctionEntry *MtlbArchive::find_function(const std::string &name) const {
++    if (index) {
++        for (const auto &fn : found) if (fn.name == name) return &fn;
++        const auto *entry = index->find(name);
++        if (!entry) return nullptr;
++        found.push_back(index->get(*entry));
++        return &found.back();
++    }
+     for (const auto &fn : functions) {
+         if (fn.name == name) return &fn;
+     }
+     return nullptr;
+ }
+ 
++const MtlbIndex::Entry *MtlbIndex::find(std::string_view want) const {
++    const auto at = std::lower_bound(order.begin(), order.end(), want,
++                                     [&](uint32_t i, std::string_view w) { return name(entries[i]) < w; });
++    return at != order.end() && name(entries[*at]) == want ? &entries[*at] : nullptr;
++}
++
++MtlbFunctionEntry MtlbIndex::get(const Entry &e) const {
++    MtlbFunctionEntry f;
++    f.name = name(e);
++    f.type = e.type;
++    f.tess = e.tess;
++    f.air_major = e.air_major;
++    f.air_minor = e.air_minor;
++    f.lang_major = e.lang_major;
++    f.lang_minor = e.lang_minor;
++    std::memcpy(f.sha256, e.sha256, 32);
++    f.has_bitcode = e.has_bitcode;
++    if (e.has_bitcode) {
++        f.wrapper_ptr = data + e.wrapper;
++        f.wrapper_size = e.wrapper_size;
++        f.bitcode_ptr = data + e.bitcode;
++        f.bitcode_size = e.bitcode_size;
++    }
++    return f;
++}
++
++std::shared_ptr<const MtlbIndex> make_mtlb_index(const uint8_t *data, MtlbArchive &&archive) {
++    auto index = std::make_shared<MtlbIndex>();
++    index->data = data;
++    size_t bytes = 0;
++    for (const auto &f : archive.functions) bytes += f.name.size();
++    index->names.reserve(bytes);
++    index->entries.reserve(archive.functions.size());
++    for (const auto &f : archive.functions) {
++        MtlbIndex::Entry e{static_cast<uint32_t>(index->names.size()), static_cast<uint32_t>(f.name.size()),
++                           f.type, f.tess, f.has_bitcode, f.air_major, f.air_minor, f.lang_major, f.lang_minor, {}, 0, 0, 0, 0};
++        std::memcpy(e.sha256, f.sha256, 32);
++        if (f.has_bitcode) {
++            e.wrapper = static_cast<uint64_t>(f.wrapper_ptr - data);
++            e.wrapper_size = f.wrapper_size;
++            e.bitcode = static_cast<uint64_t>(f.bitcode_ptr - data);
++            e.bitcode_size = f.bitcode_size;
++        }
++        index->entries.push_back(e);
++        index->names += f.name;
++        if (f.name.ends_with(".MTL_VISIBLE_FN_REF")) index->plain = false;
++    }
++    archive.functions = {};
++    index->header = std::move(archive);
++    auto &order = index->order;
++    order.resize(index->entries.size());
++    for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
++    const auto name = [&](uint32_t i) { return index->name(index->entries[i]); };
++    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return name(a) < name(b); });
++    for (size_t i = 1; i < order.size(); ++i) if (name(order[i - 1]) == name(order[i])) index->plain = false;
++    return index;
++}
++
++namespace {
++struct Published { size_t size; std::weak_ptr<const MtlbIndex> index; };
++std::shared_mutex g_published_lock;
++std::unordered_map<const uint8_t *, Published> g_published;
++} // namespace
++
++void publish_mtlb_index(const std::shared_ptr<const MtlbIndex> &index, size_t size) {
++    std::unique_lock lock(g_published_lock);
++    std::erase_if(g_published, [](const auto &p) { return p.second.index.expired(); });
++    g_published[index->data] = {size, index};
++}
++
++bool open_mtlb(const uint8_t *data, size_t size, MtlbArchive &out, std::string &err) {
++    std::shared_ptr<const MtlbIndex> index;
++    {
++        std::shared_lock lock(g_published_lock);
++        const auto at = g_published.find(data);
++        if (at != g_published.end() && at->second.size == size) index = at->second.index.lock();
++    }
++    if (!index) return parse_mtlb(data, size, false, out, err);
++    out = index->header;
++    out.index = std::move(index);
++    return true;
++}
++
+ bool unwrap_bitcode(const uint8_t *data, size_t size,
+                     const uint8_t *&bc_ptr, size_t &bc_size,
+                     std::string &err) {
