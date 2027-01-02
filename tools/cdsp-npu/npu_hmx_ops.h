@@ -44,6 +44,45 @@ static inline void x1e_hmx_hw_unlock_scoped(int mlrc) {
     }
 }
 
+/* One mxmem packet must not read across a 4 MiB VTCM bank. The hardware raises
+ * a bus error, the user PD dies and the next RPCs never return. VTCM is only
+ * requested with 2 MiB pages, so split at every 2 MiB of virtual address. The
+ * accumulator is kept between packets. Tiles are aligned to their own size and
+ * never straddle a boundary themselves.
+ * Same limit in MIT ggml-hexagon (llama.cpp 76c53ab). */
+#define X1E_HMX_BANK_BYTES (2u * 1024u * 1024u)
+static inline uint32_t hmx_packet_tiles(const void *act, uint32_t act_tile, const void *wt, uint32_t wt_tile,
+                                        uint32_t n_tiles) {
+    const uint32_t act_room = (X1E_HMX_BANK_BYTES - ((uint32_t)(uintptr_t)act & (X1E_HMX_BANK_BYTES - 1u))) / act_tile;
+    const uint32_t wt_room = (X1E_HMX_BANK_BYTES - ((uint32_t)(uintptr_t)wt & (X1E_HMX_BANK_BYTES - 1u))) / wt_tile;
+    uint32_t n = (n_tiles < 32u) ? n_tiles : 32u;
+    if (n > act_room) n = act_room;
+    if (n > wt_room) n = wt_room;
+    return n ? n : 1u;
+}
+
+/* acc += act . wt over n_tiles consecutive FP16 tiles (2 KiB each). */
+static inline void hmx_mac_tiles_f16(const uint8_t *act, const uint8_t *wt, uint32_t n_tiles) {
+    while (n_tiles) {
+        const uint32_t n = hmx_packet_tiles(act, 2048u, wt, 2048u, n_tiles);
+        hmx_load_mpy_deep_f16(act, wt, n * 2048u - 1u);
+        act += (size_t)n * 2048u;
+        wt += (size_t)n * 2048u;
+        n_tiles -= n;
+    }
+}
+
+/* Same for U8 activation tiles (2 KiB) and S8 weight tiles (1 KiB). */
+static inline void hmx_mac_tiles_u8_s8(const uint8_t *act, const uint8_t *wt, uint32_t n_tiles) {
+    while (n_tiles) {
+        const uint32_t n = hmx_packet_tiles(act, 2048u, wt, 1024u, n_tiles);
+        hmx_load_mpy_deep_u8_s8_sm(act, n * 2048u - 1u, wt, n * 1024u - 1u);
+        act += (size_t)n * 2048u;
+        wt += (size_t)n * 1024u;
+        n_tiles -= n;
+    }
+}
+
 #define X1E_VTCM_SCRATCH_BASE_OFF  4096u              /* 4KB..1.5MB scratch; 0..4KB scales */
 #define X1E_VTCM_ARENA_BASE_OFF    (1536u * 1024u)    /* 1.5MB..end (~6.5MB) tensor arena */
 #define X1E_HMX_TILE_ELMS          1024u
@@ -96,6 +135,31 @@ static inline HVX_Vector x1e_hvx_exp_sf(HVX_Vector x) {
     p = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_1,  Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r, p))));
     p = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_1,  Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r, p))));
     return Q6_Vw_vadd_VwVw(p, Q6_Vw_vasl_VwR(k_i32, 23));
+}
+
+/* Four-way interleaved HVX expf so independent lanes overlap latency (adapted from Surface-X2). */
+static inline void x1e_hvx_exp4_sf(HVX_Vector *x) {
+    const HVX_Vector hi = Q6_V_vsplat_R(x1e_f32_to_u32(80.0f)), lo = Q6_V_vsplat_R(x1e_f32_to_u32(-80.0f)), log2e = Q6_V_vsplat_R(x1e_f32_to_u32(1.44269504089f));
+    const HVX_Vector magic = Q6_V_vsplat_R(x1e_f32_to_u32(12582912.0f)), ln2hi = Q6_V_vsplat_R(x1e_f32_to_u32(0.693359375f)), ln2lo = Q6_V_vsplat_R(x1e_f32_to_u32(-2.12194440e-4f));
+    const HVX_Vector c[5] = { Q6_V_vsplat_R(x1e_f32_to_u32(0.04166667f)), Q6_V_vsplat_R(x1e_f32_to_u32(0.16666667f)), Q6_V_vsplat_R(x1e_f32_to_u32(0.5f)),
+                              Q6_V_vsplat_R(x1e_f32_to_u32(1.0f)), Q6_V_vsplat_R(x1e_f32_to_u32(1.0f)) }, c5 = Q6_V_vsplat_R(x1e_f32_to_u32(0.00833333f));
+    HVX_Vector km[4], kf[4], r[4], p[4];
+#define X1E_FOUR(what) for (uint32_t k = 0u; k < 4u; ++k) { what; }
+    X1E_FOUR(x[k] = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(x[k], hi), lo))
+    X1E_FOUR(km[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x[k], log2e)))
+    X1E_FOUR(km[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(km[k], magic)))
+    X1E_FOUR(kf[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(km[k], magic)))
+    X1E_FOUR(r[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(kf[k], ln2hi)))
+    X1E_FOUR(r[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(x[k], r[k])))
+    X1E_FOUR(kf[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(kf[k], ln2lo)))
+    X1E_FOUR(r[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(r[k], kf[k])))
+    X1E_FOUR(p[k] = c5)
+    for (uint32_t q = 0u; q < 5u; ++q) {
+        X1E_FOUR(p[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r[k], p[k])))
+        X1E_FOUR(p[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(c[q], p[k])))
+    }
+    X1E_FOUR(x[k] = Q6_Vw_vadd_VwVw(p[k], Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(km[k], magic), 23)))
+#undef X1E_FOUR
 }
 
 /* Vectorized Newton-Raphson 1/x on positive 32-lane IEEE sf */
@@ -158,6 +222,8 @@ static inline HVX_Vector x1e_hvx_act_sf(HVX_Vector x, uint32_t act) {
         HVX_Vector u = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vc1, inner));
         return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x1e_hvx_sigmoid_sf(u)));
     }
+    case X1E_NPU_ACT_GELU_SIGMOID:
+        return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x1e_hvx_sigmoid_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, Q6_V_vsplat_R(x1e_f32_to_u32(1.702f)))))));
     case X1E_NPU_ACT_HARDSWISH: {
         const HVX_Vector v0 = Q6_V_vzero();
         const HVX_Vector v3 = Q6_V_vsplat_R(x1e_f32_to_u32(3.0f));
@@ -236,6 +302,7 @@ static __attribute__((noinline, minsize)) float x1e_apply_act(float v, uint32_t 
     case X1E_NPU_ACT_RELU6:     return (v < 0.0f) ? 0.0f : ((v > 6.0f) ? 6.0f : v);
     case X1E_NPU_ACT_SIGMOID:   return 1.0f / (1.0f + x1e_fast_expf(-v));
     case X1E_NPU_ACT_SILU:      return v / (1.0f + x1e_fast_expf(-v));
+    case X1E_NPU_ACT_GELU_SIGMOID: return v / (1.0f + x1e_fast_expf(-1.702f * v));
     case X1E_NPU_ACT_GELU: {
         float t = 0.7978845608f * (v + 0.044715f * v * v * v);
         float e = x1e_fast_expf(t < -9.0f ? -18.0f : (t > 9.0f ? 18.0f : 2.0f * t));
@@ -284,11 +351,11 @@ static inline HVX_Vector hvx_loadu_masked_f16(const __fp16 *ptr, uint32_t valid_
         }
     }
     if (valid_elms == 0u) return Q6_V_vzero();
-    __fp16 tmp[64] __attribute__((aligned(128)));
-    uint32_t lim = (valid_elms >= 64u) ? 64u : valid_elms;
-    for (uint32_t i = 0u; i < lim; ++i) tmp[i] = ptr[i];
-    for (uint32_t i = lim; i < 64u; ++i) tmp[i] = (__fp16)0.0f;
-    return *(const HVX_Vector *)tmp;
+    /* Vectorized masked load touching only 128B blocks containing live elements (adapted from Surface-X2). */
+    const uint32_t lim = (valid_elms >= 64u) ? 64u : valid_elms;
+    const uintptr_t at = (uintptr_t)ptr, first = at & ~(uintptr_t)127u, last = (at + 2u * lim - 1u) & ~(uintptr_t)127u;
+    const HVX_Vector v = Q6_V_valign_VVR(*(const HVX_Vector *)last, *(const HVX_Vector *)first, (size_t)at);
+    return lim == 64u ? v : Q6_V_vmux_QVV(Q6_Q_vsetq_R(2u * lim), v, Q6_V_vzero());
 }
 
 /* Store the first nb (1..128) bytes of v at any address with byte-masked aligned stores. */
@@ -473,7 +540,7 @@ typedef struct {
 static __attribute__((noinline)) HVX_Vector hmx_vec_act_slow_f16(HVX_Vector v, uint32_t act, uint32_t n_act) {
     if (act == X1E_NPU_ACT_NEG) return Q6_V_vxor_VV(v, Q6_V_vsplat_R(0x80008000u));
     if (act == X1E_NPU_ACT_ABS) return Q6_V_vand_VV(v, Q6_V_vsplat_R(0x7FFF7FFFu));
-    if (act <= X1E_NPU_ACT_EXP) {
+    if (act <= X1E_NPU_ACT_GELU_SIGMOID) {
         const HVX_Vector vzero = Q6_V_vzero();
         const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(v, Q6_V_vsplat_R(0x3C003C00u));
         const HVX_Vector re = x1e_hvx_act_sf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(w)), act);
@@ -621,13 +688,7 @@ static inline void hmx_exec_tiles_gemm_f16_layout(const uint8_t *vtcm_A, const u
                 ? ((size_t)j * n_mt + i)
                 : ((size_t)i * n_nt + j)) * X1E_HMX_TILE_BYTES;
             hmx_clracc_f16();
-            for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
-                uint32_t nk = n_kt - kt;
-                if (nk > 32u) nk = 32u;
-                hmx_load_mpy_deep_f16(act_row + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                      wt_col + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                      nk * X1E_HMX_TILE_BYTES - 1u);
-            }
+            hmx_mac_tiles_f16(act_row, wt_col, n_kt);
             hmx_set_bias_vtcm(vtcm_scales);
             if (relu_hw) hmx_store_after_pos_f16(out_tile, 0u);
             else         hmx_store_after_f16(out_tile, 0u);
@@ -866,11 +927,13 @@ static __attribute__((noinline)) int x1e_hmx_gemm_f16_core(uint8_t *vtcm_base, u
     if (N_blk > X1E_HMX_N_CAP) N_blk = X1E_HMX_N_CAP;
     const uint32_t K_pad = (K + 31u) & ~31u;
     uint32_t K_blk = (K_pad > 2048u) ? 2048u : K_pad;
+    /* Pack and MAC always consume whole 32-column tiles. In particular,
+     * 96 / 2 = 48 would put the last 16 columns of packed B inside C. */
     while (M_blk > 32u || N_blk > 32u || K_blk > 128u) {
         size_t need = ((size_t)M_blk * K_blk + (size_t)N_blk * K_blk + (size_t)M_blk * N_blk) * 2u + 8192u;
         if (need <= scratch_cap) break;
         if (M_blk >= N_blk && M_blk > 64u) M_blk = (M_blk > 512u) ? (((M_blk >> 1) + 31u) & ~31u) : ((M_blk > 256u) ? 256u : ((M_blk >> 1) & ~31u));
-        else if (N_blk > 64u) N_blk = (N_blk > 512u) ? (((N_blk >> 1) + 31u) & ~31u) : ((N_blk > 256u) ? 256u : (N_blk >> 1));
+        else if (N_blk > 64u) N_blk = (N_blk > 512u) ? (((N_blk >> 1) + 31u) & ~31u) : ((N_blk > 256u) ? 256u : ((N_blk >> 1) & ~31u));
         else if (M_blk > 32u) M_blk = (M_blk > 64u) ? ((M_blk >> 1) & ~31u) : 32u;
         else if (N_blk > 32u) N_blk >>= 1;
         else if (K_blk > 256u) K_blk >>= 1;
@@ -901,7 +964,7 @@ static __attribute__((noinline)) int x1e_hmx_gemm_f16_core(uint8_t *vtcm_base, u
     __fp16 *vtcm_C_tmp = multi_k ? (__fp16 *)(vtcm_C + (size_t)M_blk * N_blk * 2u) : NULL;
     if (multi_k && (size_t)M_blk * N_blk * 2u + ((size_t)M_blk * K_blk + (size_t)N_blk * K_blk + (size_t)M_blk * N_blk) * 2u + 8192u > scratch_cap) {
         M_blk = (M_blk > 64u) ? ((M_blk >> 1) & ~31u) : 32u;
-        N_blk = (N_blk > 32u) ? (N_blk >> 1) : N_blk;
+        N_blk = (N_blk > 32u) ? ((N_blk >> 1) & ~31u) : N_blk;
         vtcm_B = vtcm_A + (size_t)M_blk * K_blk * 2u;
         vtcm_C = vtcm_B + (size_t)N_blk * K_blk * 2u;
         vtcm_C_tmp = (__fp16 *)(vtcm_C + (size_t)M_blk * N_blk * 2u);
@@ -1978,13 +2041,7 @@ static __attribute__((noinline)) void hmx_exec_ig3(const uint8_t *vtcm_A, const 
                 for (uint32_t dy = dy0; dy < dy1; ++dy) {
                     const uint8_t *act_row = vtcm_A + dy * a_dy + (size_t)i * n_kt * X1E_HMX_TILE_BYTES;
                     const uint8_t *wt_col = vtcm_B + (size_t)(r * stride_h + dy) * b_li + (size_t)t * n_kt * X1E_HMX_TILE_BYTES;
-                    for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
-                        uint32_t nk = n_kt - kt;
-                        if (nk > 32u) nk = 32u;
-                        hmx_load_mpy_deep_f16(act_row + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                              wt_col + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                              nk * X1E_HMX_TILE_BYTES - 1u);
-                    }
+                    hmx_mac_tiles_f16(act_row, wt_col, n_kt);
                 }
                 hmx_set_bias_vtcm(vtcm_scales);
                 if (relu_hw) hmx_store_after_pos_f16(out_tile, 0u);

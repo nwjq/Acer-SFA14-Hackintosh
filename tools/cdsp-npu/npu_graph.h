@@ -881,7 +881,10 @@ static __attribute__((noinline, minsize)) int x1e_hmx_gemm_w8a8(uint8_t *vtcm_ba
 
     const uint32_t n_nt  = (N + 31u) >> 5;
     const uint32_t n_kt  = (K + 31u) >> 5;
-    const size_t wt_bytes  = (size_t)n_nt * n_kt * 1024u;
+    /* Activation and output tiles follow the weights and must stay 2 KiB
+     * aligned. HMX ignores the low address bits, so an odd number of 1 KiB
+     * weight tiles made it read the weights as activations. */
+    const size_t wt_bytes  = ((size_t)n_nt * n_kt * 1024u + 2047u) & ~(size_t)2047u;
     const size_t col_ib_bytes = ((size_t)n_nt * 32u * 4u + 127u) & ~(size_t)127u;
 
     uint32_t M_blk = (M + 31u) & ~31u;
@@ -982,11 +985,7 @@ static __attribute__((noinline, minsize)) int x1e_hmx_gemm_w8a8(uint8_t *vtcm_ba
                 const uint8_t *act_row = vtcm_act + (size_t)i * n_kt * 2048u;
                 uint8_t *out_tile = vtcm_out + ((size_t)i * n_nt + j) * 4096u;
                 hmx_clracc_int();
-                for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
-                    uint32_t nk = (n_kt - kt > 32u) ? 32u : (n_kt - kt);
-                    hmx_load_mpy_deep_u8_s8_sm(act_row + (size_t)kt * 2048u, nk * 2048u - 1u,
-                                               wt_col + (size_t)kt * 1024u, ((nk * 1024u - 128u) & ~127u) | 0x7Fu);
-                }
+                hmx_mac_tiles_u8_s8(act_row, wt_col, n_kt);
                 hmx_set_bias_vtcm(vtcm_bias);
                 hmx_cvt_ub(cvt_hi);
                 hmx_store_cvt_sm(out_tile, 2047u);
@@ -1663,6 +1662,41 @@ typedef struct {
     uint32_t total, act;
 } x1e_unary_ctx_t;
 
+/* x * sigmoid(1.702 x), 128 elements per step using interleaved exp4 (adapted from Surface-X2). */
+static __attribute__((noinline)) void x1e_gelu_sigmoid_worker(uint32_t tid, uint32_t nt, void *vctx) {
+    const x1e_unary_ctx_t *p = (const x1e_unary_ctx_t *)vctx;
+    const uint32_t chunk = (((p->total + nt - 1u) / nt) + 127u) & ~127u, i0 = tid * chunk;
+    if (i0 >= p->total) return;
+    const uint32_t i1 = (i0 + chunk < p->total) ? (i0 + chunk) : p->total;
+    const HVX_Vector v1h = Q6_V_vsplat_R(0x3C003C00u), vb = Q6_V_vsplat_R(x1e_f32_to_u32(1.702f)), vs = Q6_V_vsplat_R(0x80000000u);
+    const HVX_Vector v1f = Q6_V_vsplat_R(x1e_f32_to_u32(1.0f)), v2f = Q6_V_vsplat_R(x1e_f32_to_u32(2.0f)), vm = Q6_V_vsplat_R(0x7EEEEBB3u);
+    uint32_t i = i0;
+    for (; i + 128u <= i1; i += 128u) {
+        if (((i - i0) & 255u) == 0u && i + 1024u <= i1) x1e_l2fetch_linear(p->in + i + 512u, 512u);
+        HVX_Vector x[4], t[4], y[4];
+        for (uint32_t k = 0u; k < 2u; ++k) {
+            const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(hvx_loadu_masked_f16(p->in + i + 64u * k, 64u), v1h);
+            x[2u * k] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(w)); x[2u * k + 1u] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(w));
+        }
+        for (uint32_t k = 0u; k < 4u; ++k) t[k] = Q6_V_vxor_VV(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x[k], vb)), vs);
+        x1e_hvx_exp4_sf(t);
+        for (uint32_t k = 0u; k < 4u; ++k) t[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v1f, t[k]));
+        for (uint32_t k = 0u; k < 4u; ++k) y[k] = Q6_Vw_vsub_VwVw(vm, t[k]);
+        for (int it = 0; it < 3; ++it) {
+            HVX_Vector r[4];
+            for (uint32_t k = 0u; k < 4u; ++k) r[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(t[k], y[k]));
+            for (uint32_t k = 0u; k < 4u; ++k) r[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v2f, r[k]));
+            for (uint32_t k = 0u; k < 4u; ++k) y[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(y[k], r[k]));
+        }
+        for (uint32_t k = 0u; k < 2u; ++k)
+            hvx_storeu_f16_unaligned(p->out + i + 64u * k, qf32_even_odd_to_f16(Q6_Vqf32_vmpy_VsfVsf(x[2u * k], y[2u * k]), Q6_Vqf32_vmpy_VsfVsf(x[2u * k + 1u], y[2u * k + 1u])));
+    }
+    for (; i < i1; i += 64u) {
+        const uint32_t n = (i1 - i < 64u) ? (i1 - i) : 64u;
+        x1e_hvx_store_part_f16(p->out + i, hmx_vec_add_bias_act_f16_n(x1e_hvx_load_part_f16(p->in + i, n), Q6_V_vzero(), 0u, p->act, n), n);
+    }
+}
+
 static void x1e_unary_worker(uint32_t tid, uint32_t nt, void *vctx) {
     const x1e_unary_ctx_t *p = (const x1e_unary_ctx_t *)vctx;
     const uint32_t chunk = (((p->total + nt - 1u) / nt) + 63u) & ~63u;
@@ -2290,9 +2324,10 @@ static void x1e_memcpy_4t_worker(uint32_t tid, uint32_t nt, void *vctx) {
 typedef struct {
     const x1e_gtensor_resolved_t *ti, *to;
     uint32_t D, R, inner;
+    HVX_Vector *room;           /* 2*D vectors per thread (4 threads), or NULL */
 } x1e_softmax_ctx_t;
 
-static __attribute__((noinline, minsize)) void x1e_softmax_axis_worker(uint32_t tid, uint32_t nt, void *vctx) {
+static __attribute__((noinline)) void x1e_softmax_axis_worker(uint32_t tid, uint32_t nt, void *vctx) {
     const x1e_softmax_ctx_t *p = (const x1e_softmax_ctx_t *)vctx;
     const uint32_t outer = p->R, D = p->D, inner = p->inner;
     const uint32_t blks_per_o = (inner + 63u) >> 6;
@@ -2304,6 +2339,7 @@ static __attribute__((noinline, minsize)) void x1e_softmax_axis_worker(uint32_t 
     __fp16 *dst = (__fp16 *)p->to->ptr;
     const HVX_Vector v1 = Q6_V_vsplat_R(0x3C003C00u);
     const HVX_Vector v1f = Q6_V_vsplat_R(f32_to_u32(1.0f));
+    HVX_Vector *kept = p->room ? p->room + (size_t)tid * 2u * D : NULL;
 
     for (uint32_t it = s0; it < s1; ++it) {
         const uint32_t o = it / blks_per_o;
@@ -2322,7 +2358,22 @@ static __attribute__((noinline, minsize)) void x1e_softmax_axis_worker(uint32_t 
         HVX_Vector smax_o = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(wmax));
 
         HVX_Vector sum_e = Q6_V_vzero(), sum_o = Q6_V_vzero();
-        for (uint32_t d = 0u; d < D; ++d) {
+        uint32_t d4 = 0u;
+        for (; n == 64u && d4 + 4u <= D; d4 += 4u) {
+            HVX_Vector de[4], dq[4];
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                HVX_VectorPair wx = Q6_Wqf32_vmpy_VhfVhf(x1e_ld_span_f16(src + base + (size_t)(d4 + k) * inner, 64u), v1);
+                de[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(wx)), smax_e));
+                dq[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(wx)), smax_o));
+            }
+            x1e_hvx_exp4_sf(de); x1e_hvx_exp4_sf(dq);
+            if (kept) for (uint32_t k = 0u; k < 4u; ++k) { kept[2u * (d4 + k)] = de[k]; kept[2u * (d4 + k) + 1u] = dq[k]; }
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                sum_e = Q6_Vqf32_vadd_Vqf32Vqf32(sum_e, Q6_Vqf32_vmpy_VsfVsf(de[k], v1f));
+                sum_o = Q6_Vqf32_vadd_Vqf32Vqf32(sum_o, Q6_Vqf32_vmpy_VsfVsf(dq[k], v1f));
+            }
+        }
+        for (uint32_t d = d4; d < D; ++d) {
             HVX_Vector vx = x1e_ld_span_f16(src + base + (size_t)d * inner, n);
             HVX_VectorPair wx = Q6_Wqf32_vmpy_VhfVhf(vx, v1);
             HVX_Vector de = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(wx)), smax_e));
@@ -2334,7 +2385,21 @@ static __attribute__((noinline, minsize)) void x1e_softmax_axis_worker(uint32_t 
         }
         HVX_Vector inv_e = x1e_hvx_rcp_sf(Q6_Vsf_equals_Vqf32(sum_e));
         HVX_Vector inv_o = x1e_hvx_rcp_sf(Q6_Vsf_equals_Vqf32(sum_o));
-        for (uint32_t d = 0u; d < D; ++d) {
+        for (d4 = 0u; n == 64u && d4 + 4u <= D; d4 += 4u) {
+            HVX_Vector de[4], dq[4];
+            if (kept) for (uint32_t k = 0u; k < 4u; ++k) { de[k] = kept[2u * (d4 + k)]; dq[k] = kept[2u * (d4 + k) + 1u]; }
+            else {
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    HVX_VectorPair wx = Q6_Wqf32_vmpy_VhfVhf(x1e_ld_span_f16(src + base + (size_t)(d4 + k) * inner, 64u), v1);
+                    de[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(wx)), smax_e));
+                    dq[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(wx)), smax_o));
+                }
+                x1e_hvx_exp4_sf(de); x1e_hvx_exp4_sf(dq);
+            }
+            for (uint32_t k = 0u; k < 4u; ++k)
+                hvx_storeu_f16_unaligned(dst + base + (size_t)(d4 + k) * inner, qf32_even_odd_to_f16(Q6_Vqf32_vmpy_VsfVsf(de[k], inv_e), Q6_Vqf32_vmpy_VsfVsf(dq[k], inv_o)));
+        }
+        for (uint32_t d = d4; d < D; ++d) {
             HVX_Vector vx = x1e_ld_span_f16(src + base + (size_t)d * inner, n);
             HVX_VectorPair wx = Q6_Wqf32_vmpy_VhfVhf(vx, v1);
             HVX_Vector ee = x1e_hvx_exp_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(wx)), smax_e)));
@@ -2525,11 +2590,13 @@ static void x1e_nc2pc_pow2_worker(uint32_t tid, uint32_t nt, void *vctx) {
             for (uint32_t c = 0u; c < C; ++c) v[c] = t[c];
         }
         __fp16 *dst = p->out + ((size_t)s * P + p0) * C;
-        uint32_t rem = n * C;
-        for (uint32_t c = 0u; c < C && rem; ++c) {
-            if (rem >= 64u) { hvx_storeu_f16_unaligned(dst + (size_t)c * 64u, v[c]); rem -= 64u; }
-            else { x1e_vstoreu_bytes(dst + (size_t)c * 64u, v[c], 2u * rem); rem = 0u; }
-        }
+        /* Clang 21 can truncate the hardware loop to full vectors. Keep the tail outside it. */
+        const uint32_t full = (n * C) / 64u;
+        const uint32_t tail = (n * C) % 64u;
+        for (uint32_t c = 0u; c < full; ++c)
+            hvx_storeu_f16_unaligned(dst + (size_t)c * 64u, v[c]);
+        if (tail)
+            x1e_vstoreu_bytes(dst + (size_t)full * 64u, v[full], 2u * tail);
     }
 }
 
@@ -2646,8 +2713,8 @@ static void x1e_transpose_worker(uint32_t tid, uint32_t nt, void *vctx) {
 static uint16_t g_u8_to_f16[256];
 static uint32_t g_u8_to_f16_ready;
 
-static x1e_gtensor_resolved_t g_exec_rt[2048];
-static uint8_t g_exec_written[2048];
+static x1e_gtensor_resolved_t g_exec_rt[4096];
+static uint8_t g_exec_written[4096];
 
 typedef struct {
     const uint8_t *src;
@@ -3096,7 +3163,7 @@ static __attribute__((noinline, minsize)) void x1e_op_resize_scalar(
     }
 }
 
-static uint32_t g_exec_flush_bytes[2048];
+static uint32_t g_exec_flush_bytes[4096];
 
 typedef struct {
     uint8_t *dst;
@@ -3275,7 +3342,7 @@ static __attribute__((noinline, minsize)) int x1e_exec_graph(uint8_t *vtcm_base,
                                  dsp_remote_arg_t *pra, uint32_t total_buf_args) {
     if (!plan_bytes || plan_len < sizeof(x1e_npu_graph_hdr_t)) return -1;
     const x1e_npu_graph_hdr_t *hdr = (const x1e_npu_graph_hdr_t *)plan_bytes;
-    if (hdr->magic != X1E_NPU_GRAPH_MAGIC || hdr->n_tensors > 2048u || hdr->n_ops > 2048u) return -2;
+    if (hdr->magic != X1E_NPU_GRAPH_MAGIC || hdr->n_tensors > 4096u || hdr->n_ops > 4096u) return -2;
     const size_t need_plan = sizeof(x1e_npu_graph_hdr_t)
                            + (size_t)hdr->n_tensors * sizeof(x1e_npu_graph_tensor_t)
                            + (size_t)hdr->n_ops * sizeof(x1e_npu_graph_op_t);
@@ -3557,10 +3624,10 @@ static __attribute__((noinline, minsize)) int x1e_exec_graph(uint8_t *vtcm_base,
             const uint32_t elms = x1e_gtensor_elms(to);
             const uint32_t uact = op->act ? op->act : op->p[0];
             if ((ta->dtype == X1E_NPU_DTYPE_FP16 || ta->dtype == X1E_NPU_DTYPE_HMX_TILE_NC) &&
-                to->dtype == ta->dtype && ta->byte_size == to->byte_size && uact <= X1E_NPU_ACT_EXP) {
+                to->dtype == ta->dtype && ta->byte_size == to->byte_size && uact <= X1E_NPU_ACT_GELU_SIGMOID) {
                 const uint32_t uelms = (ta->dtype == X1E_NPU_DTYPE_HMX_TILE_NC) ? (to->byte_size >> 1) : elms;
                 x1e_unary_ctx_t uc = { (const __fp16 *)ta->ptr, (__fp16 *)to->ptr, uelms, uact };
-                pool_run_fn((uelms >= 4096u) ? 4u : 1u, x1e_unary_worker, &uc);
+                pool_run_fn((uelms >= 4096u) ? 4u : 1u, uact == X1E_NPU_ACT_GELU_SIGMOID ? x1e_gelu_sigmoid_worker : x1e_unary_worker, &uc);
                 break;
             }
             for (uint32_t i = 0u; i < elms; ++i) x1e_write_val(to, i, x1e_apply_act(x1e_read_val(ta, i), uact));
@@ -3602,7 +3669,8 @@ static __attribute__((noinline, minsize)) int x1e_exec_graph(uint8_t *vtcm_base,
             const uint32_t inner = op->p[2] ? op->p[2] : 1u;
             if (inner > 1u && ti->dtype == X1E_NPU_DTYPE_FP16 && to->dtype == X1E_NPU_DTYPE_FP16) {
                 const uint32_t outer = op->p[1] ? op->p[1] : (x1e_gtensor_elms(ti) / (D * inner));
-                x1e_softmax_ctx_t sc = { ti, to, D, outer, inner };
+                HVX_Vector *room = 4u * 2u * (size_t)D * sizeof(HVX_Vector) <= scratch_cap ? (HVX_Vector *)(vtcm_base + X1E_VTCM_SCRATCH_BASE_OFF) : NULL;
+                x1e_softmax_ctx_t sc = { ti, to, D, outer, inner, room };
                 const uint32_t blks = outer * ((inner + 63u) >> 6);
                 pool_run_fn((blks >= 4u) ? 4u : 1u, x1e_softmax_axis_worker, &sc);
                 break;
