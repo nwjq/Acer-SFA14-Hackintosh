@@ -140,6 +140,8 @@ python3 tools/acer-sfa14-11/test-display.py "$out/AcerDisplay.cpp"
 clang -std=c11 tools/acer-sfa14-11/test-ptp.c tools/stage1-kc/native-input/hid-ptp.c -o "$out/test-ptp"
 "$out/test-ptp"
 hid=tools/stage1-kc/native-input
+clang++ -std=c++17 "$hid/test_top_row.cpp" -o "$out/test-top-row"
+"$out/test-top-row"
 clang -std=c11 -I"$hid" tools/acer-sfa14-11/test-hid-init.c "$hid/i2c-hid.c" "$hid/hid-rdesc.c" -o "$out/test-hid-init"
 "$out/test-hid-init"
 clang -std=c11 -I"$hid" tools/acer-sfa14-11/test-keyboard.c "$hid/hid-keyboard.c" -o "$out/test-keyboard"

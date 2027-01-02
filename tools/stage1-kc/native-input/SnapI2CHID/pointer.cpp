@@ -244,6 +244,9 @@ void SnapI2CHIDPointer::handleReport(const uint8_t *report, uint32_t len)
     clock_get_uptime(&fNow);
     fReports++;
     if (fPtpArmed && report[0] == fEngine.l.report_id) {
+        // F7 turned the touchpad off. A touch that had begun still ends as it should.
+        if (!fTouching && __atomic_load_n(&gTopRow.touchpadOff, __ATOMIC_ACQUIRE))
+            return;
         r = hid_ptp_engine_report(&fEngine, report, len, uptimeUs(fNow),
                                   __atomic_load_n(&gSnapLastKeyDownUs, __ATOMIC_RELAXED), &fSink);
         notePtp(r);

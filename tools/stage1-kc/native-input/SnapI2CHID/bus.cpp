@@ -81,34 +81,68 @@ void SnapI2CHIDBus::flushPendingReports()
             if (!fPendingReports->next(current, __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)))
                 return;
         }
-        const uint8_t *report = current.data;
-        const uint32_t len = current.len;
 #if X1E_TRACKPAD_TEST
         cancelTrackpadTest();
 #endif
-        bool activity = true;
-        if (fKeyboard) {
-            auto &a = fKeyboard->fActivity;
-            const uint32_t downs = a.downs;
-            const bool changed = hid_kbd_observe(&a, report, len);
-            if (fDev && fDev->desc.vendor_id == 0x048d && fDev->desc.product_id == 0x8987)
-                activity = changed;
-            if (fKeyboard->fSuppressed && downs != a.downs) {
-                clock_get_uptime(&fKeyboard->fNow);
-                __atomic_store_n(&gSnapLastKeyDownUs, uptimeUs(fKeyboard->fNow), __ATOMIC_RELAXED);
-            }
+        X1ETopRow::Report out[2];
+        unsigned count = 0;
+        if (ownKeyboard()) {
+            gTopRow.keyReport = HID_KBD_REPORT_KEYS;
+            gTopRow.consumerReport = HID_KBD_REPORT_CONSUMER;
+            uint64_t now;
+            clock_get_uptime(&now);
+            count = gTopRow.rewrite(__atomic_load_n(&gTopRowSwapped, __ATOMIC_ACQUIRE), current.data, current.len,
+                                    uptimeUs(now), out);
         }
-        if (activity && fDev && __atomic_load_n(&fDev->state, __ATOMIC_RELAXED) == I2C_HID_S_RUNNING)
-            x1eNoteUserInteraction();
-        if (fKeyboard)
-            fKeyboard->handleReport(report, len);
-        if (fPointer)
-            fPointer->handleReport(report, len);
-        if (fTouchscreen)
-            fTouchscreen->handleReport(report, len);
-        if (fHID)
-            fHID->deliverReport(report, len);
+        if (!count)
+            handOn(current.data, current.len);
+        for (unsigned i = 0; i < count && count != X1ETopRow::wait; ++i)
+            handOn(out[i].bytes, out[i].length);
     }
+}
+
+bool SnapI2CHIDBus::ownKeyboard() const
+{
+    return fKeyboard && fDev && fDev->desc.vendor_id == 0x048d && fDev->desc.product_id == 0x8987;
+}
+
+/* Control or Windows was typed and did not begin what Fn sends. */
+void SnapI2CHIDBus::tickTopRow()
+{
+    if (!ownKeyboard() || !gTopRow.waitUntil)
+        return;
+    uint64_t now;
+    clock_get_uptime(&now);
+    X1ETopRow::Report out[2];
+    const unsigned count = gTopRow.tick(__atomic_load_n(&gTopRowSwapped, __ATOMIC_ACQUIRE), uptimeUs(now), out);
+    for (unsigned i = 0; i < count; ++i)
+        handOn(out[i].bytes, out[i].length);
+}
+
+void SnapI2CHIDBus::handOn(const uint8_t *report, uint32_t len)
+{
+    bool activity = true;
+    if (fKeyboard) {
+        auto &a = fKeyboard->fActivity;
+        const uint32_t downs = a.downs;
+        const bool changed = hid_kbd_observe(&a, report, len);
+        if (fDev && fDev->desc.vendor_id == 0x048d && fDev->desc.product_id == 0x8987)
+            activity = changed;
+        if (fKeyboard->fSuppressed && downs != a.downs) {
+            clock_get_uptime(&fKeyboard->fNow);
+            __atomic_store_n(&gSnapLastKeyDownUs, uptimeUs(fKeyboard->fNow), __ATOMIC_RELAXED);
+        }
+    }
+    if (activity && fDev && __atomic_load_n(&fDev->state, __ATOMIC_RELAXED) == I2C_HID_S_RUNNING)
+        x1eNoteUserInteraction();
+    if (fKeyboard)
+        fKeyboard->handleReport(report, len);
+    if (fPointer)
+        fPointer->handleReport(report, len);
+    if (fTouchscreen)
+        fTouchscreen->handleReport(report, len);
+    if (fHID)
+        fHID->deliverReport(report, len);
 }
 
 bool SnapI2CHIDBus::readU32(const char *key, uint32_t *out, uint32_t count) const
@@ -701,6 +735,7 @@ void SnapI2CHIDBus::step(bool fromIrq)
     noteProgress();
     notePtpReinit();
     yieldToEventDriver();
+    tickTopRow();
     if (fPointer)
         fPointer->tick();                   /* tap release, the lift window, momentum */
     if (fMT)
@@ -739,7 +774,7 @@ void SnapI2CHIDBus::step(bool fromIrq)
                     fFastTicks++;
                 const uint32_t nextUs = x1e_tlmm_decide_timer_us(true, needsFastTick,
                                                                  fCfg.poll_us, kX1EHidIrqWatchdogUs);
-                fTimer->setTimeoutUS(nextUs);
+                fTimer->setTimeoutUS(ownKeyboard() && gTopRow.waitUntil && nextUs > X1ETopRow::waitUs ? X1ETopRow::waitUs : nextUs);
             }
         } else {
 #if SNAP_I2C_HID_LATENCY

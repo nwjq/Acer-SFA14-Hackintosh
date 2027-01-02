@@ -50,6 +50,7 @@ extern "C" {
 #include "geni-i2c.h"
 #include "i2c-hid.h"
 #include "hid-keyboard.h"
+#include "X1ETopRow.h"
 #include "hid-pointer.h"
 #include "hid-ptp.h"
 #include "hid-mt2.h"
@@ -177,6 +178,60 @@ static int x1eClickpadSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl
     return 0;
 }
 
+// F1 to F12 and what they do with Fn change places on the built-in keyboard (X1ETopRow.h). Acer Helper sets this at boot.
+static X1ETopRow gTopRow;
+static int gTopRowSwapped = 0;
+static int x1eTopRowSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int on = __atomic_load_n(&gTopRowSwapped, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &on, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (on != 0 && on != 1)
+        return EINVAL;
+    __atomic_store_n(&gTopRowSwapped, on, __ATOMIC_RELEASE);
+    if (!on)
+        __atomic_store_n(&gTopRow.touchpadOff, false, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_top_row, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eTopRowSysctl, "I", "1: F1 to F12 act as their symbols, and as F keys with Fn");
+
+// Reads the table of X1ETopRow.h, and what the keyboard has sent besides text. Takes twelve hexadecimal entries.
+static int x1eTopRowMapSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char text[320];
+    size_t n = 0;
+    for (unsigned i = 0; i < X1ETopRow::keys; ++i)
+        n += snprintf(text + n, sizeof(text) - n, "%x%s", gTopRow.usage[i], i + 1 < X1ETopRow::keys ? "," : " seen");
+    for (unsigned i = 0; i < X1ETopRow::seenSlots && gTopRow.seen[i]; ++i)
+        n += snprintf(text + n, sizeof(text) - n, " %x", gTopRow.seen[i]);
+    int error = SYSCTL_OUT(req, text, n + 1);
+    if (error || !req->newptr)
+        return error;
+    if (!req->newlen || req->newlen >= 80)
+        return EINVAL;
+    bzero(text, sizeof(text));
+    if ((error = SYSCTL_IN(req, text, req->newlen)))
+        return error;
+    uint16_t usage[X1ETopRow::keys] = {};
+    unsigned at = 0;
+    for (const char *c = text; *c; ++c) {
+        const int digit = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : -1;
+        if (digit >= 0 && usage[at] < 0x1000)
+            usage[at] = uint16_t(usage[at] * 16 + digit);
+        else if (*c != ',' || ++at == X1ETopRow::keys)
+            return EINVAL;
+    }
+    if (at + 1 != X1ETopRow::keys)
+        return EINVAL;
+    for (unsigned i = 0; i < X1ETopRow::keys; ++i)
+        __atomic_store_n(&gTopRow.usage[i], usage[i], __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_top_row_map, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eTopRowMapSysctl, "A", "What F1 to F12 do as their symbols");
+
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_clickpad,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eClickpadSysctl, "I", "Physical click route (0=MT, 1=pointer)");
@@ -216,6 +271,8 @@ static void x1eRegisterHidIrqSysctl(thread_call_param_t, thread_call_param_t)
         return;
     sysctl_register_oid(&sysctl__debug_x1e_hid_irq);
     sysctl_register_oid(&sysctl__debug_x1e_clickpad);
+    sysctl_register_oid(&sysctl__debug_x1e_top_row);
+    sysctl_register_oid(&sysctl__debug_x1e_top_row_map);
 #if X1E_TRACKPAD_TEST
     sysctl_register_oid(&sysctl__debug_x1e_trackpad_test);
 #endif
@@ -452,6 +509,9 @@ private:
 #if SNAP_I2C_HID_FNKEYS
     void noteRejectedInput();
 #endif
+    void handOn(const uint8_t *report, uint32_t len);
+    bool ownKeyboard() const;
+    void tickTopRow();
     void noteState();
     void noteProgress();
     void noteServices();
