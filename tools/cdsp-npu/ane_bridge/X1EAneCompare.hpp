@@ -24,8 +24,8 @@ struct CompareTensorSpec {
     uint32_t row_stride_bytes = 0u; /* 0 = unknown; >0 = caller-supplied true row stride in bytes */
 };
 
-// Part of the runtime fingerprint. Raise it when the rule below changes, so that stored verdicts are judged again.
-static constexpr unsigned kX1eCompareRuleVer = 2u;
+// Part of the runtime fingerprint. Raise it when the rule below or the reference changes, so that stored verdicts are judged again.
+static constexpr unsigned kX1eCompareRuleVer = 5u;
 
 struct CompareSummary {
     bool ok = false;

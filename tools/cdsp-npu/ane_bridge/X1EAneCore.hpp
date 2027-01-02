@@ -22,12 +22,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <deque>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -255,6 +260,115 @@ struct SubProc {
     std::vector<x1e_npu_buf_t> buf_outs;
 };
 
+/* Large blocks come from the system and go straight back to it. malloc keeps them after they are freed, also under
+ * malloc_zone_pressure_relief(). The idea is teyuu5757's (Surface-X2-Hackintosh, NPU patch 0007). */
+template <class T> struct PagesAllocator {
+    using value_type = T;
+    PagesAllocator() = default;
+    template <class U> PagesAllocator(const PagesAllocator<U> &) {}
+    static constexpr bool large(size_t bytes) { return bytes >= (1u << 20); }
+    T *allocate(size_t n) {
+        const size_t bytes = n * sizeof(T);
+        void *p = large(bytes) ? mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0) : malloc(bytes);
+        if (!p || p == MAP_FAILED) throw std::bad_alloc();
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t n) {
+        if (large(n * sizeof(T))) munmap(p, n * sizeof(T));
+        else free(p);
+    }
+    template <class U> bool operator==(const PagesAllocator<U> &) const { return true; }
+    template <class U> bool operator!=(const PagesAllocator<U> &) const { return false; }
+};
+using WeightBytes = std::vector<uint8_t, PagesAllocator<uint8_t>>;
+
+/* The weights of a plan in a file, open for reading. They are needed only when the plan is prepared for the NPU. */
+struct WeightFile {
+    int fd = -1;
+    size_t bytes = 0u;
+    ~WeightFile() { if (fd >= 0) close(fd); }
+    bool read(void *to, size_t n, size_t at) const {
+        for (size_t done = 0u; done < n;) {
+            const ssize_t got = pread(fd, static_cast<uint8_t *>(to) + done, std::min<size_t>(n - done, 1u << 30),
+                                      static_cast<off_t>(at + done));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+            done += static_cast<size_t>(got);
+        }
+        return true;
+    }
+    bool same(const WeightBytes &w) const {
+        struct stat st {};
+        if (fstat(fd, &st) != 0 || st.st_size != static_cast<off_t>(w.size())) return false;
+        std::vector<uint8_t> part(1u << 20);
+        for (size_t at = 0u; at < w.size(); at += part.size()) {
+            const size_t n = std::min(part.size(), w.size() - at);
+            if (!read(part.data(), n, at) || memcmp(part.data(), w.data() + at, n) != 0) return false;
+        }
+        return true;
+    }
+};
+
+/* Files of weights, one for each model. They outlive the daemon, so a model that is translated again at the next start
+ * finds its file and nothing is written. What has not been used for longest goes first. */
+class WeightStore {
+    static constexpr uint64_t limit = 1ULL << 30;
+    std::string root;
+
+    void make_room(uint64_t needed) const {
+        struct Entry { time_t used; std::string path; uint64_t size; };
+        std::vector<Entry> files;
+        DIR *dir = opendir(root.c_str());
+        if (!dir) return;
+        while (const dirent *e = readdir(dir)) {
+            struct stat st {};
+            const std::string path = root + "/" + e->d_name;
+            if (lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            files.push_back({st.st_mtime, path, static_cast<uint64_t>(st.st_size)});
+            needed += static_cast<uint64_t>(st.st_size);
+        }
+        closedir(dir);
+        std::sort(files.begin(), files.end(), [](const Entry &a, const Entry &b) { return a.used < b.used; });
+        for (const auto &f : files) {
+            if (needed <= limit) break;
+            if (unlink(f.path.c_str()) == 0) needed -= f.size;   /* whoever has it open keeps it */
+        }
+    }
+
+public:
+    explicit WeightStore(std::string dir) : root(std::move(dir)) {}
+
+    /* Null: the weights stay in memory. */
+    std::shared_ptr<WeightFile> keep(const std::string &name, const WeightBytes &w) const {
+        if (w.size() < (1u << 20)) return nullptr;
+        mkdir(root.c_str(), 0700);
+        const std::string path = root + "/" + name;
+        auto file = std::make_shared<WeightFile>();
+        file->bytes = w.size();
+        file->fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (file->fd >= 0 && file->same(w)) {
+            utimes(path.c_str(), nullptr);
+            return file;
+        }
+        if (file->fd >= 0) close(file->fd);
+        make_room(w.size());
+        const std::string tmp = path + ".tmp";
+        unlink(tmp.c_str());
+        file->fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (file->fd < 0) return nullptr;
+        size_t done = 0u;
+        while (done < w.size()) {
+            const ssize_t n = write(file->fd, w.data() + done, std::min<size_t>(w.size() - done, 1u << 30));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            done += static_cast<size_t>(n);
+        }
+        if (done == w.size() && file->same(w) && rename(tmp.c_str(), path.c_str()) == 0) return file;
+        unlink(tmp.c_str());
+        return nullptr;
+    }
+};
+
 struct CompiledModelPlan {
     bool checked = false;
     bool supported = false;
@@ -271,7 +385,8 @@ struct CompiledModelPlan {
     uint32_t total_ext_scratch_bytes = 4096u;
 
     /* Initial host copies of constant weights (packed + prepacked on DSP once in loadModel) */
-    std::vector<uint8_t> host_wt_init;
+    WeightBytes host_wt_init;
+    std::shared_ptr<WeightFile> wt_file; /* in place of host_wt_init once the plan is kept */
     struct PrepackJob {
         uint32_t raw_off;
         uint32_t packed_off;
@@ -795,7 +910,7 @@ static inline bool try_a_prepack_ig3_conv(uint32_t Nb, uint32_t Ci, uint32_t Hi,
 }
 
 struct WtDedupState {
-    std::vector<uint8_t> &wt_buf;
+    WeightBytes &wt_buf;
     std::vector<CompiledModelPlan::PrepackJob> &prepacks;
     struct WtEntry { uint32_t off; uint32_t raw_bytes; };
     struct PkEntry {
@@ -4168,7 +4283,13 @@ static bool prepare_plan_on_dsp(std::shared_ptr<CompiledModelPlan> &plan) {
     }
 
     memset(plan->buf_wt.cpu_ptr, 0, wt_sz);
-    if (!plan->host_wt_init.empty()) {
+    if (plan->wt_file) {
+        if (!plan->wt_file->read(plan->buf_wt.cpu_ptr, plan->wt_file->bytes, 0u)) {
+            plan->npu_ready = true;
+            st.release_plan_bufs(*plan);
+            return false;
+        }
+    } else if (!plan->host_wt_init.empty()) {
         memcpy(plan->buf_wt.cpu_ptr, plan->host_wt_init.data(), plan->host_wt_init.size());
     }
     plan->buf_ins.assign(plan->inputs.size(), x1e_npu_buf_t{});
@@ -5136,6 +5257,7 @@ static bool dsp_xfer_iosurface_bytes_locked(BridgeState &st, uint32_t sid, bool 
     dst->total_wt_bytes = src.total_wt_bytes;
     dst->total_ext_scratch_bytes = src.total_ext_scratch_bytes;
     dst->host_wt_init = src.host_wt_init;
+    dst->wt_file = src.wt_file;
     dst->prepacks = src.prepacks;
     dst->exec_plan = src.exec_plan;
     dst->proc_name = src.proc_name;
@@ -5153,6 +5275,12 @@ static bool dsp_xfer_iosurface_bytes_locked(BridgeState &st, uint32_t sid, bool 
         dst->procs.push_back(std::move(d));
     }
     return dst;
+}
+
+/* The plan must not be in use yet. */
+[[maybe_unused]] static void keep_weights_in_file(CompiledModelPlan &plan, const WeightStore &store, const std::string &name) {
+    if (plan.wt_file || !(plan.wt_file = store.keep(name, plan.host_wt_init))) return;
+    WeightBytes().swap(plan.host_wt_init);
 }
 
 [[maybe_unused]] static std::string compute_plan_cache_id(const CompiledModelPlan &plan) {

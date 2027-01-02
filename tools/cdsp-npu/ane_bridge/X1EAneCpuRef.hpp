@@ -1122,6 +1122,13 @@ static inline bool ensure_cpu_mil_proc_loaded(NSURL *url,
     return false;
 }
 
+/* A program that declares half precision is judged by half precision. In a deep network the rounding of each step adds
+ * up: a text detector's map is 0.19 off the exact one on the NPU, and 0.19 off on the CPU when that rounds as well. */
+static inline void as_declared(CpuTensor &t) {
+    if (t.dtype != "fp16") return;
+    for (float &v : t.f32) v = static_cast<float>(static_cast<__fp16>(v));
+}
+
 static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
                                     const std::vector<CpuTensor> &inputs,
                                     std::vector<CpuTensor> &outputs,
@@ -1531,6 +1538,7 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
                 }
                 off += sizes[si_idx];
                 std::string oname = (si_idx == 0u) ? c.out_name : c.extra_outs[si_idx - 1u].name;
+                as_declared(part);
                 if (trace_fn) trace_fn(ci, op, oname, part.shape, part.f32.data(), part.f32.size());
                 env[oname] = std::move(part);
             }
@@ -2399,6 +2407,7 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             return false;
         }
 
+        as_declared(out);
         if (trace_fn) {
             trace_fn(ci, op, c.out_name, out.shape, out.f32.data(), out.f32.size());
         }

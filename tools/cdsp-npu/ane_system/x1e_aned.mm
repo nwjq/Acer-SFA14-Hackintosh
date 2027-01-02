@@ -323,6 +323,10 @@ static void store_cached_program(const std::string &cid, const std::string &requ
         prog->fail_reason = "model cache record write failed";
         return;
     }
+    if (prog->npu_plan) {
+        static const x1e_ane::WeightStore weights(std::string(kCacheDirPath) + "/weights-v1");
+        x1e_ane::keep_weights_in_file(*prog->npu_plan, weights, sanitize_cache_id(prog->model_hash));
+    }
     auto &c = g_cache();
     std::lock_guard<std::mutex> lk(c.mu);
     erase_cached_program_locked(cid);
@@ -1651,7 +1655,9 @@ static void memory_reaper_loop() {
                 prog.esp_plan->evict_idle_plans();
                 didFree = true;
             }
-            if (age >= 120000u && prog.cpu_plan && prog.cpu_plan->procs.size() > 1u) {
+            // A model that has passed on the NPU needs its CPU reference again only if the NPU fails.
+            const bool passed = prog.mode == BackendMode::NpuOnly && !prog.bnns;
+            if (prog.cpu_plan && (passed ? age >= 30000u : age >= 120000u && prog.cpu_plan->procs.size() > 1u)) {
                 for (auto &proc : prog.cpu_plan->procs) {
                     if (proc.loaded) {
                         proc.release_resources(true);

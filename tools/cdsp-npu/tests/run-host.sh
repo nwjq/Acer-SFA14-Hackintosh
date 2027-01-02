@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 cleanup() {
-    rm -f "$tmp/cdsp.o" "$tmp/rpc.o" "$tmp/host" "$tmp/compare" "$tmp/host.o" "$tmp/compare.o"
+    rm -f "$tmp/cdsp.o" "$tmp/rpc.o" "$tmp/host" "$tmp/compare" "$tmp/host.o" "$tmp/compare.o" "$tmp/weights" "$tmp/files/weights/"*
+    rmdir "$tmp/files/weights" "$tmp/files" 2>/dev/null || true
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -23,5 +24,9 @@ run_cpp() {
 }
 run_cpp host "$cdsp/test_cdsp_host.cpp" "$tmp/cdsp.o" "$tmp/rpc.o"
 run_cpp compare test_compare.cpp
+mkdir "$tmp/files"
+clang++ -std=c++17 -O2 -w -DACCELERATE_NEW_LAPACK -fobjc-arc test_weights.mm -framework Foundation -framework IOSurface \
+    -framework IOKit -framework Accelerate -o "$tmp/weights"
+"$tmp/weights" "$tmp/files"
 python3 test_measure.py
 python3 test_boot.py
