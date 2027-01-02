@@ -136,7 +136,7 @@
 
 ## 当前基线
 
-macOS 27.3（26C62），日常内核 m729，备用 m723（启动菜单的 Side kernel）。驱动摘要以 `4ace7cb5` 开头，含《异环》的全部修复和着色器库省内存，相关回归 1,151、794 和 388 项通过。上次全量在 `323fa1b4`，宏碁 5,168 项通过，Geekbench Metal 21058 分。回退用 `python3 tools/stage4-native-metal/dev/nm.py rollback`。
+macOS 27.3（26C62），日常内核 m730，备用 m729（启动菜单的 Side kernel）。驱动摘要以 `4ace7cb5` 开头，含《异环》的全部修复和着色器库省内存，相关回归 1,151、794 和 388 项通过。上次全量在 `323fa1b4`，宏碁 5,168 项通过，Geekbench Metal 21058 分。回退用 `python3 tools/stage4-native-metal/dev/nm.py rollback`。
 
 | 范围 | 已在宏碁验证 |
 |---|---|
