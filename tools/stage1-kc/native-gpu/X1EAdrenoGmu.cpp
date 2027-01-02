@@ -1413,7 +1413,7 @@ static void gpuDcvsThread(void *, wait_result_t)
     uint64_t slumberFailedNs = 0;
     x1e_slumber::CpuFloor cpuFloor{};
     x1e_power::GpuBudget gpuBudget{};
-    x1e_power::GpuCompute computeBudget{};
+    x1e_power::GpuSustained sustainedLoad{};
 
     x1e_dcvs::X1EDcvsState dcvsState = {};
     dcvsState.curOpp = cur;
@@ -1429,7 +1429,7 @@ static void gpuDcvsThread(void *, wait_result_t)
         const bool isSlumbering = x1eGpuIsSlumbering();
         if (isSleeping || isSlumbering) {
             gpuBudget = {};
-            computeBudget = {};
+            sustainedLoad = {};
             hasLastCompute = false;
         }
         if (isSleeping) {
@@ -1709,10 +1709,10 @@ static void gpuDcvsThread(void *, wait_result_t)
         if (ddrFloor != 0 && !mode && sampleBusyPct >= 55u && minBwIdx < 8u)
             minBwIdx = 8u;
 
-        const uint32_t computeCap = computeBudget.limit(rtLock ? x1e_power::legacy : mode,
-                                                        computeBoost, sampleBusyPct, dtNs, effMaxOpp);
+        const uint32_t sustainedCap = sustainedLoad.limit(rtLock ? x1e_power::legacy : mode,
+                                                        computeBoost, loadPct, dtNs, effMaxOpp);
         const uint32_t cap = gpuBudget.limit(mode, inputActive || rtLock || displayOff,
-                                              video, swapDelta, dtNs, busyNs, computeCap);
+                                              video, swapDelta, dtNs, busyNs, sustainedCap);
         want = x1e_dcvs::clampOpp(want, minOpp, cap < minOpp ? minOpp : cap);
         want = applyGpuCeiling(want);
         uint32_t wantBw = bwIndexForOpp(want);

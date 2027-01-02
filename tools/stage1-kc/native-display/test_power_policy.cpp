@@ -62,22 +62,23 @@ int main()
         gpu.limit(normal, false, false, 1, 10000000, 2000000, 11);
     assert(tick(31) == 11);
     constexpr uint64_t ms = CpuBudget::ms;
-    GpuCompute compute;
-    auto calc = [&](bool submitted, unsigned pct, unsigned maxOpp = 11, uint32_t mode = saver) {
-        return compute.limit(mode, submitted, pct, 10 * ms, maxOpp);
+    GpuSustained load;
+    auto gpuCap = [&](bool compute, unsigned pct, unsigned maxOpp = 11, uint32_t mode = saver) {
+        return load.limit(mode, compute, pct, 10 * ms, maxOpp);
     };
-    assert(calc(false, 100) == 8); // graphics alone cannot trigger compute boost
-    assert(calc(true, 90, 6) == 6); // thermal limit
-    for (int i = 1; i < 29; ++i) assert(calc(false, 90) == 11); // one long dispatch
-    assert(calc(true, 90) == 8);
-    for (int i = 0; i < 169; ++i) assert(calc(true, 90) == 8);
-    for (int i = 0; i < 40; ++i) assert(calc(true, 90) == 7);
-    assert(calc(false, 0) == 7 && calc(true, 90) == 7);
-    for (int i = 0; i < 60; ++i) calc(false, 0);
-    assert(calc(true, 90) == 11);
-    assert(compute.limit(saver, true, 80, 1500 * ms, 11) == 11 && !compute.workNs);
-    for (int i = 0; i < 400; ++i) assert(calc(true, 90, 11, normal) == 11);
-    assert(calc(false, 15, 11, legacy) == 11);
+    assert(gpuCap(false, 100, 6) == 6); // thermal limit
+    for (int i = 1; i < 199; ++i) assert(gpuCap(i % 2, i % 2 ? 10 : 90) == 11); // graphics and compute alike
+    assert(gpuCap(false, 90) == 7);
+    for (int i = 0; i < 500; ++i) assert(gpuCap(false, 74) == 7); // a full 925 MHz
+    for (int i = 0; i < 20; ++i) assert(gpuCap(false, 0) == 7);   // a loading screen
+    assert(gpuCap(false, 90) == 7);
+    for (int i = 0; i < 40; ++i) gpuCap(false, 0);
+    assert(gpuCap(false, 90) == 11);
+    for (int i = 0; i < 1000; ++i) assert(gpuCap(false, 50) == 11); // frames with time to spare
+    for (int i = 0; i < 300; ++i) gpuCap(true, 90);
+    assert(load.limit(saver, true, 80, 1500 * ms, 11) == 11 && !load.workNs); // slept
+    for (int i = 0; i < 400; ++i) assert(gpuCap(true, 90, 11, normal) == 11);
+    assert(gpuCap(false, 15, 11, legacy) == 11);
 
     CpuBudget budget;
     // Equal wall time at different sampling periods, including input wakes.

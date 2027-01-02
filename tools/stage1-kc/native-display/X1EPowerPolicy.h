@@ -202,27 +202,24 @@ inline uint32_t gpuLoad(uint32_t busyPct, uint32_t mhz, uint32_t maxMhz)
     return maxMhz ? busyPct * mhz / maxMhz : busyPct;
 }
 
-// In saver, lift the 1000 MHz ceiling only for compute. A busy ring can
-// outlive its last submit. Keep counting through it and brief gaps, even
-// with the screen off or continuous input. The video budget resets on
-// those events, so it cannot carry this timer.
-struct GpuCompute {
+// Work that ends is done sooner at 1250 MHz for the same energy, as the rest of the machine draws power meanwhile: Geekbench
+// takes 5% more for its work with a limit of 1000 MHz. A game without a limit on its frames never ends, and takes 28% less
+// power at 925. So saver limits only what has lasted for two seconds. A short pause does not start it over.
+// loadPct: what the work would take of the highest clock, compute: work without frames, which may hide in a long submit.
+struct GpuSustained {
     static constexpr uint64_t ms = 1000000ULL;
     uint64_t workNs = 0;
-    uint32_t limit(uint32_t mode, bool compute, uint32_t busyPct, uint64_t dtNs, uint32_t maxOpp)
+    bool sustained = false;
+    uint32_t limit(uint32_t mode, bool compute, uint32_t loadPct, uint64_t dtNs, uint32_t maxOpp)
     {
-        if (mode != saver) {
-            workNs = 0;
+        // The first sample after an idle wake can include the whole pause.
+        if (mode != saver || dtNs > 50 * ms) {
+            *this = {};
             return maxOpp;
         }
-        // The first sample after an idle wake can include the whole pause.
-        if (dtNs > 50 * ms) workNs = 0;
-        const bool active = compute || (workNs && busyPct >= 70u);
-        if (dtNs <= 50 * ms)
-            workNs = loadTime(workNs, dtNs, active, 2300 * ms);
-        uint32_t cap = 8; // 1000 MHz
-        if (active && workNs < 300 * ms) cap = 11; // 1250 MHz
-        if (workNs >= 2000 * ms) cap = 7; // 925 MHz
+        workNs = loadTime(workNs, dtNs, compute || loadPct >= 55u, 2300 * ms); // 925 MHz is 74%
+        sustained = workNs >= 2000 * ms || (sustained && workNs >= 1000 * ms);
+        const uint32_t cap = sustained ? 7 : 11; // 925 or 1250 MHz
         return cap < maxOpp ? cap : maxOpp;
     }
 };
