@@ -1,0 +1,68 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -28488,6 +28488,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+        destinationSlice:(NSUInteger)destinationSlice
+        destinationLevel:(NSUInteger)destinationLevel
+       destinationOrigin:(MTLOrigin)destinationOrigin {
++    // Threads of games may have no pool of their own, and a view that stays in it holds the texture for good.
++    @autoreleasepool {
+     if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
+         ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
+         !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+@@ -29121,6 +29123,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         [st _endDirectCpuCacheScope:cpuScope writeRanges:dstRanges writeExtraTokens:dstTokens];
+         return YES;
+     }];
++    } // @autoreleasepool
+ }
+ // Between a tiled texture and a buffer whose rows the tiling blit cannot take, as the small levels of a tightly packed
+ // chain have them: through rows that it can take, all on the GPU. NO leaves the copy to the CPU.
+@@ -29184,6 +29187,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin
+                options:(MTLBlitOption)options {
++    @autoreleasepool { // see copyFromTexture:
+     if (![sourceBuffer isKindOfClass:[NMV2Buffer class]] ||
+         ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
+         !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+@@ -29659,6 +29663,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+         return;
+     }
+     _cmdBuf->_hasGpuCommands = YES;
++    } // @autoreleasepool
+ }
+ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+           sourceOffset:(NSUInteger)sourceOffset
+@@ -29685,6 +29690,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+  destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+                 options:(MTLBlitOption)options {
++    @autoreleasepool { // see copyFromTexture:
+     if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
+         ![destinationBuffer isKindOfClass:[NMV2Buffer class]] ||
+         !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+@@ -30135,6 +30141,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         [st _endDirectCpuCacheScope:cpuScope writeRanges:dstRanges writeExtraTokens:dstTokens];
+         return YES;
+     }];
++    } // @autoreleasepool
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+             sourceSlice:(NSUInteger)sourceSlice
+@@ -30151,6 +30158,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+  destinationBytesPerImage:destinationBytesPerImage options:MTLBlitOptionNone];
+ }
+ - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
++    @autoreleasepool { // see copyFromTexture:
+     if (![texture isKindOfClass:[NMV2Texture class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     NMV2Texture *tex = (NMV2Texture *)texture;
+     if (tex->_gpuReadOnly || tex->_isImmutableGpuRo) {
+@@ -30218,6 +30226,7 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+         return;
+     }
+     _cmdBuf->_hasGpuCommands = YES;
++    } // @autoreleasepool
+ }
+ - (void)updateFence:(id<MTLFence>)fence {
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;

@@ -22,7 +22,7 @@ all_probes=(geometry stage_input strides tessellation mesh tile counters icb cop
             scheduled_surfaces framebuffer_fetch_overlap discard_depth msaa_fences reuse_counters
             mip_layouts fresh_textures random_sync random_depth shader_loops fragment_scans simd_groups
             volume_layers resize_dispatch load_while_drawing indirect_pipelines fetch_schedule
-            skin_cache skin_frames typed_rewrite typed_formats tile_lists large_memory specialize_async empty_draws)
+            skin_cache skin_frames typed_rewrite typed_formats tile_lists large_memory specialize_async empty_draws small_textures object_lifetime)
 core_probes=(geometry copybuf group_sizes argument_buffers srgb video420 avatars)
 usage() {
     if [ "$#" -gt 0 ]; then echo "$1" >&2; fi
@@ -376,7 +376,7 @@ if [ "$1" = check ]; then
     # Checked against the CPU. They look for layouts, passes and shaders that only this driver has.
     for probe in discard_depth msaa_fences reuse_counters mip_layouts fresh_textures random_sync random_depth shader_loops \
                  fragment_scans volume_layers resize_dispatch load_while_drawing indirect_pipelines fetch_schedule \
-                 skin_cache skin_frames typed_rewrite typed_formats tile_lists large_memory specialize_async empty_draws; do
+                 skin_cache skin_frames typed_rewrite typed_formats tile_lists large_memory specialize_async empty_draws small_textures object_lifetime; do
         run_status "$probe"
     done
     for mode in --aliased --garbage --heap-views --heap-sync; do run_status mip_layouts "$mode"; done

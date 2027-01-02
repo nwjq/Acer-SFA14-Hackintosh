@@ -1,0 +1,23 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -15478,9 +15478,16 @@ static BOOL nm_v2_plan_tiled_chain(MTLTextureDescriptor *desc, uint16_t fmt, NMV
+     NmV2LinearMipLayout &plain = out->levels;
+     out->ubwc = compress && (written || extent >= 256u) &&
+                 nm_a740_compute_ubwc4_mip_layout(width, height, fmt, mips, layers, &chain) == NM_EMIT_OK;
+-    if (!out->ubwc)
+-        return tile && !nm_v2_is_depth_stencil_format(fmt) &&
+-               nm_v2_compute_tiled63_mip_layout(width, height, fmt, mips, layers, &plain) == NM_V2_OK;
++    if (!out->ubwc) {
++        if (!tile || nm_v2_is_depth_stencil_format(fmt) ||
++            nm_v2_compute_tiled63_mip_layout(width, height, fmt, mips, layers, &plain) != NM_V2_OK) return NO;
++        // A tiled level takes 4 or 8 KB however small it is, 56 KB for a BC1 chain of 64 texels that needs 4. Linear
++        // blocks are sampled as fast up to 512 texels, other formats only as long as they are small.
++        NmV2LinearMipLayout linear{};
++        const uint64_t blocksSave = nm_v2_block_width(fmt) > 1u ? 4u : 2u, of = nm_v2_block_width(fmt) > 1u ? 5u : 4u;
++        return written || nm_v2_compute_linear_mip_layout(width, height, fmt, mips, layers, &linear) != NM_V2_OK ||
++               linear.total_bo_bytes * of >= plain.total_bo_bytes * blocksSave;
++    }
+     plain.width0 = width;
+     plain.height0 = height;
+     plain.mip_levels = mips;
