@@ -7,4 +7,6 @@
 void acerPowerStart(dispatch_queue_t queue);
 int acerModeRequest(int mode);
 int acerLampRequest(int value);
+int acerTopRowRequest(int swapped);
 int acerCurveRequest(int curve, int live, int startup);
+void acerModulesStart(void);

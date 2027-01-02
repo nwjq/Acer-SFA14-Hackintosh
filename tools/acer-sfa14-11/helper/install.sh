@@ -17,6 +17,10 @@ agent=org.unixnu.acer.screen-unlock
 jobs=/Library/LaunchDaemons
 login=/Library/LaunchAgents/$agent.plist
 nested=Contents/Library/LoginItems/AcerUnlock.app
+modules='/Library/Application Support/Acer/Modules'
+# Jobs that the helper starts. Their own installers put them in LaunchDaemons.
+managed=(org.x1e.wifi.supplicant org.x1e.bluetool local.acer.sfa14-11.audio org.x1e.dp0 com.x1e.vt-encoderd
+         org.x1e.metal-modules local.acer.live-text)
 uid=$(stat -f%u /dev/console)
 [[ $uid -ge 501 ]] || { echo '请在已登录的桌面安装' >&2; exit 1; }
 gui=gui/$uid
@@ -72,6 +76,10 @@ restore() {
 case ${1:-install} in
     --rollback)
         validjob "$jobs/$label.plist" "$label"
+        # The version before may not know the folder. launchd takes the jobs up again at the next boot.
+        for name in "${managed[@]}"; do
+            if [[ -f $modules/$name.plist ]]; then mv -f "$modules/$name.plist" "$jobs/"; fi
+        done
         restore "$previous"
         echo '已还原上一版控制台和后台服务'
         exit ;;
@@ -164,4 +172,9 @@ done
 if [[ -d $previous ]]; then mv "$previous" "$stage/replaced"; fi
 mv "$backup" "$previous"
 trap - ERR INT TERM
+# What runs keeps running. From the next boot on the helper starts these.
+install -d -o root -g wheel -m 755 "${modules%/*}" "$modules"
+for name in "${managed[@]}"; do
+    if validjob "$jobs/$name.plist" "$name"; then mv -f "$jobs/$name.plist" "$modules/"; fi
+done
 echo '宏碁控制台安装完成。系统服务和登录组件已启动。'

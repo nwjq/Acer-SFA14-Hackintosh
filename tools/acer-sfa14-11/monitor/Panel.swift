@@ -194,6 +194,28 @@ struct Panel: View {
         }
     }
 
+    private var tabs: some View {
+        HStack(spacing: 3) {
+            ForEach(Tab.allCases, id: \.self) { tab in
+                let on = model.tab == tab
+                Button { model.tab = tab } label: {
+                    HStack(spacing: 5) {
+                        icon(tab.symbol, on ? .white : soft, 11)
+                        Text(tab.title).font(body13).foregroundStyle(on ? .white : soft)
+                        if tab == .readings && model.recording != nil { Circle().fill(.red).frame(width: 6, height: 6) }
+                    }
+                    .frame(maxWidth: .infinity).frame(height: 27)
+                    .background(on ? blue.opacity(0.42) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                    .contentShape(Rectangle())
+                }.accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }.padding(3).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 11))
+    }
+
+    private func toggle(_ name: String, _ isOn: Bool, _ set: @escaping (Bool) -> Void) -> some View {
+        Toggle(name, isOn: Binding(get: { isOn }, set: set)).labelsHidden().toggleStyle(.switch).controlSize(.small)
+    }
+
     private func modeButton(_ mode: Int32, _ text: String, _ symbol: String, _ color: Color, _ help: String) -> some View {
         let on = model.reading.mode == mode
         return Button { model.choose(mode) } label: {
@@ -217,14 +239,21 @@ struct Panel: View {
             }
             if model.keyLight >= 0 {
                 HStack(spacing: 8) {
-                    icon("keyboard", model.keyLight == 1 ? blue : soft, 14)
+                    icon("keyboard", model.keyLight == 1 ? blue : soft, 14).frame(width: 22)
                     Text("键盘背光").font(body13)
                     Spacer()
                     Text("Fn + 空格").font(small).foregroundStyle(faint)
-                    Toggle("键盘背光", isOn: Binding(get: { model.keyLight == 1 }, set: model.setKeyLight))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                        .disabled(model.settingLight)
+                    toggle("键盘背光", model.keyLight == 1, model.setKeyLight).disabled(model.settingLight)
                 }.padding(.horizontal, 3)
+            }
+            if model.topRow >= 0 {
+                HStack(spacing: 8) {
+                    icon("sun.max", model.topRow == 1 ? blue : soft, 14).frame(width: 22)
+                    Text("F1–F12 用作功能键").font(body13)
+                    Spacer()
+                    toggle("F1–F12 用作功能键", model.topRow == 1, model.setTopRow).disabled(model.settingTopRow)
+                }.padding(.horizontal, 3)
+                    .help("打开后直接按是键帽上的功能：F3 调度中心，F7 开关触控板，F12 截屏；按住 Fn 才是 F1 到 F12。F8 到 F11 没有图标，一直是普通功能键。")
             }
         }
     }
@@ -290,16 +319,7 @@ struct Panel: View {
             }.help("每簇 4 核：占用、区间平均频率和簇内最高温度")
             VStack(spacing: 5) {
                 line("CPU 占用", pct(r.cpu, 1))
-                Button {
-                    if !model.showGPU { model.draft = max(0, model.gpu.requested) }
-                    model.showGPU.toggle()
-                } label: {
-                    HStack(spacing: 6) {
-                        line("GPU", r.asleep > 0 ? "休眠" : "\(pct(r.gpu, 1)) · \(formatted(Double(r.megahertz), 0)) MHz · \(formatted(r.gpuTemp, 0))°")
-                        Text("调节").font(small).foregroundStyle(teal)
-                        icon(model.showGPU ? "chevron.up" : "chevron.down", teal, 9)
-                    }.contentShape(Rectangle())
-                }
+                gpuLine
                 if r.videoFault != 0 {
                     line("视频引擎", "异常", amber)
                 } else {
@@ -308,8 +328,12 @@ struct Panel: View {
                          r.decodeRate > 0 || r.encodeRate > 0 ? teal : soft)
                 }
             }
-            if model.showGPU { gpuControls.id("gpu") }
         }
+    }
+
+    private var gpuLine: some View {
+        let r = model.reading
+        return line("GPU", r.asleep > 0 ? "休眠" : "\(pct(r.gpu, 1)) · \(formatted(Double(r.megahertz), 0)) MHz · \(formatted(r.gpuTemp, 0))°")
     }
 
     // Representative PMIC medians for GX sources 4...11 on this SFA14-11.
@@ -382,7 +406,6 @@ struct Panel: View {
         let valid = acerGPUValid(model.draft) != 0
         let pending = model.sending != nil || state.requested != state.applied
         return VStack(alignment: .leading, spacing: 7) {
-            Divider()
             HStack {
                 title("slider.horizontal.3", "GPU 供电", teal)
                 Spacer()
@@ -536,51 +559,78 @@ struct Panel: View {
         }
     }
 
-    private var more: some View {
+    private var watch: some View {
         Card {
-            Button { model.showMore.toggle() } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    title("waveform.path.ecg", "定期监测", model.monitoring ? blue : soft)
+                    Text(model.monitoring ? "平时每 5 秒读一次，打开面板时每秒一次" : "已关闭，不再定期读数，菜单栏只留图标")
+                        .font(.system(size: 10.5)).foregroundStyle(faint)
+                }
+                Spacer()
+                toggle("定期监测", model.monitoring) { model.monitoring = $0 }
+            }
+        }
+    }
+
+    private var record: some View {
+        Card {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    title("record.circle", "录制读数", model.recording == nil ? soft : .red)
+                    Text("每秒一行，停止后选位置存成表格").font(.system(size: 10.5)).foregroundStyle(faint)
+                }
+                Spacer()
+                Button(action: model.toggleRecording) {
+                    Text(model.recording == nil ? "开始录制" : "停止并保存").font(small)
+                        .foregroundStyle(model.recording == nil ? blue : .red)
+                        .padding(.horizontal, 10).frame(height: 24)
+                        .background((model.recording == nil ? blue : .red).opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
+                        .contentShape(Rectangle())
+                }
+            }
+        }
+    }
+
+    private var settings: some View {
+        Card {
+            HStack {
+                title("menubar.rectangle", "菜单栏显示")
+                Spacer()
+                Picker("", selection: $model.label) {
+                    ForEach(BarLabel.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.labelsHidden().controlSize(.small).fixedSize().disabled(!model.monitoring)
+            }.help(model.monitoring ? "" : "定期监测关闭时只显示图标")
+            Divider().opacity(0.5)
+            HStack {
+                title("power", "登录时打开控制台")
+                Spacer()
+                toggle("登录时打开控制台", model.openAtLogin) { _ in model.toggleLogin() }
+            }
+            Divider().opacity(0.5)
+            Button(action: model.openUnlockSettings) {
                 HStack {
-                    title("slider.horizontal.3", "录制与偏好")
+                    title("touchid", "指纹解锁设置", teal)
                     Spacer()
-                    if model.recording != nil { Tag("录制中", .red) }
-                    icon(model.showMore ? "chevron.up" : "chevron.down", faint, 10)
+                    icon("chevron.right", faint, 10)
                 }.contentShape(Rectangle())
             }
-            if model.showMore {
-                Divider().opacity(0.5)
-                HStack {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("录制读数").font(small)
-                        Text("每秒一行，停止后选位置存成表格").font(.system(size: 10)).foregroundStyle(faint)
-                    }
+        }
+    }
+
+    private var modules: some View {
+        Card {
+            HStack {
+                title("shippingbox.fill", "随控制台启动的模块")
+                Spacer()
+                Text("开机时自动运行").font(small).foregroundStyle(faint)
+            }
+            ForEach(model.modules, id: \.id) { module in
+                HStack(spacing: 8) {
+                    icon(module.symbol, blue, 11).frame(width: 18)
+                    Text(module.title).font(small)
                     Spacer()
-                    Button(action: model.toggleRecording) {
-                        Text(model.recording == nil ? "开始录制" : "停止并保存").font(small)
-                            .foregroundStyle(model.recording == nil ? blue : .red)
-                            .padding(.horizontal, 10).frame(height: 24)
-                            .background((model.recording == nil ? blue : .red).opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
-                    }
-                }
-                HStack {
-                    Text("菜单栏显示").font(small)
-                    Spacer()
-                    Picker("", selection: $model.label) {
-                        ForEach(BarLabel.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }.labelsHidden().controlSize(.small).fixedSize()
-                }
-                Button(action: model.openUnlockSettings) {
-                    HStack {
-                        icon("touchid", teal, 13)
-                        Text("指纹解锁设置").font(small)
-                        Spacer()
-                        icon("chevron.right", faint, 10)
-                    }.contentShape(Rectangle())
-                }
-                HStack {
-                    Text("登录时打开控制台").font(small)
-                    Spacer()
-                    Toggle("", isOn: Binding(get: { model.openAtLogin }, set: { _ in model.toggleLogin() }))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.mini)
+                    Text(module.detail).font(.system(size: 10.5)).foregroundStyle(faint)
                 }
             }
         }
@@ -588,8 +638,10 @@ struct Panel: View {
 
     private var footer: some View {
         HStack {
-            Button(action: model.copyStats) {
-                Label("复制读数", systemImage: "doc.on.doc").contentShape(Rectangle())
+            if model.tab == .readings && model.monitoring {
+                Button(action: model.copyStats) {
+                    Label("复制读数", systemImage: "doc.on.doc").contentShape(Rectangle())
+                }
             }
             Spacer()
             Button { NSApp.terminate(nil) } label: {
@@ -598,14 +650,28 @@ struct Panel: View {
         }.font(small).foregroundStyle(soft).padding(.horizontal, 4)
     }
 
-    var sections: some View {
-        VStack(spacing: 7) {
+    @ViewBuilder private var page: some View {
+        switch model.tab {
+        case .daily:
             modes
-            performance
-            thermal
             battery
-            memory
-            more.id("more")
+        case .readings:
+            watch
+            if model.monitoring {
+                performance
+                thermal
+                memory
+            }
+            record
+        case .gpu:
+            Card {
+                gpuLine
+                Divider().opacity(0.5)
+                gpuControls
+            }
+        case .settings:
+            settings
+            if !model.modules.isEmpty { modules }
         }
     }
 
@@ -614,19 +680,11 @@ struct Panel: View {
     var body: some View {
         VStack(spacing: 8) {
             header
+            tabs
             if scrolls {
-                ScrollViewReader { place in
-                    ScrollView(showsIndicators: false) { sections }
-                        .onChange(of: model.showGPU) { _, open in
-                            if open { DispatchQueue.main.async { withAnimation { place.scrollTo("gpu", anchor: .center) } } }
-                        }
-                        .onChange(of: model.showMore) { _, open in
-                            // Let the new rows take their size before moving to them.
-                            if open { DispatchQueue.main.async { withAnimation { place.scrollTo("more", anchor: .bottom) } } }
-                        }
-                }
+                ScrollView(showsIndicators: false) { VStack(spacing: 7) { page } }.id(model.tab)
             } else {
-                sections
+                VStack(spacing: 7) { page }
             }
             footer
         }

@@ -146,6 +146,37 @@ int acerLampRequest(int value)
     return rememberLamp(value);
 }
 
+// Whether F1 to F12 act as their symbols. The file holds 0 or 1, and may have a second line for the driver's table of keys.
+static const char topRowKey[] = "debug.x1e_top_row", topRowFile[] = "/Library/Preferences/org.x1e.toprow";
+
+static int restoreTopRow(void)
+{
+    int fd = open(topRowFile, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    char text[96] = {0};
+    struct stat st;
+    const ssize_t n = fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid ? -1 : read(fd, text, sizeof(text) - 1);
+    close(fd);
+    int swapped = text[0] - '0';
+    if (n < 1 || (swapped != 0 && swapped != 1)) return 0;
+    if (sysctlbyname(topRowKey, NULL, NULL, &swapped, sizeof(swapped))) return errno == ENOENT ? 0 : errno;
+    char *map = text[1] == '\n' ? text + 2 : NULL;
+    if (map) map[strcspn(map, "\n")] = 0;
+    return map && *map && sysctlbyname("debug.x1e_top_row_map", NULL, NULL, map, strlen(map)) ? errno : 0;
+}
+
+int acerTopRowRequest(int swapped)
+{
+    if (swapped != 0 && swapped != 1) return EINVAL;
+    if (sysctlbyname(topRowKey, NULL, NULL, &swapped, sizeof(swapped))) return errno;
+    int fd = open(topRowFile, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+    if (fd < 0) return errno;
+    const char c = '0' + swapped; // keeps a second line
+    const int rc = pwrite(fd, &c, 1, 0) == 1 ? 0 : EIO;
+    close(fd);
+    return rc;
+}
+
 int acerModeRequest(int mode)
 {
     if (mode != 1 && mode != 2) return EINVAL;
@@ -210,6 +241,8 @@ void acerPowerStart(dispatch_queue_t queue)
             (void)unused;
             displayChanged();
         });
+        const int row = restoreTopRow();
+        if (row) os_log_error(OS_LOG_DEFAULT, "AcerHelper: top row restore %d", row);
         saved = acerSavedLamp();
         curveError = lampError = EAGAIN;
         restore(0);

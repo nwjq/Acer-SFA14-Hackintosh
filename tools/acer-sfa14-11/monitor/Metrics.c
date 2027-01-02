@@ -24,6 +24,11 @@ int acerKeyboardLight(void) {
     return integer(lampKey);
 }
 
+// 1: F1 to F12 act as their symbols. Negative on a kernel that cannot change it.
+int acerTopRow(void) {
+    return integer("debug.x1e_top_row");
+}
+
 static int stringValue(const char *key, char *value, size_t capacity) {
     size_t n = capacity;
     if (sysctlbyname(key, value, &n, NULL, 0) || !n || n > capacity) return 0;

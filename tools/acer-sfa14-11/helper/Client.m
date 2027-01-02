@@ -30,6 +30,9 @@ int acerSelectMode(int mode) {
 int acerSetKeyboardLight(int value) {
     return request(^(id<AcerControls> service, AcerReply reply) { [service setLamp:value reply:reply]; });
 }
+int acerSetTopRow(int swapped) {
+    return request(^(id<AcerControls> service, AcerReply reply) { [service setTopRow:swapped reply:reply]; });
+}
 int acerGPUSet(int curve, int live, int startup) {
     return request(^(id<AcerControls> service, AcerReply reply) {
         [service setGPU:curve live:live != 0 startup:startup != 0 reply:reply];

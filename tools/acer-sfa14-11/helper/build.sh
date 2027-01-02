@@ -28,7 +28,7 @@ xcrun clang "${cc[@]}" -std=c11 -Wno-deprecated-declarations -c fingerprint/Read
 xcrun clang "${cc[@]}" -fobjc-arc -Ffingerprint/NativeTouchID/stubs -framework BiometricKit \
     -framework BiometricSupport -framework Foundation -framework IOKit -framework CoreFoundation -lc++ \
     "-DCLIENT_REQUIREMENT=\"cdhash H\\\"$client\\\"\"" \
-    fingerprint/{AcerNativeTouchID,AcerTouchIDServer,screen-unlock/Sensor}.m helper/Service.m \
+    fingerprint/{AcerNativeTouchID,AcerTouchIDServer,screen-unlock/Sensor}.m helper/{Service,Modules}.m \
     "$out"/{Reader,PowerGPU,power}.o -o "$lib/LaunchServices/AcerHelper"
 codesign -fs - "$lib/LaunchServices/AcerHelper"
 codesign --verify --strict "$lib/LaunchServices/AcerHelper"

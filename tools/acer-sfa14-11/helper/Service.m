@@ -30,6 +30,11 @@ static BOOL consoleUser(uid_t uid) {
         reply(consoleUser(self.uid) ? acerLampRequest(value) : EPERM);
     });
 }
+- (void)setTopRow:(int)swapped reply:(AcerReply)reply {
+    dispatch_async(controls, ^{
+        reply(consoleUser(self.uid) ? acerTopRowRequest(swapped) : EPERM);
+    });
+}
 - (void)setGPU:(int)curve live:(BOOL)live startup:(BOOL)startup reply:(AcerReply)reply {
     dispatch_async(controls, ^{
         // Match the existing root:admin permissions on the curve file.
@@ -62,6 +67,7 @@ static BOOL consoleUser(uid_t uid) {
 void acerHelperStart(void) {
     static PanelListener *panels;
     static NSXPCListener *listener;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ acerModulesStart(); });
     controls = dispatch_queue_create("org.unixnu.acer.power", DISPATCH_QUEUE_SERIAL);
     acerPowerStart(controls);
     NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;

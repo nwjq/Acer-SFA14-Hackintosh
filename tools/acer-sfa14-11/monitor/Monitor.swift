@@ -68,6 +68,43 @@ enum BarLabel: String, CaseIterable {
     }
 }
 
+/// A hardware service that Acer Helper starts at boot (helper/Modules.m).
+struct Module {
+    let id, title, detail, symbol: String
+    static let all = [
+        Module(id: "org.x1e.wifi.supplicant", title: "无线网络", detail: "连接 Wi-Fi", symbol: "wifi"),
+        Module(id: "org.x1e.bluetool", title: "蓝牙", detail: "启动蓝牙芯片", symbol: "dot.radiowaves.left.and.right"),
+        Module(id: "local.acer.sfa14-11.audio", title: "声音", detail: "开机时启动扬声器和麦克风，做完就退出", symbol: "speaker.wave.2.fill"),
+        Module(id: "org.x1e.dp0", title: "外接显示器", detail: "处理显示器的插拔", symbol: "display"),
+        Module(id: "com.x1e.vt-encoderd", title: "视频硬件编码", detail: "录屏、导出视频更快更省电", symbol: "video.fill"),
+        Module(id: "org.x1e.metal-modules", title: "图形编译文件", detail: "系统更新后补齐，做完就退出", symbol: "cube.fill"),
+        Module(id: "local.acer.live-text", title: "图片文字识别", detail: "让系统用 AI 芯片认图片里的文字", symbol: "text.viewfinder"),
+    ]
+    static func installed() -> [Module] {
+        all.filter { FileManager.default.fileExists(atPath: "/Library/Application Support/Acer/Modules/\($0.id).plist") }
+    }
+}
+
+enum Tab: String, CaseIterable {
+    case daily, readings, gpu, settings
+    var title: String {
+        switch self {
+        case .daily: "常用"
+        case .readings: "监测"
+        case .gpu: "GPU"
+        case .settings: "设置"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .daily: "house.fill"
+        case .readings: "waveform.path.ecg"
+        case .gpu: "slider.horizontal.3"
+        case .settings: "gearshape.fill"
+        }
+    }
+}
+
 enum Curve: String {
     case watts, work
 
@@ -88,11 +125,12 @@ private final class Meter {
     private var state = AcerSampler()
     private let queue = DispatchQueue(label: "org.x1e.monitor.read", qos: .utility)
 
-    func read(fan: Bool, light: Bool, _ reply: @escaping (AcerReading, Int32) -> Void) {
+    func read(fan: Bool, light: Bool, _ reply: @escaping (AcerReading, Int32, Int32) -> Void) {
         queue.async {
             let result = acerRead(&self.state, fan ? 1 : 0)
             let value = light ? acerKeyboardLight() : -1
-            DispatchQueue.main.async { reply(result, value) }
+            let row = light ? acerTopRow() : -1
+            DispatchQueue.main.async { reply(result, value, row) }
         }
     }
 
@@ -119,11 +157,30 @@ final class Monitor: ObservableObject {
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var keyLight: Int32 = -1
     @Published var settingLight = false
-    @Published var showGPU = false
+    @Published var topRow: Int32 = -1
+    @Published var settingTopRow = false
+    @Published var tab: Tab {
+        didSet {
+            guard tab != oldValue else { return }
+            store.set(tab.rawValue, forKey: "tab")
+            if tab == .gpu { draft = max(0, gpu.requested) }
+            if tab == .settings { modules = Module.installed() }
+            schedule()
+            update()
+        }
+    }
+    /// Off: nothing is read in the background. Opening the panel or changing something still reads once.
+    @Published var monitoring: Bool {
+        didSet {
+            store.set(monitoring, forKey: "monitoring")
+            schedule()
+            update()
+        }
+    }
     @Published var draft: Int32 = 0
+    private(set) var modules = Module.installed()
     @Published var sending: Int32?
     private(set) var gpu = AcerGPU(requested: -1, applied: -1, startup: -1)
-    @Published var showMore: Bool { didSet { store.set(showMore, forKey: "more") } }
 
     var pinChanged: (() -> Void)?
     var onRead: (() -> Void)?
@@ -147,14 +204,18 @@ final class Monitor: ObservableObject {
         reading = preview ?? blank
         if preview != nil {
             keyLight = 1
+            topRow = 1
+            modules = Module.all
             gpu = AcerGPU(requested: acerGPUDaily(), applied: acerGPUDaily(), startup: acerGPUDaily())
         } else {
             gpu = acerGPURead()
+            topRow = acerTopRow()
         }
         draft = max(0, gpu.requested)
         self.samples = samples
         pinned = store.bool(forKey: "pinned")
-        showMore = store.bool(forKey: "more")
+        tab = Tab(rawValue: store.string(forKey: "tab") ?? "") ?? .daily
+        monitoring = store.object(forKey: "monitoring") as? Bool ?? true
         label = BarLabel(rawValue: store.string(forKey: "label") ?? "") ?? .automatic
         if preview != nil { return }
         for (name, off) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
@@ -176,11 +237,12 @@ final class Monitor: ObservableObject {
         guard !readingNow else { return }
         readingNow = true
         // Reading the fan talks to the embedded controller, so skip it when nobody looks.
-        meter.read(fan: visible || label == .heat || recording != nil,
-                   light: visible && !screenOff) { [weak self] item, light in
+        meter.read(fan: visible && tab == .readings || monitoring && label == .heat || recording != nil,
+                   light: visible && !screenOff) { [weak self] item, light, row in
             guard let self else { return }
             self.readingNow = false
             if !self.settingLight && light >= 0 && light != self.keyLight { self.keyLight = light }
+            if !self.settingTopRow && row >= 0 && row != self.topRow { self.topRow = row }
             if item.work >= 0 {
                 self.samples.removeAll { $0.date < item.time - Self.history }
                 self.samples.append(PointInTime(date: item.time, work: item.work, watts: item.systemWatts, mode: item.mode))
@@ -196,6 +258,7 @@ final class Monitor: ObservableObject {
     }
 
     /// Once a second with the panel open or while recording, every five seconds for the menu bar, not at all with the screen off.
+    /// Without monitoring only the GPU page, which shows when the driver takes a curve, keeps reading.
     func run(visible: Bool) {
         if visible { objectWillChange.send() }
         self.visible = visible
@@ -211,7 +274,7 @@ final class Monitor: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.update() }
     }
     private func schedule() {
-        let step = recording != nil ? 1.0 : screenOff ? 0 : visible ? 1.0 : 5.0
+        let step = recording != nil ? 1.0 : screenOff || !monitoring && !(visible && tab == .gpu) ? 0 : visible ? 1.0 : 5.0
         guard timer?.timeInterval ?? 0 != step else { return }
         timer?.invalidate()
         timer = nil
@@ -237,6 +300,18 @@ final class Monitor: ObservableObject {
             self.settingLight = false
             if error == 0 { self.keyLight = on ? 1 : 0 }
             else { self.report(error, "键盘背光设置") }
+            self.update()
+        }
+    }
+
+    func setTopRow(_ symbols: Bool) {
+        guard !settingTopRow else { return }
+        settingTopRow = true
+        meter.submit({ acerSetTopRow(symbols ? 1 : 0) }) { [weak self] error in
+            guard let self else { return }
+            self.settingTopRow = false
+            if error == 0 { self.topRow = symbols ? 1 : 0 }
+            else { self.report(error, "功能键设置") }
             self.update()
         }
     }

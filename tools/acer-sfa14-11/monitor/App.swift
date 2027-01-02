@@ -1,10 +1,39 @@
 // SPDX-License-Identifier: MIT
 import AppKit
+import Carbon.HIToolbox
 import Combine
 import SwiftUI
 
 private final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+}
+
+/// The driver sends F19 for F3 and Print Screen (F13) for F12 while they act as their symbols.
+private final class SymbolKeys {
+    private static let apps = ["/System/Applications/Mission Control.app", "/System/Applications/Utilities/Screenshot.app"]
+    private var keys: [EventHotKeyRef] = []
+
+    init() {
+        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetEventDispatcherTarget(), { _, event, _ in
+            var id = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &id)
+            if SymbolKeys.apps.indices.contains(Int(id.id)) {
+                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: SymbolKeys.apps[Int(id.id)]), configuration: .init())
+            }
+            return noErr
+        }, 1, &type, nil, nil)
+    }
+    func listen(_ on: Bool) {
+        keys.forEach { UnregisterEventHotKey($0) }
+        keys = []
+        for (i, code) in [kVK_F19, kVK_F13].enumerated() where on {
+            var key: EventHotKeyRef?
+            RegisterEventHotKey(UInt32(code), 0, EventHotKeyID(signature: 0x41434552, id: UInt32(i)), GetEventDispatcherTarget(), 0, &key)
+            if let key { keys.append(key) }
+        }
+    }
 }
 
 @main @MainActor
@@ -14,6 +43,7 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: FloatingPanel!
     private var closedAt = 0.0
     private var shownSymbol = ""
+    private let symbolKeys = SymbolKeys()
     private var subscriptions = Set<AnyCancellable>()
 
     init(monitor: Monitor) { self.monitor = monitor }
@@ -53,9 +83,15 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         monitor.close = { [weak self] in self?.hide() }
         monitor.onRead = { [weak self] in self?.updateItem() }
-        // The section below can fold, and the message or the display size can change.
-        monitor.$showMore.merge(with: monitor.$showGPU).dropFirst(2).receive(on: RunLoop.main)
+        // The pages differ in height, and the display size can change.
+        monitor.$tab.removeDuplicates().dropFirst().receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.fit() }.store(in: &subscriptions)
+        monitor.$monitoring.removeDuplicates().dropFirst().receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateItem(); self?.fit() }.store(in: &subscriptions)
+        monitor.$topRow.map { $0 == 1 }.removeDuplicates().receive(on: RunLoop.main)
+            .sink { [weak self] on in self?.symbolKeys.listen(on) }.store(in: &subscriptions)
+        monitor.$topRow.map { $0 >= 0 }.removeDuplicates().dropFirst()
+            .receive(on: RunLoop.main).sink { [weak self] _ in self?.fit() }.store(in: &subscriptions)
         monitor.$keyLight.map { $0 >= 0 }.removeDuplicates().dropFirst()
             .receive(on: RunLoop.main).sink { [weak self] _ in self?.fit() }.store(in: &subscriptions)
         updateItem()
@@ -70,7 +106,8 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let button = item.button else { return }
         let r = monitor.reading
         var symbol = "cpu", text = ""
-        switch monitor.label {
+        let label = monitor.monitoring ? monitor.label : .icon
+        switch label {
         case .automatic:
             let curve = r.automaticCurve
             symbol = curve.symbol
@@ -83,8 +120,8 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
             text = pct(r.cpu)
         case .icon: break
         }
-        let metric = monitor.label == .automatic ? r.automaticCurve.title : monitor.label.title
-        let hint = monitor.label == .icon ? "宏碁控制台" : "宏碁控制台 · " + metric
+        let metric = label == .automatic ? r.automaticCurve.title : label.title
+        let hint = label == .icon ? "宏碁控制台" : "宏碁控制台 · " + metric
         if button.toolTip != hint { button.toolTip = hint }
         if button.title != text { button.title = text }
         if shownSymbol != symbol {
@@ -112,7 +149,7 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(.separator())
         add("打开控制台", #selector(showPanel))
         add("指纹解锁设置…", #selector(unlockSettings))
-        add("复制当前读数", #selector(copyStats))
+        if monitor.monitoring { add("复制当前读数", #selector(copyStats)) }
         menu.addItem(.separator())
         add("退出控制台", #selector(quit))
         item.menu = menu
@@ -190,8 +227,8 @@ final class ControlPanel: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                watts: battery ? 13 + 1.6 * sin(x / 7) + 9 * bump : -1, mode: 1)
         }
         let model = Monitor(preview: r, samples: points)
-        model.showMore = CommandLine.arguments.contains("--more")
-        model.showGPU = CommandLine.arguments.contains("--gpu")
+        model.tab = Tab.allCases.first { CommandLine.arguments.contains("--" + $0.rawValue) } ?? .daily
+        model.monitoring = !CommandLine.arguments.contains("--off")
         let image = ImageRenderer(content: Panel(model: model, scrolls: false))
         image.scale = 2
         guard let cg = image.cgImage else { exit(1) }
