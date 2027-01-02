@@ -1,0 +1,38 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1369,7 +1369,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_NOP: return 2u;
+             case NM_CMD_BIND_RENDER_PIPELINE:
+                 // + SYSMEM SB6_FS_TEX load (9 dwords) after a framebuffer-fetch pipeline.
+-                return ((c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL && !pipeline_writes_unbound(idx)) ? 64u : 400u) +
++                return ((c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL && !pipeline_writes_unbound(idx)) ? 68u : 400u) +
+                        ((bind_fb_fetch_mask(c) != 0u) ? 12u : 0u);
+             case NM_CMD_SET_VIEWPORT_SCISSOR: {
+                 const uint32_t cnt = (c.payload_bytes >= sizeof(NmViewportScissorPayload))
+@@ -1565,7 +1565,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
+                 if (!record_only) {
+                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
+-                    const uint32_t pipe_budget = (use_sds_state ? 66u : 406u) + fb_load_budget;
++                    const uint32_t pipe_budget = (use_sds_state ? 70u : 406u) + fb_load_budget;
+                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+@@ -1590,6 +1590,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         pstate.inline_extra -= packed->count - sysmem_pso::included_words;
+                 } else if (use_sds_state) {
+                     if (pstate.last_sds_va != sds_va || pstate.last_sds_dwords != sds_dwords) {
++                        // The firmware skips the group for a draw without instances, which an indirect draw can turn
++                        // out to be, but the preamble of the fragment shader may still run and the vertex parameters
++                        // are still loaded: with the program of the draw before and the descriptors of this one. No
++                        // program to run early and the right room for constants prevent wild reads and hangs (Mesa
++                        // tu_cmd_buffer.cc: tu6_init_static_regs, tu_shader.cc: tu_lower_io).
++                        const uint32_t constlen = std::max((rp_pl.vs_constlen_vec4s + 3u) & ~3u, 8u);
++                        rs = dst_writer.emit_reg32(A6XX_SP_PS_CNTL_0());
++                        if (rs != NM_EMIT_OK) return rs;
++                        rs = dst_writer.emit_reg32(SP_VS_CONST_CONFIG(A7XX, .constlen = constlen, .enabled = true));
++                        if (rs != NM_EMIT_OK) return rs;
+                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
+                         if (rs != NM_EMIT_OK) return rs;
+                     }
