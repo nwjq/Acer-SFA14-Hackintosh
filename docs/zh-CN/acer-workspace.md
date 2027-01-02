@@ -19,7 +19,7 @@
 
 ## 宏碁上实际用到什么
 
-2026 年 12 月 30 日核对，macOS 27.3（26C62）。2027 年 1 月 2 日起日常启动镜像为 m737，备用为 m736。Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.2。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
+2026 年 12 月 30 日核对，macOS 27.3（26C62）。2027 年 1 月 2 日起日常启动镜像为 m740，备用为 m737。Metal 已含[第一批渲染修正](acer-sfa14-11.md#batch-1)，控制台为 3.2。`26C60` 是此处沿用的内核构建配置名。表中省略了机型文件的 `tools/acer-sfa14-11/` 前缀和 `native-*` 驱动的 `tools/stage1-kc/` 前缀。
 
 | 功能 | 主要源码 | 宏碁上的位置和启动方式 |
 |---|---|---|
@@ -43,6 +43,6 @@
 | `/usr/local/libexec/acer-dev/AcerShot.app` | 截屏用。其余诊断应用 1 月 1 日已从宏碁移除，需要时从源码构建 |
 | `check-*`、`test-*`、[efficiency/](../../tools/acer-sfa14-11/efficiency/)、`tools/perf-suite/`、`tools/frame-pacing/` | 开发者按需调用。测试程序不会随控制台启动 |
 | `ff84ba9` 功耗实验和 USB-C 记录 | 相关驱动代码由 `X1E_POWER_LAB` 控制，默认关闭。核对时日用内核没有注册 `debug.x1e_lab` |
-| `7497664` 原生指纹认证实验 | `ec34158` 已将其封存为[独立补丁](../../tools/acer-sfa14-11/experiments/native-touchid.patch.disabled)。日常构建不应用，现用的读头和锁屏服务独立工作 |
+| `7497664` 原生指纹认证实验 | 已由 [X1ETouchID](../../tools/stage1-kc/native-touchid/X1ETouchID.cpp) 取代，随日常内核构建。旧实验只在提交记录里 |
 
 1 月 1 日清理了宏碁上的测试材料、旧驱动备份和旧内核。`~/acer-test/` 只留 Geekbench，在 `gb144/`，手动测试时用。启动菜单只有 macOS、备用内核和 Ubuntu 救援三项，启动镜像只留 `acer-core.macho` 和 `acer-side.macho`。Windows 测试分区已删，macOS 扩到 1.0 TB。

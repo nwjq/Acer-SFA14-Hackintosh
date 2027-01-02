@@ -40,7 +40,9 @@ extern "C" {
 #endif
 
 #define HID_MT2_VENDOR          0x05acu
-#define HID_MT2_PRODUCT         0x0002u   /* 2: matches macOS 27 AppleTopCaseHIDEventDriver "Trackpad HID Bridge - MT" */
+/* Ours, used by no Apple device: kc_build_x1e.py makes the built-in trackpad personality of the MacBook Neo match it (no force
+ * sensor, no actuator). With 2, "Trackpad HID Bridge - MT", macOS takes this for an external Force Touch trackpad. */
+#define HID_MT2_PRODUCT         0x5831u
 #define HID_MT2_VERSION         0x0100u
 #define HID_MT2_FAMILY          0x81u     /* a family MultitouchSupport's path algorithms know */
 #define HID_MT2_ROWS            22u

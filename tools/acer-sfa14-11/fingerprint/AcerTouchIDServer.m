@@ -1,17 +1,37 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Mesa XPC and operation lifecycle adapted from UniXNU/NativeTouchID efd6177.
 #import "AcerNativeTouchID.h"
+#import "AcerTouchIDABI.h"
 #import "Enrollment.h"
 #import <objc/runtime.h>
+#include <membership.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <stdatomic.h>
 #include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/kern_control.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sys_domain.h>
 #include <unistd.h>
 
-// The Realtek USB protocol supplies a local match, not a SEP/ACM credential.
-// Credential and keybag requests fail closed. Never claim that a keybag was
-// unlocked, or that an ACM credential exists, based on a USB match alone.
+// The reader matches on its own chip and there is no Secure Enclave. When an app asks through LocalAuthentication, the request
+// carries an ACM context, and after a match our kernel extension adds the credential to it (native-touchid/X1ETouchID.cpp).
+// There is no keybag to unlock with a finger, so requests for that are still refused.
+static int addCredential(const struct acer_touchid_match *match) {
+    int fd=socket(PF_SYSTEM,SOCK_DGRAM,SYSPROTO_CONTROL);
+    if (fd<0) return errno;
+    struct ctl_info info={.ctl_name=ACER_TOUCHID_CTL_NAME};
+    struct sockaddr_ctl address={.sc_len=sizeof(address),.sc_family=AF_SYSTEM,.ss_sysaddr=AF_SYS_CONTROL};
+    int rc=ioctl(fd,CTLIOCGINFO,&info);
+    address.sc_id=info.ctl_id;
+    if (!rc) rc=connect(fd,(struct sockaddr *)&address,sizeof(address));
+    if (!rc && match) rc=setsockopt(fd,SYSPROTO_CONTROL,ACER_TOUCHID_CTL_MATCH,match,sizeof(*match));
+    if (rc) rc=errno;
+    close(fd);
+    return rc;
+}
+
 @interface AcerTouchIDServer : BiometricKitXPCServer {
     dispatch_queue_t _hardware;
     atomic_uint_fast64_t _generation;
@@ -31,7 +51,6 @@
     if (!self) return nil;
     _hardware=dispatch_queue_create("org.unixnu.acer.touchid.hardware",DISPATCH_QUEUE_SERIAL);
     atomic_init(&_generation,0);
-    _catalogUUID=NSUUID.UUID;
     _catalogError=ENODEV;
     [self refresh];
     [self cacheAccessories];
@@ -51,6 +70,10 @@
     for (BiometricKitIdentity *ident in [[super identities] copy]) [super removeIdentityObject:ident];
     _catalogError=sensor ? 0 : err;
     _owner=uid;
+    // The same after every restart: keychain items can be tied to it.
+    uuid_t user={0};
+    mbr_uid_to_uuid(uid,user);
+    _catalogUUID=[[NSUUID alloc] initWithUUIDBytes:user];
     if (sensor) for (BiometricKitIdentity *ident in [sensor identitiesOfUser:uid]) [super addIdentityObject:ident];
     [sensor closeSession];
     [self setTemplatesAtBoot:[super identitiesCount]!=0];
@@ -77,7 +100,6 @@
 }
 - (int)performGetCatacombUUIDCommand:(uint32_t)uid outUUID:(NSUUID **)out {
     if (!out || (uid!=_owner && uid!=UINT32_MAX)) return EINVAL;
-    // This UUID identifies this service instance; no keybag credential uses it.
     *out=_catalogUUID;
     return _catalogError;
 }
@@ -317,9 +339,28 @@ static char edgeTargetKey;
 }
 - (NSData *)pullAlignmentData { return [_sensor pullAlignmentData]; }
 - (int)enrollContinue { return [_sensor enrollContinue]; }
+- (int)addCredentialFor:(BiometricKitIdentity *)ident context:(NSData *)context {
+    struct acer_touchid_match match={.uid=ident.userID,.context_len=(uint32_t)context.length};
+    NSData *hash;
+    int rc=context.length>sizeof(match.context) ? EINVAL : [self performGetCatacombHashCommand:ident.userID outHash:&hash];
+    if (!rc) {
+        [context getBytes:match.context length:context.length];
+        [ident.uuid getUUIDBytes:match.identity];
+        [_catalogUUID getUUIDBytes:match.catacomb];
+        [hash getBytes:match.db_hash length:sizeof(match.db_hash)];
+        rc=addCredential(&match);
+    }
+    if (rc) NSLog(@"Acer fingerprint: credential not added (%d)",rc);
+    return rc;
+}
 - (int)performMatchCommand:(BiometricMatchOperation *)op {
     if (!op || (op.userID && op.userID!=_owner)) return EINVAL;
-    if (op.forUnlock || op.forCredentialSet || op.forPreArm || op.acmContext.length) return ENOTSUP;
+    if (op.forUnlock || op.forPreArm) return ENOTSUP;
+    NSData *context=op.acmContext;
+    if (context.length) {
+        int rc=addCredential(NULL);
+        if (rc) return rc;
+    }
     AcerNativeTouchID *sensor;
     int rc=[self begin:op sensor:&sensor];
     if (rc) return rc;
@@ -333,12 +374,14 @@ static char edgeTargetKey;
                 return;
             }
             BiometricKitIdentity *ident=nil;
-            int result=[sensor identifyWithin:30000 identity:&ident];
+            int result;
+            do result=[sensor identifyWithin:30000 identity:&ident]; while (result==TIMEOUT && atomic_load(&self->_generation)==gen);
             BOOL allowed=result==OK && sheng_selected_blob_allows(op.selectedIdentitiesBlob,ident.userID,ident.uuid);
             dispatch_async(cmd, ^{
                 if (atomic_load(&self->_generation)==gen) {
+                    BOOL added=allowed && context.length && ![self addCredentialFor:ident context:context];
                     [op.client matchResult:allowed ? ident : nil details:@{
-                        @"BKMatchDetailUnlocked":@NO,@"BKMatchDetailCredentialAdded":@NO,
+                        @"BKMatchDetailUnlocked":@NO,@"BKMatchDetailCredentialAdded":@(added),
                         @"BKMatchDetailLockoutState":@0,@"BKMatchDetailResultIgnored":@(!allowed),
                         @"AcerReaderStatus":@(result)}];
                 }
@@ -390,12 +433,15 @@ static char edgeTargetKey;
     });
 }
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
-    // We start at boot, when nobody is logged in and the catalog cannot be read. System Settings asks for the cached list only,
-    // so read it again here while the last read failed or belongs to another user.
+    // We start at boot, when nobody is logged in and the catalog cannot be read. Apple's server loads it once only, so load it
+    // again here while the last read failed or belongs to another user.
+    __block BOOL changed=NO;
     dispatch_sync([self cmdDispatchQueue], ^{
         struct stat console;
-        if (self->_catalogError || (!stat("/dev/console",&console) && console.st_uid!=self->_owner)) [self refresh];
+        changed=self->_catalogError || (!stat("/dev/console",&console) && console.st_uid!=self->_owner);
+        changed=changed && ![self refresh];
     });
+    if (changed) [self loadCatacomb];
     // Preserve Apple's entitlement and audit-token validation.
     return [super listener:listener shouldAcceptNewConnection:connection];
 }
@@ -427,7 +473,7 @@ int main(int argc, char **argv) {
             });
             dispatch_resume(shutdownSignals[i]);
         }
-        NSLog(@"Acer NativeTouchID XPC ready (Realtek, identification only)");
+        NSLog(@"Acer NativeTouchID XPC ready (Realtek)");
         [[NSRunLoop currentRunLoop] run];
     }
     return 0;

@@ -581,6 +581,37 @@ for cname in ("geni-i2c", "hid-rdesc", "i2c-hid", "hid-keyboard", "hid-pointer",
     }
 }, indent=2) + "\n")
 
+# Fingerprint: adds the credential for LocalAuthentication after a match of the Acer's reader (see the source)
+touchid_src, touchid_out = hid_dir.parent / "native-touchid/X1ETouchID.cpp", hid_out.parent / "X1ETouchID"
+touchid_out.mkdir(exist_ok=True)
+compile_obj(touchid_src, touchid_out / "X1ETouchID.o",
+            extra_flags=[f"-I{touchid_src.parents[2] / 'acer-sfa14-11/fingerprint'}"])
+(touchid_out / "objects.json").write_text(json.dumps([str(touchid_out / "X1ETouchID.o")], indent=2) + "\n")
+(touchid_out / "X1ETouchID.json").write_text(json.dumps({
+    "name": "X1ETouchID",
+    "bundle": "com.x1e.driver.TouchID",
+    "version": "1.0.0",
+    "objects": str(touchid_out / "objects.json"),
+    "start": "_x1e_touchid_start",
+    "stop": "_x1e_touchid_stop",
+    "libraries": {
+        "com.apple.driver.AppleVPCredentialManager": "1.0",
+        "com.apple.kpi.bsd": "18.0.0",
+        "com.apple.kpi.iokit": "18.0.0",
+        "com.apple.kpi.libkern": "18.0.0",
+        "com.apple.kpi.mach": "18.0.0"
+    },
+    "personalities": {
+        "X1ETouchID": {
+            "CFBundleIdentifier": "com.x1e.driver.TouchID",
+            "IOClass": "X1ETouchID",
+            "IOProviderClass": "IOResources",
+            "IOResourceMatch": "IOKit",
+            "IOMatchCategory": "X1ETouchID"
+        }
+    }
+}, indent=2) + "\n")
+
 # stage 3.3: Qualcomm X1E80100 DWC3 xHCI host controller bridge (AppleUSBXHCI 3-slot subclass + polled-IRQ nub)
 usb_obj = usb_out / "X1EUsbXhci.o"
 usb_abi = (usb_out / "OriginalUsbXhciABI.h").read_text()
@@ -1006,6 +1037,7 @@ fi
 if [[ -n "${X1E_CAMERA_LINUX:-}" ]]; then
   EXTRA_NATIVE+=("$CAMERA_OUT/X1ECamera.json")
 fi
+EXTRA_NATIVE+=("$(dirname "$HID_OUT")/X1ETouchID/X1ETouchID.json")
 # DWC3 connects one interrupter to the GIC, see the script.
 DVM_DIR="$DVM" python3 -B "$ROOT/tools/stage1-kc/usb_route_ir0.py" "$KC27_BIN" "$WORK/apple-kc-usb.bin"
 SEGADDRS_JSON="$SEG_JSON" DVM_DIR="$DVM" \

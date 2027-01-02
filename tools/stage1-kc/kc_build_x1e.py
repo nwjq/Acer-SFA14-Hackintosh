@@ -62,7 +62,28 @@ def recording_link(*args, **kwargs):
 _orig_plist_dumps = module.plistlib.dumps
 
 
+# The trackpad: macOS has no built-in personality a HID-over-I2C trackpad can match. The MacBook Neo's fits this hardware (built in,
+# no force sensor, no actuator), but it asks for that model's transport. Match it by our own product ID instead (hid-mt2.h).
+TRACKPAD_PERSONALITY = "Mac MTP MT - Mac17,5"
+
+
+def _adopt_trackpad(info):
+    header = (ROOT / "tools/stage1-kc/native-input/hid-mt2.h").read_text()
+    vendor, product = (int(re.search(rf"#define HID_MT2_{name}\s+(0x[0-9a-f]+)u", header)[1], 16)
+                       for name in ("VENDOR", "PRODUCT"))
+    found = [entry["IOKitPersonalities"][TRACKPAD_PERSONALITY] for entry in info["_PrelinkInfoDictionary"]
+             if TRACKPAD_PERSONALITY in (entry.get("IOKitPersonalities") or {})]
+    if len(found) != 1:
+        raise SystemExit(f"Trackpad: expected one {TRACKPAD_PERSONALITY!r}, got {len(found)}")
+    found[0].pop("Transport", None)
+    found[0].pop("ModelNumber", None)
+    found[0].update(VendorID=vendor, ProductIDArray=[product])
+    print(f"Trackpad: {TRACKPAD_PERSONALITY!r} matches {vendor:#x}:{product:#x}")
+
+
 def _compact_plist_dumps(value, *args, **kwargs):
+    if isinstance(value, dict) and "_PrelinkInfoDictionary" in value:
+        _adopt_trackpad(value)
     blob = _orig_plist_dumps(value, *args, **kwargs)
     return re.sub(rb">\s+<", b"><", blob)
 

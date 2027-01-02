@@ -128,6 +128,7 @@ enum {
 - (BKCatacomb *)catacomb;
 - (NSRecursiveLock *)catacombLock;
 - (int)readCatacombState;
+- (int)loadCatacomb;
 - (int)checkCatacombForUser:(uint32_t)uid;
 - (int)syncTemplateListForUser:(uint32_t)uid;
 - (int)loadCatacombForUser:(uint32_t)uid;

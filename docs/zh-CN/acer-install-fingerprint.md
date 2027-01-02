@@ -2,7 +2,7 @@
 
 2026-12-21 · [上游能力探索仓库](upstream-capabilities.md) · [宏碁实测](acer-sfa14-11.md) · [产品里程碑](../../MILESTONES.md)
 
-本文保留早期调研和当时的验证范围。现用版本由[宏碁控制台内置后台](../../tools/acer-sfa14-11/helper/README.md)和[锁屏助手](../../tools/acer-sfa14-11/fingerprint/screen-unlock/README.md)处理已登录会话的指纹解锁。系统原生授权仍未接通。
+本文保留早期调研和当时的验证范围。现用版本由[宏碁控制台内置后台](../../tools/acer-sfa14-11/helper/README.md)和[锁屏助手](../../tools/acer-sfa14-11/fingerprint/screen-unlock/README.md)处理已登录会话的指纹解锁。应用授权在 2027 年 1 月 2 日接通，见[实测记录](acer-sfa14-11.md#touchid-app)。
 
 ## 安装与恢复
 
@@ -35,7 +35,7 @@
 | 本机目录库 | `libAcerNativeTouchID.dylib`：本地账户与已独立核验的读头标签关联，原子改名，拒绝过期绑定；旧 C 接口保留 |
 | 原生 XPC 服务 | `acer-biometrickitd`：基于上游 `BiometricKitXPCServer`，提供设备、目录、录入反馈和普通识别；Apple 基类检查客户端权限。空闲释放 USB，会话冲突返回忙 |
 | 终端测试 | `sudo acer-fingerprint status/enroll/identify/rename/remove`；无需另装图形应用 |
-| macOS 系统授权 | 尚未实现。解锁、预授权和带 ACM 上下文的请求当前返回不支持 |
+| macOS 系统授权 | 应用授权已接通（2027 年 1 月 2 日，[实测记录](acer-sfa14-11.md#touchid-app)）。用指纹解开钥匙包和预授权仍不支持 |
 
 安装包位于宏碁 `/usr/local/libexec/acer-touchid`。安装器检查 26C62、X1E 平台、读头、签名和无触摸检查后才替换服务。由于当前没有上游的 `/usr/libexec` 覆盖挂载，宏碁在 Data 卷注册 `org.unixnu.acer.biometrickitd`，停用 Apple 原任务后使用同一个 Mach 服务名。回退命令见测试文档。未修改系统认证规则、Apple 二进制或密钥包。
 

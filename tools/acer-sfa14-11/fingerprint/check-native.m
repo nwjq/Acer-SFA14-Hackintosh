@@ -25,9 +25,6 @@ int main(void) {
         NSError *error=nil;
         BOOL available=[context canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&error];
         printf("LocalAuthentication available=%d type=%ld error=%ld\n",available,(long)context.biometryType,(long)error.code);
-        // Native authorization must remain unavailable until a supported secure
-        // credential transport is integrated, even with enrolled sensor slots.
-        if (available) { fprintf(stderr,"Unexpected native authorization capability.\n"); return 2; }
         return identities==nil ? 0 : 3;
     }
 }
